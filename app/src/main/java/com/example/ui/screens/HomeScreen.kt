@@ -99,6 +99,90 @@ fun getGreenAccentColor(): Color {
 }
 
 @Composable
+fun getPrecipitationAccentColor(active: Boolean): Color {
+    val isDark = MaterialTheme.colorScheme.background.isDark
+    return when {
+        !active -> getTextColor(0.45f)
+        isDark -> Color(0xFF38BDF8)
+        else -> Color(0xFF0288D1)
+    }
+}
+
+private data class PrecipitationOutlook(
+    val probabilityAvailable: Boolean,
+    val probability: Int,
+    val weatherCode: Int,
+    val temperatureC: Double?,
+    val isSnow: Boolean,
+    val snowAmountCm: Double
+)
+
+/**
+ * Resolves the highest precipitation probability across the current hour and the
+ * following [hours] window, together with the weather code/temperature of that
+ * representative hour so rain vs snow is shown consistently across all cards.
+ */
+private fun resolvePrecipitationOutlook(
+    hourly: HourlyData?,
+    index: Int,
+    fallbackWeatherCode: Int,
+    fallbackTemperatureC: Double?,
+    fallbackSnowfallCm: Double = 0.0,
+    temperatureOffsetC: Double = 0.0,
+    hours: Int = 3,
+    currentHourWeatherCode: Int? = null,
+    currentHourTemperatureC: Double? = null
+): PrecipitationOutlook {
+    val probabilities = hourly?.precipitationProbability
+    if (hourly == null || probabilities == null || index !in probabilities.indices) {
+        val fallbackCode = WeatherCodeHelper.normalizePrecipitationCode(fallbackWeatherCode, fallbackTemperatureC)
+        return PrecipitationOutlook(
+            probabilityAvailable = false,
+            probability = 0,
+            weatherCode = fallbackCode,
+            temperatureC = fallbackTemperatureC,
+            isSnow = fallbackSnowfallCm > 0.05 ||
+                WeatherCodeHelper.isSnowOrIcePrecipitation(fallbackCode, fallbackTemperatureC),
+            snowAmountCm = fallbackSnowfallCm
+        )
+    }
+
+    val endExclusive = (index + hours.coerceAtLeast(1)).coerceAtMost(probabilities.size)
+    var bestIdx = index
+    var bestProb = probabilities.getOrNull(index) ?: 0
+    for (i in index until endExclusive) {
+        val candidate = probabilities.getOrNull(i) ?: 0
+        if (candidate > bestProb) {
+            bestProb = candidate
+            bestIdx = i
+        }
+    }
+
+    val temperatureC = if (bestIdx == index && currentHourTemperatureC != null) {
+        currentHourTemperatureC
+    } else {
+        hourly.temperature2m.getOrNull(bestIdx)?.plus(temperatureOffsetC) ?: fallbackTemperatureC
+    }
+    val rawCode = if (bestIdx == index && currentHourWeatherCode != null) {
+        currentHourWeatherCode
+    } else {
+        hourly.weatherCode.getOrNull(bestIdx) ?: fallbackWeatherCode
+    }
+    val normalizedCode = WeatherCodeHelper.normalizePrecipitationCode(rawCode, temperatureC)
+    val snowAmountCm = hourly.snowfall?.getOrNull(bestIdx)
+        ?: if (bestIdx == index) fallbackSnowfallCm else 0.0
+    return PrecipitationOutlook(
+        probabilityAvailable = true,
+        probability = bestProb.coerceIn(0, 100),
+        weatherCode = normalizedCode,
+        temperatureC = temperatureC,
+        isSnow = snowAmountCm > 0.05 ||
+            WeatherCodeHelper.isSnowOrIcePrecipitation(normalizedCode, temperatureC),
+        snowAmountCm = snowAmountCm
+    )
+}
+
+@Composable
 fun getCardBgColor(darkOverride: Color = Color(0xFF0C101B)): Color {
     val isDark = MaterialTheme.colorScheme.background.isDark
     return if (isDark) darkOverride else Color.White
@@ -1302,7 +1386,8 @@ fun HomeScreenContent(
                             hourly = weather.hourly,
                             daily = weather.daily,
                             altitude = activeAltitude,
-                            mountain = mountain
+                            mountain = mountain,
+                            apiUtcOffsetSeconds = weather.utcOffsetSeconds
                         )
                     }
                 }
@@ -2093,19 +2178,25 @@ fun MountainHeroCard(
     // Open-Meteo hourly.time starts at 00:00 today (timezone=auto), so firstOrNull() would be
     // midnight's wind — NOT the current hour. Per the array-alignment rule (hourly.time[i] ↔
     // hourly.windSpeed10m[i]), resolve the index that matches current.time first.
-    val hourlyWindFallback = remember(weather.current?.time, weather.hourly) {
-        val hourly = weather.hourly
+    val hourlyCurrentIdx = remember(weather.current, weather.hourly, weather.utcOffsetSeconds) {
         val cur = weather.current
-        val windArr = hourly?.windSpeed10m
-        if (cur != null && windArr != null && hourly.time.isNotEmpty()) {
+        val hourly = weather.hourly
+        if (cur != null && hourly != null && hourly.time.isNotEmpty()) {
             // Open-Meteo skill §11/§19: prefer the response's own utc_offset_seconds
             // metadata over any timezone guessing when resolving the hourly index.
-            val idx = MountaineeringHelper.findHourlyIndexForCurrent(
+            MountaineeringHelper.findHourlyIndexForCurrent(
                 current = cur,
                 hourly = hourly,
                 utcOffsetSeconds = weather.utcOffsetSeconds
             )
-            if (idx in windArr.indices) (windArr.getOrNull(idx) ?: 0.0) else 0.0
+        } else {
+            -1
+        }
+    }
+    val hourlyWindFallback = remember(hourlyCurrentIdx, weather.hourly) {
+        val windArr = weather.hourly?.windSpeed10m
+        if (hourlyCurrentIdx >= 0 && windArr != null && hourlyCurrentIdx in windArr.indices) {
+            windArr.getOrNull(hourlyCurrentIdx) ?: 0.0
         } else {
             0.0
         }
@@ -2158,6 +2249,32 @@ fun MountainHeroCard(
         } else {
             interpolatedTemp
         }
+    }
+
+    // 3-hour precipitation outlook for the selected altitude (free feature, within the
+    // 6-hour free window; snow/rain phase is adjusted by the active altitude).
+    val precipitationOutlook = remember(
+        weather.hourly,
+        hourlyCurrentIdx,
+        current?.time,
+        current?.weatherCode,
+        current?.temperature2m,
+        current?.snowfall,
+        mountain.altitude,
+        activeAltitude,
+        activeTemp
+    ) {
+        resolvePrecipitationOutlook(
+            hourly = weather.hourly,
+            index = hourlyCurrentIdx,
+            fallbackWeatherCode = current?.weatherCode ?: 0,
+            fallbackTemperatureC = if (current != null) activeTemp else null,
+            fallbackSnowfallCm = current?.snowfall ?: 0.0,
+            temperatureOffsetC = (mountain.altitude - activeAltitude) * 0.0065,
+            hours = 3,
+            currentHourWeatherCode = current?.weatherCode,
+            currentHourTemperatureC = if (current != null) activeTemp else null
+        )
     }
 
     // Power Law Wind Scaling with Worst-Case Safety Lock (Always pick maximum wind for safety)
@@ -2770,6 +2887,65 @@ fun MountainHeroCard(
                                     color = getTextColor(0.45f),
                                     modifier = Modifier.padding(bottom = 6.dp)
                                 )
+                            }
+                        }
+
+                        val heroPrecipActive = precipitationOutlook.probabilityAvailable && precipitationOutlook.probability > 0
+                        val heroPrecipColor = getPrecipitationAccentColor(heroPrecipActive)
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // پیل فشرده احتمال بارش ۳ ساعته در تراز صعود جاری (بدون افزودن کاشی چهارم به ردیف باد/تندباد/اکسیژن)
+                        Surface(
+                            shape = RoundedCornerShape(100),
+                            color = if (heroPrecipActive) {
+                                heroPrecipColor.copy(alpha = if (isDark) 0.12f else 0.08f)
+                            } else {
+                                if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f)
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (heroPrecipActive) heroPrecipColor.copy(alpha = 0.35f) else getTextColor(0.10f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(
+                                        weatherCode = precipitationOutlook.weatherCode,
+                                        temperatureC = precipitationOutlook.temperatureC,
+                                        snowOverride = precipitationOutlook.isSnow
+                                    ),
+                                    contentDescription = if (precipitationOutlook.isSnow) "احتمال بارش برف" else "احتمال بارش باران",
+                                    tint = heroPrecipColor,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = when {
+                                            !precipitationOutlook.probabilityAvailable -> "احتمال بارش: داده در دسترس نیست"
+                                            precipitationOutlook.probability <= 0 -> "بارش محتمل نیست"
+                                            else -> "احتمال بارش ۳ساعته: ٪${PersianDateHelper.formatToPersianDigits(precipitationOutlook.probability)} (${if (precipitationOutlook.isSnow) "برف" else "باران"})"
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = if (heroPrecipActive) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (heroPrecipActive) heroPrecipColor else getTextColor(0.52f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (heroPrecipActive && precipitationOutlook.isSnow && precipitationOutlook.snowAmountCm > 0.05) {
+                                        val snowAmt = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", precipitationOutlook.snowAmountCm))
+                                        Text(
+                                            text = "برف تازه: $snowAmt س‌م",
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = heroPrecipColor.copy(alpha = 0.85f),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -3594,7 +3770,8 @@ data class UpcomingHourRisk(
     val temp: Double,
     val windSpeed: Double,
     val weatherCode: Int,
-    val isDay: Int = 1
+    val isDay: Int = 1,
+    val precipProb: Int = 0
 )
 
 data class HazardDetailItem(
@@ -4125,7 +4302,8 @@ fun ClimbingSafetyCard(
                     temp = adjTemp,
                     windSpeed = adjWindSp,
                     weatherCode = finalWeatherCode,
-                    isDay = hourly.isDay?.getOrNull(i) ?: 1
+                    isDay = hourly.isDay?.getOrNull(i) ?: 1,
+                    precipProb = hourly.precipitationProbability?.getOrNull(i) ?: 0
                 )
             }
         }
@@ -4325,10 +4503,20 @@ fun ClimbingSafetyCard(
                             val borderStrokeWidth = if (isSelected) 2.dp else 1.dp
                             val borderAlpha = if (isSelected) 0.85f else 0.25f
                             
+                            val isSnowPrecip = WeatherCodeHelper.isSnowOrIcePrecipitation(hourRisk.weatherCode, hourRisk.temp)
+                            val precipIcon = WeatherCodeHelper.getPrecipitationTypeIcon(hourRisk.weatherCode, hourRisk.temp)
+                            val precipTint = if (isLocked) {
+                                scSubTextColor.copy(alpha = 0.65f)
+                            } else if (hourRisk.precipProb > 0) {
+                                if (isDark) Color(0xFF38BDF8) else Color(0xFF0288D1)
+                            } else {
+                                scSubTextColor.copy(alpha = 0.65f)
+                            }
+
                             Column(
                                 modifier = Modifier
                                     .width(72.dp)
-                                    .height(118.dp)
+                                    .height(138.dp)
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(itemColor.copy(alpha = bgAlpha))
                                     .border(
@@ -4372,7 +4560,26 @@ fun ClimbingSafetyCard(
                                     fontWeight = FontWeight.Black,
                                     color = scTextColor
                                 )
-                                
+
+                                // Precipitation probability with rain/snow type icon
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = precipIcon,
+                                        contentDescription = if (isSnowPrecip) "احتمال برف" else "احتمال بارش",
+                                        tint = precipTint,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    Text(
+                                        text = "٪${PersianDateHelper.formatToPersianDigits(hourRisk.precipProb)}",
+                                        fontSize = 8.5.sp,
+                                        fontWeight = if (hourRisk.precipProb > 0 && !isLocked) FontWeight.Black else FontWeight.Medium,
+                                        color = precipTint
+                                    )
+                                }
+
                                 // Wind
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -6281,7 +6488,12 @@ data class AtmosphereStats(
     val snowfallColorHex: String,
     val spread: Double,
     val spreadWarning: String,
-    val spreadColorHex: String
+    val spreadColorHex: String,
+    val precipProb3h: Int,
+    val precipProbAvailable: Boolean,
+    val precipIsSnow: Boolean,
+    val precipWeatherCode: Int,
+    val precipSnowAmountCm: Double
 )
 
 @Composable
@@ -6477,6 +6689,18 @@ fun CurrentWeatherSection(
             else -> "#00FF87"
         }
 
+        val precipOutlook = resolvePrecipitationOutlook(
+            hourly = hourly,
+            index = hourlyIndex,
+            fallbackWeatherCode = current.weatherCode,
+            fallbackTemperatureC = current.temperature2m,
+            fallbackSnowfallCm = current.snowfall ?: 0.0,
+            temperatureOffsetC = (mountain.altitude - altitude) * 0.0065,
+            hours = 3,
+            currentHourWeatherCode = current.weatherCode,
+            currentHourTemperatureC = current.temperature2m
+        )
+
         AtmosphereStats(
             windSpeed80m = windSpeed80mVal,
             windDirection80m = windDirection80mVal,
@@ -6515,7 +6739,12 @@ fun CurrentWeatherSection(
             snowfallColorHex = snowfallCol,
             spread = spreadVal,
             spreadWarning = spreadWarn,
-            spreadColorHex = spreadCol
+            spreadColorHex = spreadCol,
+            precipProb3h = precipOutlook.probability,
+            precipProbAvailable = precipOutlook.probabilityAvailable,
+            precipIsSnow = precipOutlook.isSnow,
+            precipWeatherCode = precipOutlook.weatherCode,
+            precipSnowAmountCm = precipOutlook.snowAmountCm
         )
     }
 
@@ -6777,6 +7006,68 @@ fun CurrentWeatherSection(
                         fontWeight = FontWeight.ExtraBold,
                         color = getTextColor()
                     )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // نوار افقی احتمال بارش ۳ ساعته (بیشینه بازه جاری تا دو ساعت بعد) با آیکون برف/باران
+                val precipActive = stats.precipProbAvailable && stats.precipProb3h > 0
+                val precipColor = getPrecipitationAccentColor(precipActive)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (precipActive) {
+                                precipColor.copy(alpha = if (isDark) 0.11f else 0.08f)
+                            } else {
+                                if (isDark) Color.White.copy(alpha = 0.03f) else Color.Black.copy(alpha = 0.025f)
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            if (precipActive) precipColor.copy(alpha = 0.32f) else getTextColor(0.07f),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(
+                            weatherCode = stats.precipWeatherCode,
+                            temperatureC = null,
+                            snowOverride = stats.precipIsSnow
+                        ),
+                        contentDescription = if (stats.precipIsSnow) "احتمال بارش برف" else "احتمال بارش باران",
+                        tint = precipColor,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when {
+                                !stats.precipProbAvailable -> "احتمال بارش: داده در دسترس نیست"
+                                stats.precipProb3h <= 0 -> "بارش محتمل نیست"
+                                else -> "احتمال بارش ۳ساعته: ٪${PersianDateHelper.formatToPersianDigits(stats.precipProb3h)} (${if (stats.precipIsSnow) "برف" else "باران"})"
+                            },
+                            fontSize = 10.5.sp,
+                            fontWeight = if (precipActive) FontWeight.Bold else FontWeight.Medium,
+                            color = if (precipActive) precipColor else getTextColor(0.55f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (precipActive && stats.precipIsSnow && stats.precipSnowAmountCm > 0.05) {
+                            val snowAmt = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.precipSnowAmountCm))
+                            Text(
+                                text = "برف تازه در ۳ ساعت آینده: $snowAmt س‌م",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = precipColor.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -7769,13 +8060,24 @@ fun PressureStormChart(
                                     fontFamily = Vazirmatn,
                                     maxLines = 1
                                 )
-                                Text(
-                                    text = "احتمال بارش: ${PersianDateHelper.formatToPersianDigits(selectedPoint.precipProb)}٪",
-                                    fontSize = 8.5.sp,
-                                    color = getTextColor(0.75f),
-                                    fontFamily = Vazirmatn,
-                                    maxLines = 1
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(selectedPoint.weatherCode),
+                                        contentDescription = if (WeatherCodeHelper.isSnowOrIcePrecipitation(selectedPoint.weatherCode)) "احتمال برف" else "احتمال بارش",
+                                        tint = getTextColor(0.75f),
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    Text(
+                                        text = "احتمال بارش: ${PersianDateHelper.formatToPersianDigits(selectedPoint.precipProb)}٪",
+                                        fontSize = 8.5.sp,
+                                        color = getTextColor(0.75f),
+                                        fontFamily = Vazirmatn,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }
@@ -11329,9 +11631,10 @@ fun HourlyForecastSection(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
+                            val isSnowPrecip = WeatherCodeHelper.isSnowOrIcePrecipitation(item.weatherCode, item.tempVal)
                             Icon(
-                                imageVector = Icons.Default.WaterDrop,
-                                contentDescription = "Rain/Snow Prob",
+                                imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(item.weatherCode, item.tempVal),
+                                contentDescription = if (isSnowPrecip) "Snow Probability" else "Rain Probability",
                                 tint = if (item.prob > 0) Color(0xFF0288D1) else getTextColor(0.3f),
                                 modifier = Modifier.size(10.dp)
                             )
@@ -11764,14 +12067,19 @@ fun HourlyForecastSection(
 
                     // Row 3
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Precipitation Card
                         val precipitationLimit = if (item.precipitationMm > 5.0 || item.prob > 80 || (item.precipitationMm > 2.0 && item.relativeHumidityVal > 95)) "CRITICAL" else if (item.precipitationMm > 1.0 || item.prob > 40 || item.relativeHumidityVal > 85) "WARNING" else "SAFE"
                         val precipitationStatus = getMetricStatus(precipitationLimit, isDark)
+                        val isSnowPrecip = WeatherCodeHelper.isSnowOrIcePrecipitation(item.weatherCode, item.tempVal)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = precipitationStatus.border,
                             colors = CardDefaults.cardColors(containerColor = precipitationStatus.bg)
@@ -11791,8 +12099,8 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.WaterDrop,
-                                        contentDescription = null,
+                                        imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(item.weatherCode, item.tempVal),
+                                        contentDescription = if (isSnowPrecip) "بارش برف" else "بارش باران",
                                         tint = precipitationStatus.tint,
                                         modifier = Modifier.size(15.dp)
                                     )
@@ -11802,14 +12110,27 @@ fun HourlyForecastSection(
                                         text = "بارش و رطوبت نسبی",
                                         fontSize = 8.sp,
                                         color = getTextColor(0.55f),
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
                                         text = "${item.precipitationPersian} م‌م / ${item.relativeHumidityPersian}٪",
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
-                                        color = precipitationStatus.tint
+                                        color = precipitationStatus.tint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(1.dp))
+                                    Text(
+                                        text = "احتمال: ٪${item.probPersian}",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (item.prob > 0) precipitationStatus.tint else getTextColor(0.55f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -11819,7 +12140,9 @@ fun HourlyForecastSection(
                         val uvLimit = if (item.uvIndexVal >= 8.0) "CRITICAL" else if (item.uvIndexVal >= 3.0) "WARNING" else "SAFE"
                         val uvStatus = getMetricStatus(uvLimit, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = uvStatus.border,
                             colors = CardDefaults.cardColors(containerColor = uvStatus.bg)
@@ -11992,7 +12315,9 @@ data class CompiledDailyItem(
     val safeHoursCount: Int = 24,
     val totalHoursCount: Int = 24,
     val diurnalSwing: Double = 0.0,
-    val diurnalSwingWarning: String? = null
+    val diurnalSwingWarning: String? = null,
+    val precipProbMax: Int = 0,
+    val precipIsSnow: Boolean = false
 )
 
 @Composable
@@ -12079,7 +12404,8 @@ fun DailyForecastSection(
             var adjTempMax = rawTempMax + (diff * 0.0065)
             var adjTempMin = rawTempMin + (diff * 0.0065)
 
-            var wCode = daily.weatherCode.getOrNull(i) ?: 0
+            val rawDailyWeatherCode = daily.weatherCode.getOrNull(i) ?: 0
+            var wCode = rawDailyWeatherCode
 
             val rawWindMax = MountaineeringHelper.normalizeWindSpeed(daily.windSpeed10mMax?.getOrNull(i))
             val adjWindSpeedMax = MountaineeringHelper.adjustWindWithAltitude(
@@ -12308,6 +12634,13 @@ fun DailyForecastSection(
 
             val wDesc = WeatherCodeHelper.getDescription(wCode, worstHourIsDay)
 
+            val dailyPrecipProbMax = (daily.precipitationProbabilityMax?.getOrNull(i) ?: 0).coerceIn(0, 100)
+            val dailyPrecipSum = daily.precipitationSum?.getOrNull(i) ?: 0.0
+            val dailySnowfallSum = daily.snowfallSum?.getOrNull(i) ?: 0.0
+            val dailyIsSnowEvent = dailySnowfallSum > 0.0 ||
+                (dailyPrecipSum > 0.0 && adjTempMin <= 0.0) ||
+                WeatherCodeHelper.isSnowOrIcePrecipitation(rawDailyWeatherCode)
+
             val absMax = kotlin.math.abs(adjTempMax)
             val absMin = kotlin.math.abs(adjTempMin)
             val signMax = if (adjTempMax < 0.0) "-" else ""
@@ -12352,7 +12685,9 @@ fun DailyForecastSection(
                 safeHoursCount = safeHoursCount,
                 totalHoursCount = totalHoursCount,
                 diurnalSwing = diurnalSwing,
-                diurnalSwingWarning = diurnalSwingWarning
+                diurnalSwingWarning = diurnalSwingWarning,
+                precipProbMax = dailyPrecipProbMax,
+                precipIsSnow = dailyIsSnowEvent
             )
         }
     }
@@ -12525,34 +12860,38 @@ fun DailyForecastSection(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(0.75f)) {
+                            // ستون روز و تاریخ — عرض ثابت تا ستون‌های بعدی در همه ردیف‌ها هم‌تراز بمانند
+                            Column(modifier = Modifier.width(62.dp)) {
                                 Text(
                                     text = item.dayName,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp,
-                                    color = getTextColor()
+                                    color = getTextColor(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = item.shamsiDate,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.5.sp,
                                     color = getTextColor(0.5f),
-                                    fontWeight = FontWeight.Medium
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
 
-                            Spacer(modifier = Modifier.width(10.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
 
+                            // وضعیت هوا در دو خط کامل + احتمال بارش همیشه‌نمایان (حتی ۰٪)
                             Row(
-                                modifier = Modifier.weight(1.95f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Start
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(28.dp)
+                                        .size(30.dp)
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(item.safetyColor.copy(alpha = 0.12f))
                                         .border(BorderStroke(1.2.dp, item.safetyColor.copy(alpha = 0.35f)), RoundedCornerShape(8.dp)),
@@ -12565,41 +12904,88 @@ fun DailyForecastSection(
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = item.weatherDesc,
-                                    fontSize = 12.sp,
-                                    color = getTextColor(0.85f),
-                                    maxLines = 1,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Spacer(modifier = Modifier.width(7.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.weatherDesc,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 15.sp,
+                                        color = getTextColor(0.9f),
+                                        minLines = 2,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    val probActive = item.precipProbMax > 0
+                                    val probColor = when {
+                                        !probActive -> getTextColor(0.45f)
+                                        item.precipIsSnow -> if (isDark) Color(0xFF81D4FA) else Color(0xFF0277BD)
+                                        else -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0288D1)
+                                    }
+                                    val probType = if (item.precipIsSnow) "برف" else "باران"
+                                    Surface(
+                                        shape = RoundedCornerShape(100),
+                                        color = if (probActive) {
+                                            probColor.copy(alpha = if (isDark) 0.11f else 0.07f)
+                                        } else {
+                                            if (isDark) Color.White.copy(alpha = 0.03f) else Color.Black.copy(alpha = 0.025f)
+                                        },
+                                        border = BorderStroke(
+                                            0.8.dp,
+                                            if (probActive) probColor.copy(alpha = 0.32f) else getTextColor(0.08f)
+                                        )
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(
+                                                    weatherCode = item.weatherCode,
+                                                    temperatureC = null,
+                                                    snowOverride = item.precipIsSnow
+                                                ),
+                                                contentDescription = "احتمال بارش $probType",
+                                                tint = probColor,
+                                                modifier = Modifier.size(9.dp)
+                                            )
+                                            Text(
+                                                text = "احتمال بارش $probType ٪${PersianDateHelper.formatToPersianDigits(item.precipProbMax)}",
+                                                fontSize = 8.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = probColor,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
                             }
 
-                            Row(
-                                modifier = Modifier.weight(1.3f),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
+                            Spacer(modifier = Modifier.width(6.dp))
+
+                            // کمینه/بیشینه به‌صورت عمودی؛ فضای آزادشده به توضیح کامل وضعیت هوا می‌رسد
+                            Column(
+                                modifier = Modifier.width(46.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
                                     text = "${item.tempMaxPersian}°",
-                                    fontWeight = FontWeight.Bold,
+                                    fontWeight = FontWeight.Black,
                                     fontSize = 12.5.sp,
-                                    color = if (isDark) Color(0xFFFF8A65) else Color(0xFFD84315)
-                                )
-                                Text(
-                                    text = " / ",
-                                    color = getTextColor(0.35f),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
+                                    color = if (isDark) Color(0xFFFF8A65) else Color(0xFFD84315),
+                                    maxLines = 1
                                 )
                                 Text(
                                     text = "${item.tempMinPersian}°",
                                     fontSize = 11.sp,
                                     color = if (isDark) Color(0xFF90CAF9) else Color(0xFF1565C0),
-                                    fontWeight = FontWeight.Medium
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.height(2.dp))
                                 Icon(
                                     imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                                     contentDescription = "Expand Status",
@@ -12659,7 +13045,14 @@ data class DailyDetailStats(
     val safetyDescription: String,
     val climbMoonAltitude: Double,
     val climbEffectiveIllum: Double,
-    val weatherCode: Int = 0
+    val weatherCode: Int = 0,
+    val isSnowEvent: Boolean = false,
+    val daylightDuration: String = "—",
+    val alpineStartTime: String = "—",
+    val alpineStartEndTime: String = "—",
+    val alpineDeadlineTime: String = "—",
+    val alpineConservative: Boolean = false,
+    val descentUrgent: Boolean = false
 )
 
 @Composable
@@ -12759,6 +13152,12 @@ fun DailyDetailExpandablePanel(
         val sunsetTimeVal: String
         val alpineStartVal: String
         val descentDeadlineVal: String
+        val daylightDurationVal: String
+        val alpineStartTimeVal: String
+        val alpineStartEndTimeVal: String
+        val alpineDeadlineTimeVal: String
+        val alpineConservativeVal: Boolean
+        val descentUrgentVal: Boolean
 
         if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
             val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
@@ -12770,6 +13169,17 @@ fun DailyDetailExpandablePanel(
             sunriseTimeVal = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedSunrise)
             sunsetTimeVal = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedSunset)
 
+            // مدت روشنایی روز برای نمایش ساختاریافته در کارت نور روز
+            val daylightHours = ((setUTC - riseUTC) % 24.0 + 24.0) % 24.0
+            val daylightTotalMinutes = kotlin.math.round(daylightHours * 60.0).toInt()
+            daylightDurationVal = if (daylightTotalMinutes <= 0) {
+                "—"
+            } else {
+                val dh = daylightTotalMinutes / 60
+                val dm = daylightTotalMinutes % 60
+                "${com.example.ui.util.PersianDateHelper.formatToPersianDigits(dh)} ساعت و ${com.example.ui.util.PersianDateHelper.formatToPersianDigits(dm)} دقیقه"
+            }
+
             // هم‌راستا با alpineReport و کارت آماری: تعریف استاندارد پنجره آلپاین
             // = طلوع −۲ / غروب −۴. (پیش‌تر −۳/−۶ بود و ساعت شروع/پایان را ۱ ساعت
             // با کارت «پنجره طلایی صعود ایمن» دومی می‌کرد؛ حالا یکسان است.)
@@ -12779,14 +13189,23 @@ fun DailyDetailExpandablePanel(
             val formattedAlpineEnd = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(alpineEndHour)
             val alpineStartP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineStart)
             val alpineEndP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineEnd)
+            val alpineMoveEndP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(
+                com.example.ui.util.AstronomicalCalculator.formatFractionalHour((alpineStartHour + 1.5) % 24.0)
+            )
 
-            if (adjWindSpeedMax > 24.0 || precipProbMaxVal > 35 || adjTempMin < -10.0) {
-                alpineStartVal = "شروع محافظه‌کارانه: $alpineStartP الی \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(com.example.ui.util.AstronomicalCalculator.formatFractionalHour((alpineStartHour + 1.5) % 24.0))} (تأخیر به دلیل ناپایداری‌های جوی تراز صعود)"
+            alpineStartTimeVal = alpineStartP
+            alpineStartEndTimeVal = alpineMoveEndP
+            alpineDeadlineTimeVal = alpineEndP
+            alpineConservativeVal = adjWindSpeedMax > 24.0 || precipProbMaxVal > 35 || adjTempMin < -10.0
+            descentUrgentVal = adjWindSpeedMax > 21.0 || precipProbMaxVal > 30 || wCode in listOf(51, 61, 71, 80)
+
+            if (alpineConservativeVal) {
+                alpineStartVal = "شروع محافظه‌کارانه: $alpineStartP الی $alpineMoveEndP (تأخیر به دلیل ناپایداری‌های جوی تراز صعود)"
             } else {
-                alpineStartVal = "زمان طلایی حرکت آلپاین: $alpineStartP الی \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(com.example.ui.util.AstronomicalCalculator.formatFractionalHour((alpineStartHour + 1.5) % 24.0))} بامداد (حرکت زودهنگام استاندارد)"
+                alpineStartVal = "زمان طلایی حرکت آلپاین: $alpineStartP الی $alpineMoveEndP بامداد (حرکت زودهنگام استاندارد)"
             }
 
-            if (adjWindSpeedMax > 21.0 || precipProbMaxVal > 30 || wCode in listOf(51, 61, 71, 80)) {
+            if (descentUrgentVal) {
                 descentDeadlineVal = "ضرب‌الاجل بازگشت: ساعت $alpineEndP صبح (تضمین فرود قبل از ناپایداری‌های ظهرگاهی)"
             } else {
                 descentDeadlineVal = "بازه فرود ایمن نهایی: قبل از ساعت $alpineEndP ظهر (ضرب‌الاجل جبهه هوا و طوفان حرارتی)"
@@ -12797,6 +13216,12 @@ fun DailyDetailExpandablePanel(
             sunsetTimeVal = com.example.ui.util.PersianDateHelper.formatToPersianDigits(if (sunTimesUTC?.isAlwaysAbove == true) "دائم" else errMsg)
             alpineStartVal = if (sunTimesUTC?.isAlwaysAbove == true) "شروع حرکت بر اساس شرایط صخره‌ای" else errMsg
             descentDeadlineVal = if (sunTimesUTC?.isAlwaysAbove == true) "بازه فرود آزاد" else errMsg
+            daylightDurationVal = "—"
+            alpineStartTimeVal = "—"
+            alpineStartEndTimeVal = "—"
+            alpineDeadlineTimeVal = "—"
+            alpineConservativeVal = false
+            descentUrgentVal = false
         }
 
         var moonNameVal = ""
@@ -12930,7 +13355,14 @@ fun DailyDetailExpandablePanel(
             safetyDescription = item.safetyDescription,
             climbMoonAltitude = climbMoonAltitudeVal,
             climbEffectiveIllum = climbEffectiveIllumVal,
-            weatherCode = wCode
+            weatherCode = wCode,
+            isSnowEvent = item.precipIsSnow,
+            daylightDuration = daylightDurationVal,
+            alpineStartTime = alpineStartTimeVal,
+            alpineStartEndTime = alpineStartEndTimeVal,
+            alpineDeadlineTime = alpineDeadlineTimeVal,
+            alpineConservative = alpineConservativeVal,
+            descentUrgent = descentUrgentVal
         )
     }
 
@@ -12975,19 +13407,54 @@ fun DailyDetailExpandablePanel(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Grid of 6 metrics (2 columns, 3 rows)
-        Row(
+        // Grid of 6 metrics (2 columns, 3 rows) — هر جفت کارت هم‌ارتفاع و با ساختار یکسان
+        val windLimit = MountaineeringHelper.getWindLimit(stats.windSpeedMax, stats.windGustsMax, altitude)
+        val windStatus = getMetricStatus(windLimit, isDark)
+
+        val isFreezingRain = stats.weatherCode in listOf(56, 57, 66, 67)
+        val precipTypeLabel = if (stats.isSnowEvent) "برف" else "باران"
+        val precipLimit = if (isFreezingRain || stats.precipProbMax > 80) "CRITICAL" else if (stats.precipProbMax > 40) "WARNING" else "SAFE"
+        val precipStatus = getMetricStatus(precipLimit, isDark)
+        val precipChanceSubtitle = when {
+            isFreezingRain -> "هشدار بحرانی: باران یخ‌زده"
+            stats.precipProbMax > 80 -> "احتمال بسیار بالای بارش $precipTypeLabel"
+            stats.precipProbMax > 40 -> "احتمال متوسط بارش $precipTypeLabel"
+            stats.precipProbMax > 0 -> "احتمال کم بارش $precipTypeLabel"
+            else -> "بارش $precipTypeLabel پیش‌بینی نشده"
+        }
+
+        val rainLimit = if (isFreezingRain || stats.precipSum > 15.0) "CRITICAL" else if (stats.precipSum > 5.0) "WARNING" else "SAFE"
+        val rainStatus = getMetricStatus(rainLimit, isDark)
+        val precipPersian = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.precipSum))}"
+
+        val appLimit = if (stats.appMin < -20.0) "CRITICAL" else if (stats.appMin < -10.0) "WARNING" else "SAFE"
+        val appStatus = getMetricStatus(appLimit, isDark)
+        val absAppMin = kotlin.math.abs(stats.appMin)
+        val absAppMax = kotlin.math.abs(stats.appMax)
+        val appMinSign = if (stats.appMin < 0.0) "-" else if (stats.appMin > 0.0) "+" else ""
+        val appMaxSign = if (stats.appMax < 0.0) "-" else if (stats.appMax > 0.0) "+" else ""
+        val appMinP = "\u200E$appMinSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppMin))}"
+        val appMaxP = "\u200E$appMaxSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppMax))}"
+
+        val uvLimit = if (stats.uvMax >= 8.0) "CRITICAL" else if (stats.uvMax >= 3.0) "WARNING" else "SAFE"
+        val uvStatus = getMetricStatus(uvLimit, isDark)
+
+        val snowLimit = if (stats.snowfallSum > 25.0) "CRITICAL" else if (stats.snowfallSum > 5.0) "WARNING" else "SAFE"
+        val snowStatus = getMetricStatus(snowLimit, isDark)
+        val snowPersian = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.snowfallSum))}"
+
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Column 1
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val windLimit = MountaineeringHelper.getWindLimit(stats.windSpeedMax, stats.windGustsMax, altitude)
-                val windStatus = getMetricStatus(windLimit, isDark)
                 DailyMetricBadge(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     icon = Icons.Default.Air,
                     title = "سرعت و جهت باد قله",
                     value = "${PersianDateHelper.formatToPersianDigits(stats.windSpeedMax.toInt())} ک.م/س",
@@ -12996,60 +13463,57 @@ fun DailyDetailExpandablePanel(
                     statusBg = windStatus.bg,
                     statusBorder = windStatus.border
                 )
-
-                val isFreezingRain = stats.weatherCode in listOf(56, 57, 66, 67)
-                val precipLimit = if (isFreezingRain || stats.precipProbMax > 80) "CRITICAL" else if (stats.precipProbMax > 40) "WARNING" else "SAFE"
-                val precipStatus = getMetricStatus(precipLimit, isDark)
                 DailyMetricBadge(
-                    icon = Icons.Default.WaterDrop,
-                    title = "شانس بارش و بارندگی",
-                    value = "%${PersianDateHelper.formatToPersianDigits(stats.precipProbMax)}",
-                    subtitle = if (isFreezingRain) "هشدار بحرانی: احتمال باران یخ‌زده" else if (stats.precipProbMax > 40) "آمادگی حداکثر نفوذ باران/برف" else "ریسک بارندگی ناچیز منطقه",
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherCodeHelper.getPrecipitationTypeIcon(
+                        weatherCode = stats.weatherCode,
+                        snowOverride = stats.isSnowEvent
+                    ),
+                    title = "احتمال بارش $precipTypeLabel",
+                    value = "٪${PersianDateHelper.formatToPersianDigits(stats.precipProbMax)}",
+                    subtitle = precipChanceSubtitle,
                     tint = precipStatus.tint,
                     statusBg = precipStatus.bg,
                     statusBorder = precipStatus.border
                 )
+            }
 
-                val rainLimit = if (isFreezingRain || stats.precipSum > 15.0) "CRITICAL" else if (stats.precipSum > 5.0) "WARNING" else "SAFE"
-                val rainStatus = getMetricStatus(rainLimit, isDark)
-                val precipPersian = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.precipSum))}"
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 DailyMetricBadge(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     icon = Icons.Default.Umbrella,
-                    title = "ارتفاع بارندگی مایع (باران)",
+                    title = "ارتفاع بارش مایع (باران)",
                     value = "$precipPersian میلی‌متر",
-                    subtitle = if (isFreezingRain) "هشدار بحرانی: باران یخ‌زده و خطرات لایه یخی" else if (stats.precipSum > 15.0) "ریسک بالای گل‌ولای و سیلاب کوهستان" else if (stats.precipSum > 5.0) "بارش قابل توجه و لغزندگی مسیر" else "عدم بارندگی موثر مایع",
+                    subtitle = if (isFreezingRain) "هشدار بحرانی: باران یخ‌زده و لایه یخی" else if (stats.precipSum > 15.0) "ریسک بالای گل‌ولای و سیلاب" else if (stats.precipSum > 5.0) "بارش قابل توجه و لغزندگی مسیر" else "بارش مایع موثر ثبت نشده",
                     tint = rainStatus.tint,
                     statusBg = rainStatus.bg,
                     statusBorder = rainStatus.border
                 )
-            }
-
-            // Column 2
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val appLimit = if (stats.appMin < -20.0) "CRITICAL" else if (stats.appMin < -10.0) "WARNING" else "SAFE"
-                val appStatus = getMetricStatus(appLimit, isDark)
-                val absAppMin = kotlin.math.abs(stats.appMin)
-                val absAppMax = kotlin.math.abs(stats.appMax)
-                val appMinSign = if (stats.appMin < 0.0) "-" else if (stats.appMin > 0.0) "+" else ""
-                val appMaxSign = if (stats.appMax < 0.0) "-" else if (stats.appMax > 0.0) "+" else ""
-                val appMinP = "\u200E$appMinSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppMin))}"
-                val appMaxP = "\u200E$appMaxSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppMax))}"
                 DailyMetricBadge(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     icon = Icons.Default.SevereCold,
                     title = "سرمای حسی قله (سوزباد)",
-                    value = "$appMinP° الی $appMaxP°C",
+                    value = "$appMinP° الی $appMaxP°",
                     subtitle = "سرمای موثر ناشی از سرعت باد",
                     tint = appStatus.tint,
                     statusBg = appStatus.bg,
                     statusBorder = appStatus.border
                 )
+            }
 
-                val uvLimit = if (stats.uvMax >= 8.0) "CRITICAL" else if (stats.uvMax >= 3.0) "WARNING" else "SAFE"
-                val uvStatus = getMetricStatus(uvLimit, isDark)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 DailyMetricBadge(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     icon = Icons.Default.WbSunny,
                     title = "شدت فرابنفش تراز نهایی",
                     value = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.uvMax))} UVI",
@@ -13065,15 +13529,12 @@ fun DailyDetailExpandablePanel(
                     statusBg = uvStatus.bg,
                     statusBorder = uvStatus.border
                 )
-
-                val snowLimit = if (stats.snowfallSum > 25.0) "CRITICAL" else if (stats.snowfallSum > 5.0) "WARNING" else "SAFE"
-                val snowStatus = getMetricStatus(snowLimit, isDark)
-                val snowPersian = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.snowfallSum))}"
                 DailyMetricBadge(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                     icon = Icons.Default.AcUnit,
                     title = "انباشت برف تازه قله",
                     value = "$snowPersian سانتی‌متر",
-                    subtitle = if (stats.snowfallSum > 25.0) "ریسک بالای سقوط بهمن و محو پوشش مسیر" else if (stats.snowfallSum > 5.0) "نشست برف و کندی حرکت" else "شرایط نرمال پوشش برف مسیر",
+                    subtitle = if (stats.snowfallSum > 25.0) "ریسک بالای سقوط بهمن" else if (stats.snowfallSum > 5.0) "نشست برف و کندی حرکت" else "شرایط نرمال پوشش برف مسیر",
                     tint = snowStatus.tint,
                     statusBg = snowStatus.bg,
                     statusBorder = snowStatus.border
@@ -13088,16 +13549,16 @@ fun DailyDetailExpandablePanel(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. Daylight & Sun Windows (Neutral slate style)
-            DailyLongMetricPanel(
-                icon = Icons.Default.WbSunny,
-                title = "زمان‌بندی روشنایی روز و بازه صعود آفتاب",
-                value = "طلوع خورشید: ${stats.sunriseTime}   |   غروب خورشید: ${stats.sunsetTime}",
-                subtitle = "ساعات ایمن نوری تراز قله. از صعود بدون ابزار پیشرفته روشنایی جلوگیری شود.",
+            // 1. Daylight & Sun Windows (Structured slate style)
+            SunlightWindowPanel(
+                sunrise = stats.sunriseTime,
+                sunset = stats.sunsetTime,
+                daylightDuration = stats.daylightDuration,
                 tint = if (isDark) Color(0xFFE2E8F0) else Color(0xFF1E293B),
                 bg = if (isDark) Color(0xFF1E293B).copy(alpha = 0.5f) else Color(0xFFF1F5F9),
                 border = BorderStroke(1.dp, if (isDark) Color(0xFF334155).copy(alpha = 0.3f) else Color(0xFFE2E8F0)),
-                iconTint = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+                iconTint = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569),
+                isDark = isDark
             )
 
             // 2. Night Atmosphere & Moon Tracking (Beautiful Lunar Slate Style with Dynamic Climbing Brightness)
@@ -13107,43 +13568,46 @@ fun DailyDetailExpandablePanel(
             val moonAltSign = if (stats.climbMoonAltitude < 0.0) "-" else ""
             val moonAltitudeFormatted = "\u200E$moonAltSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absMoonAlt))}"
             
-            val climbMoonStatusText = if (stats.climbMoonAltitude >= 0.0) {
-                "ماه بالای خط افق قله (زاویه ارتفاع: $moonAltitudeFormatted° / بازتاب اتمسفری مؤثر: $effectiveIllumFormatted٪)"
-            } else {
-                "ماه زیر خط افق کوهستان (تاریکی مطلق / بازتاب مؤثر: ۰٪)"
-            }
-            
-            val moonAdvisoryText = if (stats.climbMoonAltitude >= 0.0) {
+            val moonAboveHorizon = stats.climbMoonAltitude >= 0.0
+
+            val moonAdvisoryText = if (moonAboveHorizon) {
                 if (stats.climbEffectiveIllum >= 45.0) {
-                    "مهتاب بسیار درخشان و بازتاب مطلوب محیطی؛ دید مناسب چشمی روی یخچال‌ها و شیب‌ها جهت کاهش خستگی چشم و ذخیره انرژی باتری هدلامپ."
+                    "مهتاب درخشان؛ دید محیطی مناسب روی یخچال‌ها. برای احتیاط باتری هدلامپ را همراه داشته باشید."
                 } else {
-                    "مهتاب ضعیف یا زاویه تابش کم؛ عدم تشخیص کامل جزئیات دوردست؛ پایش مستمر پاکوب با هدلامپ و مسیریاب فعال آفلاین الزامی است."
+                    "مهتاب ضعیف؛ جزئیات دوردست تشخیص‌پذیر نیست. هدلامپ پرقدرت و مسیریاب آفلاین الزامی است."
                 }
             } else {
-                "ماه در ساعت صعود شبانه (۲ بامداد) زیر افق است؛ ظلمت و تاریکی مطلق کوهستان. همراه داشتن هدلامپ پرقدرت (بالای ۳۰۰ لومن) و باتری پشتیبان کاملاً الزامی است."
+                "تاریکی مطلق کوهستان؛ هدلامپ بالای ۳۰۰ لومن و باتری پشتیبان الزامی است."
             }
 
-            DailyLongMetricPanel(
-                icon = Icons.Default.NightsStay,
-                title = "پایش اتمسفر شب و فاز ماه (جهت ناوبری تاریکی صعود)",
-                value = "وضعیت فاز ماه: ${stats.moonName} (${rawIllumFormatted}٪)\nپایش اتمسفر ۲ بامداد آلپاین: $climbMoonStatusText\nطلوع ماه: ${stats.moonriseTime}   |   غروب ماه: ${stats.moonsetTime}",
-                subtitle = "تحلیل فنی ناوبری: $moonAdvisoryText",
+            MoonAtmospherePanel(
+                moonName = stats.moonName,
+                moonEmoji = stats.moonEmoji,
+                moonIllumination = rawIllumFormatted,
+                moonrise = stats.moonriseTime,
+                moonset = stats.moonsetTime,
+                moonAltitudeText = moonAltitudeFormatted,
+                effectiveIllumination = effectiveIllumFormatted,
+                isMoonAboveHorizon = moonAboveHorizon,
+                advisory = moonAdvisoryText,
                 tint = if (isDark) Color(0xFFC7D2FE) else Color(0xFF3F51B5),
                 bg = if (isDark) Color(0xFF131A2D) else Color(0xFFECF0FA),
                 border = BorderStroke(1.dp, if (isDark) Color(0xFF818CF8).copy(alpha = 0.15f) else Color(0xFFC5CAE9)),
-                emojiBadge = stats.moonEmoji
+                isDark = isDark
             )
 
             // 3. Alpine Start & Turnaround Windows (Dynamic Warning/Safety Adaptive Style)
             val alpineColor = stats.safetyBadgeColor
-            DailyLongMetricPanel(
-                icon = Icons.AutoMirrored.Filled.DirectionsRun,
-                title = "پنجره طلایی آلپاین و آخرین ضرب‌الاجل بازگشت قله",
-                value = stats.alpineStart,
-                subtitle = stats.descentDeadline,
+            AlpineWindowPanel(
+                startTime = stats.alpineStartTime,
+                endTime = stats.alpineStartEndTime,
+                deadlineTime = stats.alpineDeadlineTime,
+                isConservative = stats.alpineConservative,
+                isDescentUrgent = stats.descentUrgent,
                 tint = alpineColor,
                 bg = alpineColor.copy(alpha = 0.05f),
-                border = BorderStroke(1.2.dp, alpineColor.copy(alpha = 0.25f))
+                border = BorderStroke(1.2.dp, alpineColor.copy(alpha = 0.25f)),
+                isDark = isDark
             )
         }
     }
@@ -13151,6 +13615,7 @@ fun DailyDetailExpandablePanel(
 
 @Composable
 fun DailyMetricBadge(
+    modifier: Modifier = Modifier,
     icon: ImageVector,
     title: String,
     value: String,
@@ -13160,7 +13625,7 @@ fun DailyMetricBadge(
     statusBorder: BorderStroke
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         border = statusBorder,
         colors = CardDefaults.cardColors(
@@ -13184,7 +13649,10 @@ fun DailyMetricBadge(
                     text = title,
                     fontSize = 8.sp,
                     fontWeight = FontWeight.Bold,
-                    color = getTextColor(0.55f)
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
             Spacer(modifier = Modifier.height(6.dp))
@@ -13192,13 +13660,18 @@ fun DailyMetricBadge(
                 text = value,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Black,
-                color = tint
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = subtitle,
                 fontSize = 8.sp,
                 lineHeight = 10.sp,
                 color = getTextColor(0.6f),
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 1.dp)
             )
         }
@@ -13206,72 +13679,512 @@ fun DailyMetricBadge(
 }
 
 @Composable
-fun DailyLongMetricPanel(
-    icon: ImageVector,
-    title: String,
-    value: String,
-    subtitle: String,
+fun SunlightWindowPanel(
+    sunrise: String,
+    sunset: String,
+    daylightDuration: String,
     tint: Color,
     bg: Color,
     border: BorderStroke,
-    emojiBadge: String? = null,
-    iconTint: Color = tint
+    iconTint: Color,
+    isDark: Boolean
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         border = border,
-        colors = CardDefaults.cardColors(
-            containerColor = bg
-        )
+        colors = CardDefaults.cardColors(containerColor = bg)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(12.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = iconTint,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
+            // هدر: عنوان + برچسب بازه نور
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.WbSunny,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "زمان‌بندی روشنایی روز",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(100),
+                    color = tint.copy(alpha = if (isDark) 0.10f else 0.07f),
+                    border = BorderStroke(0.8.dp, tint.copy(alpha = 0.22f))
+                ) {
                     Text(
-                        text = title,
-                        fontSize = 9.sp,
+                        text = "بازه صعود آفتاب",
+                        fontSize = 7.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = getTextColor(0.55f)
+                        color = tint,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1
                     )
                 }
-                Spacer(modifier = Modifier.height(5.dp))
-                Text(
-                    text = value,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    fontWeight = FontWeight.Black,
-                    color = tint
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // طلوع و غروب خورشید در دو کارت هم‌اندازه
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DailyTimeChip(
+                    icon = Icons.Default.KeyboardArrowUp,
+                    label = "طلوع خورشید",
+                    value = sunrise,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
                 )
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = subtitle,
-                    fontSize = 8.5.sp,
-                    lineHeight = 11.sp,
-                    color = getTextColor(0.65f)
+                DailyTimeChip(
+                    icon = Icons.Default.KeyboardArrowDown,
+                    label = "غروب خورشید",
+                    value = sunset,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
                 )
             }
-            if (emojiBadge != null) {
-                Spacer(modifier = Modifier.width(12.dp))
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // مدت روشنایی روز
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(tint.copy(alpha = if (isDark) 0.06f else 0.04f))
+                    .border(0.8.dp, tint.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.WbSunny,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "مدت روشنایی روز",
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = getTextColor(0.5f),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = daylightDuration,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Black,
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = "صعود و فرود را داخل بازه نور کافی برنامه‌ریزی کنید؛ چراغ سر برای احتیاط همراه باشد.",
+                fontSize = 8.5.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = getTextColor(0.7f)
+            )
+        }
+    }
+}
+
+@Composable
+fun AlpineWindowPanel(
+    startTime: String,
+    endTime: String,
+    deadlineTime: String,
+    isConservative: Boolean,
+    isDescentUrgent: Boolean,
+    tint: Color,
+    bg: Color,
+    border: BorderStroke,
+    isDark: Boolean
+) {
+    val warningColor = if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
+    val hasWindow = startTime != "—" && endTime != "—" && deadlineTime != "—"
+    val badgeText = when {
+        !hasWindow -> "داده نامشخص"
+        isConservative -> "شروع محافظه‌کارانه"
+        else -> "شروع استاندارد"
+    }
+    val badgeColor = when {
+        !hasWindow -> getTextColor(0.55f)
+        isConservative -> warningColor
+        else -> tint
+    }
+    val deadlineColor = if (isDescentUrgent) warningColor else tint
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = border,
+        colors = CardDefaults.cardColors(containerColor = bg)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+        ) {
+            // هدر: عنوان + وضعیت شروع
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.DirectionsRun,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = emojiBadge,
-                    fontSize = 24.sp,
-                    modifier = Modifier.padding(end = 4.dp)
+                    text = "پنجره طلایی آلپاین",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(100),
+                    color = badgeColor.copy(alpha = if (isDark) 0.12f else 0.08f),
+                    border = BorderStroke(0.8.dp, badgeColor.copy(alpha = 0.25f))
+                ) {
+                    Text(
+                        text = badgeText,
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // شروع و پایان بازه حرکت طلایی
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DailyTimeChip(
+                    icon = Icons.Default.PlayArrow,
+                    label = "شروع حرکت",
+                    value = startTime,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+                DailyTimeChip(
+                    icon = Icons.Default.Flag,
+                    label = "پایان بازه شروع",
+                    value = endTime,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
                 )
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // آخرین ضرب‌الاجل بازگشت
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(deadlineColor.copy(alpha = if (isDark) 0.08f else 0.05f))
+                    .border(0.8.dp, deadlineColor.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Timer,
+                    contentDescription = null,
+                    tint = deadlineColor,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "آخرین ضرب‌الاجل بازگشت قله",
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = getTextColor(0.5f),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = deadlineTime,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Black,
+                        color = deadlineColor,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = if (isDescentUrgent) {
+                            "بازگشت الزامی قبل از ناپایداری ظهر"
+                        } else {
+                            "بازه فرود ایمن پیش از تغییر جبهه"
+                        },
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = getTextColor(0.62f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = when {
+                    !hasWindow -> "اطلاعات زمان‌بندی پنجره آلپاین در دسترس نیست؛ برنامه حرکت را با احتیاط و بر اساس شرایط میدانی تنظیم کنید."
+                    isConservative -> "به دلیل ناپایداری جوی، شروع حرکت با تأخیر محافظه‌کارانه و بازگشت زودهنگام برنامه‌ریزی شود."
+                    else -> "حرکت زودهنگام استاندارد؛ پیش از گرم شدن هوا و ناپایداری ظهرگاهی به کمپ بازگردید."
+                },
+                fontSize = 8.5.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = getTextColor(0.7f)
+            )
+        }
+    }
+}
+
+@Composable
+fun MoonAtmospherePanel(
+    moonName: String,
+    moonEmoji: String,
+    moonIllumination: String,
+    moonrise: String,
+    moonset: String,
+    moonAltitudeText: String,
+    effectiveIllumination: String,
+    isMoonAboveHorizon: Boolean,
+    advisory: String,
+    tint: Color,
+    bg: Color,
+    border: BorderStroke,
+    isDark: Boolean
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = border,
+        colors = CardDefaults.cardColors(containerColor = bg)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+        ) {
+            // هدر: عنوان + برچسب کاربرد
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.NightsStay,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "پایش اتمسفر شب و فاز ماه",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(100),
+                    color = tint.copy(alpha = if (isDark) 0.12f else 0.08f),
+                    border = BorderStroke(0.8.dp, tint.copy(alpha = 0.25f))
+                ) {
+                    Text(
+                        text = "ناوبری تاریکی صعود",
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = tint,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // فاز ماه و درصد روشنایی
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = moonEmoji,
+                    fontSize = 26.sp,
+                    lineHeight = 26.sp
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "فاز ماه: $moonName",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Black,
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "روشنایی قرص ماه: $moonIllumination٪",
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = getTextColor(0.62f),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // طلوع و غروب ماه در دو کارت هم‌اندازه
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DailyTimeChip(
+                    icon = Icons.Default.KeyboardArrowUp,
+                    label = "طلوع ماه",
+                    value = moonrise,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+                DailyTimeChip(
+                    icon = Icons.Default.KeyboardArrowDown,
+                    label = "غروب ماه",
+                    value = moonset,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // وضعیت ماه در ساعت صعود شبانه (۲ بامداد)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(tint.copy(alpha = if (isDark) 0.08f else 0.05f))
+                    .border(0.8.dp, tint.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.NightsStay,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isMoonAboveHorizon) "ماه در ۲ بامداد بالای افق قله است" else "ماه در ۲ بامداد زیر افق قله است",
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(1.dp))
+                    Text(
+                        text = if (isMoonAboveHorizon) {
+                            "زاویه ارتفاع: $moonAltitudeText° • بازتاب مؤثر: $effectiveIllumination٪"
+                        } else {
+                            "تاریکی مطلق • بازتاب مؤثر: ۰٪"
+                        },
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = getTextColor(0.62f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = advisory,
+                fontSize = 8.5.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = getTextColor(0.7f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun DailyTimeChip(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    tint: Color,
+    isDark: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isDark) Color.White.copy(alpha = 0.03f) else Color.Black.copy(alpha = 0.025f))
+            .border(0.8.dp, tint.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint.copy(alpha = 0.85f),
+            modifier = Modifier.size(13.dp)
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                fontSize = 7.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = getTextColor(0.5f),
+                maxLines = 1
+            )
+            Text(
+                text = value,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Black,
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

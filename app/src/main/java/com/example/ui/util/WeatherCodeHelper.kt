@@ -6,6 +6,58 @@ import androidx.compose.ui.graphics.vector.ImageVector
 
 object WeatherCodeHelper {
 
+    // WMO codes that represent snow or freezing/ice precipitation.
+    private val snowOrIceCodes = setOf(56, 57, 66, 67, 71, 73, 75, 77, 85, 86)
+
+    // WMO codes that represent liquid rain/showers (may turn to snow when temperature is <= 0°C).
+    private val rainCodes = setOf(51, 53, 55, 61, 63, 65, 80, 81, 82, 95, 96, 99)
+
+    fun isSnowOrIcePrecipitation(weatherCode: Int?, temperatureC: Double? = null): Boolean {
+        val code = weatherCode ?: return false
+        if (code in snowOrIceCodes) return true
+        return temperatureC != null && temperatureC <= 0.0 && code in rainCodes
+    }
+
+    /**
+     * Converts a liquid-rain WMO code to its snowfall equivalent at/below freezing
+     * and vice versa above +2°C. Keeps the precipitation phase consistent with the
+     * selected climbing altitude before choosing the rain/snow probability icon.
+     */
+    fun normalizePrecipitationCode(weatherCode: Int, temperatureC: Double?): Int {
+        val temp = temperatureC ?: return weatherCode
+        return when {
+            temp <= 0.0 -> when (weatherCode) {
+                61, 80 -> 71
+                63, 81 -> 73
+                65, 82 -> 75
+                else -> weatherCode
+            }
+            temp > 2.0 -> when (weatherCode) {
+                71, 85 -> 61
+                73, 86 -> 63
+                75 -> 65
+                else -> weatherCode
+            }
+            else -> weatherCode
+        }
+    }
+
+    /**
+     * Chooses the precipitation-probability icon: ice/snowflake for snow or freezing
+     * precipitation, water drop for liquid rain. Used anywhere the UI shows the
+     * precipitation probability percentage so rain/snow are visually distinguishable.
+     */
+    fun getPrecipitationTypeIcon(
+        weatherCode: Int?,
+        temperatureC: Double? = null,
+        snowOverride: Boolean = false
+    ): ImageVector =
+        if (snowOverride || isSnowOrIcePrecipitation(weatherCode, temperatureC)) {
+            Icons.Default.AcUnit
+        } else {
+            Icons.Default.WaterDrop
+        }
+
     fun getDescription(code: Int, isDay: Int? = 1): String {
         val isNight = isDay == 0
         return when (code) {
