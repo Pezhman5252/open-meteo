@@ -3447,21 +3447,117 @@ fun MountainHeroCard(
 
                         val frozenColor = if (isDark) Color(0xFF00E5FF) else Color(0xFF006064)
 
-                        // ✅ Card Border & Background ALWAYS reflect true weather safety color (stepSafetyColor)
+                        // 3-hour precipitation outlook for this altitude step, using the
+                        // same altitude-adjusted snow/rain phase logic as the other cards.
+                        val stepPrecip = remember(
+                            weather.current,
+                            weather.hourly,
+                            weather.utcOffsetSeconds,
+                            step,
+                            mountain.altitude,
+                            mountain.name,
+                            mountain.latitude,
+                            mountain.longitude
+                        ) {
+                            val cur = weather.current
+                            if (cur == null) {
+                                null
+                            } else {
+                                val stepCurrent = MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+                                    cur = cur,
+                                    hourly = weather.hourly,
+                                    mountainAltitude = mountain.altitude,
+                                    targetAltitude = step,
+                                    mountainName = mountain.name,
+                                    lat = mountain.latitude,
+                                    lon = mountain.longitude,
+                                    apiUtcOffsetSeconds = weather.utcOffsetSeconds
+                                )
+                                val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
+                                    apiUtcOffsetSeconds = weather.utcOffsetSeconds,
+                                    name = mountain.name,
+                                    latitude = mountain.latitude,
+                                    longitude = mountain.longitude
+                                )
+                                val currentHourIdx = MountaineeringHelper.findHourlyIndexForCurrent(
+                                    current = cur,
+                                    hourly = weather.hourly,
+                                    offsetHours = offsetHours
+                                )
+                                resolvePrecipitationOutlook(
+                                    hourly = weather.hourly,
+                                    index = currentHourIdx,
+                                    fallbackWeatherCode = stepCurrent.weatherCode,
+                                    fallbackTemperatureC = stepCurrent.temperature2m,
+                                    fallbackSnowfallCm = stepCurrent.snowfall ?: 0.0,
+                                    temperatureOffsetC = (mountain.altitude - step) * 0.0065,
+                                    hours = 3,
+                                    currentHourWeatherCode = stepCurrent.weatherCode,
+                                    currentHourTemperatureC = stepCurrent.temperature2m
+                                )
+                            }
+                        }
+
+                        val zoneLabel = when {
+                            isSummit -> "قله"
+                            else -> {
+                                val zRatio = step.toDouble() / mountain.altitude
+                                when {
+                                    zRatio <= 0.35 -> "کوهپایه"
+                                    zRatio <= 0.62 -> "دامنه صعود"
+                                    zRatio <= 0.85 -> "یال صعود"
+                                    else -> "شانه قله"
+                                }
+                            }
+                        }
+
                         val stepCardBorder = if (isSelected) {
-                            BorderStroke(2.2.dp, stepSafetyColor)
+                            BorderStroke(1.8.dp, stepSafetyColor)
                         } else {
-                            BorderStroke(1.2.dp, stepSafetyColor.copy(alpha = if (isDark) 0.35f else 0.45f))
+                            BorderStroke(1.dp, stepSafetyColor.copy(alpha = if (isDark) 0.24f else 0.30f))
                         }
 
                         val stepCardBg = if (isSelected) {
-                            stepSafetyColor.copy(alpha = if (isDark) 0.35f else 0.25f)
+                            if (isDark) Color(0xFF1A2333) else Color(0xFFF1F6FC)
                         } else {
-                            stepSafetyColor.copy(alpha = if (isDark) 0.10f else 0.05f)
+                            if (isDark) Color(0xFF121A28) else Color(0xFFF8FAFC)
                         }
 
                         // Oxygen density using actual barometric pressure
                         val oxygenPct = (estPressureAtStep / 1013.25) * 100
+
+                        val stepPrecipAvailable = stepPrecip?.probabilityAvailable == true
+                        val stepPrecipProbability = stepPrecip?.probability ?: 0
+                        val stepPrecipActive = stepPrecipAvailable && stepPrecipProbability > 0
+                        val stepPrecipIsSnow = stepPrecip?.isSnow == true
+                        val stepPrecipColor = when {
+                            !stepPrecipActive -> getTextColor(0.55f)
+                            stepPrecipIsSnow -> if (isDark) Color(0xFF81D4FA) else Color(0xFF0277BD)
+                            else -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0288D1)
+                        }
+                        val stepPrecipIcon = WeatherCodeHelper.getPrecipitationTypeIcon(
+                            weatherCode = stepPrecip?.weatherCode,
+                            temperatureC = null,
+                            snowOverride = stepPrecipIsSnow
+                        )
+                        val stepPrecipText = if (stepPrecipAvailable) {
+                            "٪${PersianDateHelper.formatToPersianDigits(stepPrecipProbability)}"
+                        } else {
+                            "—"
+                        }
+
+                        val formattedWindStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", estWindAtStep))
+                        val windColor = if (estWindAtStep > 35.0) {
+                            if (isDark) Color(0xFFFF8A80) else Color(0xFFB91C1C)
+                        } else {
+                            getTextColor(0.68f)
+                        }
+                        val oxyColor = when {
+                            oxygenPct < 60 -> if (isDark) Color(0xFFFF8A80) else Color(0xFFC53030)
+                            oxygenPct < 75 -> if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
+                            else -> if (isDark) Color(0xFF00E676) else Color(0xFF2E7D32)
+                        }
+                        val oxygenText = "${PersianDateHelper.formatToPersianDigits(oxygenPct.toInt())}٪"
 
                         Card(
                             onClick = {
@@ -3471,139 +3567,171 @@ fun MountainHeroCard(
                                     onAltitudeSelected(step)
                                 }
                             },
-                            modifier = Modifier
-                                .width(135.dp),
-                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.width(150.dp),
+                            shape = RoundedCornerShape(16.dp),
                             border = stepCardBorder,
                             colors = CardDefaults.cardColors(containerColor = stepCardBg)
                         ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 12.dp, horizontal = 10.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
+                                    .padding(vertical = 11.dp, horizontal = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
+                                // Header: zone label + lock / selected marker
                                 Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
                                         imageVector = if (isSummit) Icons.Default.FilterHdr else Icons.AutoMirrored.Filled.DirectionsRun,
-                                        contentDescription = if (isSummit) "Summit Peak" else "Climbing Stage",
+                                        contentDescription = if (isSummit) "قله" else "پله صعود",
                                         tint = stepSafetyColor,
                                         modifier = Modifier.size(11.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    val zoneLabel = when {
-                                        isSummit -> "قله"
-                                        else -> {
-                                            val zRatio = step.toDouble() / mountain.altitude
-                                            when {
-                                                zRatio <= 0.35 -> "کوهپایه"
-                                                zRatio <= 0.62 -> "دامنه صعود"
-                                                zRatio <= 0.85 -> "یال صعود"
-                                                else -> "شانه قله"
-                                            }
-                                        }
-                                    }
+                                    Spacer(modifier = Modifier.width(4.dp))
                                     Text(
                                         text = zoneLabel,
-                                        fontSize = 11.sp,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = stepSafetyColor,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
                                     )
                                     if (isStepLocked) {
-                                        Spacer(modifier = Modifier.width(3.dp))
                                         Icon(
                                             imageVector = Icons.Default.Lock,
-                                            contentDescription = "Locked Level",
+                                            contentDescription = "قفل شده",
                                             tint = premiumGoldColor,
                                             modifier = Modifier.size(10.dp)
+                                        )
+                                    } else if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = "تراز انتخاب‌شده",
+                                            tint = stepSafetyColor,
+                                            modifier = Modifier.size(11.dp)
                                         )
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.height(6.dp))
+                                Spacer(modifier = Modifier.height(5.dp))
 
-                                Text(
-                                    text = "${PersianDateHelper.formatToPersianDigits(step)} متر",
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = getTextColor()
-                                )
+                                // Elevation: primary identifier
+                                Row(
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = PersianDateHelper.formatToPersianDigits(step),
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = getTextColor(),
+                                        maxLines = 1
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "متر",
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = getTextColor(0.55f),
+                                        maxLines = 1
+                                    )
+                                }
 
-                                Spacer(modifier = Modifier.height(6.dp))
+                                Spacer(modifier = Modifier.height(3.dp))
 
-                                // Real-time precise temperature
+                                // Temperature with frost marker
                                 val absTempStep = kotlin.math.abs(tempAtStep)
                                 val formattedAbsTempStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absTempStep))
                                 val tempStepSign = if (tempAtStep < -0.05) "−" else if (tempAtStep > 0.05) "+" else ""
                                 val formattedTemp = "\u200E$tempStepSign$formattedAbsTempStep°C"
-                                Text(
-                                    text = formattedTemp,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = if (isStepFrozen) frozenColor else (if (isDark) Color(0xEE00FF87) else Color(0xFF007A3E))
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = formattedTemp,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = if (isStepFrozen) frozenColor else (if (isDark) Color(0xEE00FF87) else Color(0xFF007A3E)),
+                                        maxLines = 1
+                                    )
+                                    if (isStepFrozen) {
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Icon(
+                                            imageVector = Icons.Default.AcUnit,
+                                            contentDescription = "زیر صفر",
+                                            tint = frozenColor,
+                                            modifier = Modifier.size(11.dp)
+                                        )
+                                    }
+                                }
 
-                                Spacer(modifier = Modifier.height(2.dp))
+                                Spacer(modifier = Modifier.height(1.dp))
 
-                                // Wind chill / Feels-like precise temperature
+                                // Feels-like temperature (icon + value)
                                 val absApparentStep = kotlin.math.abs(estApparentAtStep)
                                 val formattedAbsApparentStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absApparentStep))
                                 val apparentStepSign = if (estApparentAtStep < -0.05) "−" else if (estApparentAtStep > 0.05) "+" else ""
                                 val formattedApparent = "\u200E$apparentStepSign$formattedAbsApparentStep°"
-                                Text(
-                                    text = "احساس: $formattedApparent",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = getTextColor(0.55f),
-                                    maxLines = 1
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                
-                                val formattedWindStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", estWindAtStep))
-                                val windColor = if (estWindAtStep > 35.0) (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)) else getTextColor(0.55f)
-                                Text(
-                                    text = "باد: $formattedWindStep ک‌م/س",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = windColor,
-                                    maxLines = 1
-                                )
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                // Oxygen Pills - visual representation
-                                val oxyColor = when {
-                                    oxygenPct < 60 -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                                    oxygenPct < 75 -> if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
-                                    else -> if (isDark) Color(0xFF00E676) else Color(0xFF2E7D32)
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(oxyColor.copy(alpha = 0.12f))
-                                        .border(0.6.dp, oxyColor.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        Text(
-                                            text = "🫁",
-                                            fontSize = 8.5.sp
-                                        )
-                                        Text(
-                                            text = "${PersianDateHelper.formatToPersianDigits(oxygenPct.toInt())}٪",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Black,
-                                            color = oxyColor
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = Icons.Default.Thermostat,
+                                        contentDescription = "دمای احساسی",
+                                        tint = getTextColor(0.55f),
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Text(
+                                        text = formattedApparent,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = getTextColor(0.68f),
+                                        maxLines = 1
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(7.dp))
+
+                                // Compact metric strip: wind / precipitation / oxygen
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f))
+                                        .border(0.6.dp, getTextColor(0.07f), RoundedCornerShape(9.dp))
+                                        .padding(horizontal = 7.dp, vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    AltitudeMetricItem(
+                                        icon = Icons.Default.Air,
+                                        value = formattedWindStep,
+                                        tint = windColor
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(11.dp)
+                                            .background(getTextColor(0.10f))
+                                    )
+                                    AltitudeMetricItem(
+                                        icon = stepPrecipIcon,
+                                        value = stepPrecipText,
+                                        tint = stepPrecipColor
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(11.dp)
+                                            .background(getTextColor(0.10f))
+                                    )
+                                    AltitudeMetricItem(
+                                        prefix = "O₂",
+                                        value = oxygenText,
+                                        tint = oxyColor
+                                    )
                                 }
                             }
                         }
@@ -14186,6 +14314,44 @@ private fun DailyTimeChip(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+@Composable
+private fun AltitudeMetricItem(
+    icon: ImageVector? = null,
+    prefix: String? = null,
+    value: String,
+    tint: Color
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(10.dp)
+            )
+        }
+        if (prefix != null) {
+            Text(
+                text = prefix,
+                fontSize = 7.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = getTextColor(0.52f),
+                maxLines = 1
+            )
+        }
+        Text(
+            text = value,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Black,
+            color = tint,
+            maxLines = 1
+        )
     }
 }
 
