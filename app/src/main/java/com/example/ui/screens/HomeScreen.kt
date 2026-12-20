@@ -2108,6 +2108,118 @@ fun DayGoldenSummary(
     }
 }
 
+internal enum class HeroAlertLevel { SAFE, CAUTION, DANGER }
+
+/**
+ * Resolves a single, always-visible hero status from the current altitude-adjusted
+ * conditions. Keeping the status space permanent prevents layout jumps while the
+ * user switches between altitude steps.
+ */
+internal fun resolveHeroAlertLevel(
+    windSpeed: Double,
+    windGusts: Double,
+    apparentTemp: Double,
+    airTemp: Double,
+    oxygenPct: Double,
+    precipitationProbability: Int? = null,
+    weatherCode: Int = 0
+): HeroAlertLevel {
+    if (
+        windSpeed >= 38.0 ||
+        windGusts >= 55.0 ||
+        apparentTemp <= -15.0 ||
+        airTemp <= -20.0 ||
+        airTemp >= 35.0 ||
+        apparentTemp >= 40.0 ||
+        oxygenPct < 60.0 ||
+        weatherCode >= 95
+    ) {
+        return HeroAlertLevel.DANGER
+    }
+    if (
+        windSpeed >= 25.0 ||
+        windGusts >= 40.0 ||
+        apparentTemp <= -5.0 ||
+        airTemp <= -5.0 ||
+        airTemp >= 30.0 ||
+        apparentTemp >= 33.0 ||
+        oxygenPct < 75.0 ||
+        (precipitationProbability != null && precipitationProbability >= 60)
+    ) {
+        return HeroAlertLevel.CAUTION
+    }
+    return HeroAlertLevel.SAFE
+}
+
+private fun compactHeroWeatherLabel(code: Int, isDay: Int?): String = when (code) {
+    0 -> if (isDay == 0) "آسمان صاف" else "آفتابی"
+    1 -> "کمی ابری"
+    2 -> "نیمه‌ابری"
+    3 -> "ابری"
+    45, 48 -> "مه‌آلود"
+    51, 53, 55, 56, 57 -> "نم‌نم"
+    61, 63, 65, 66, 67, 80, 81, 82 -> "بارانی"
+    71, 73, 75, 77, 85, 86 -> "برفی"
+    95, 96, 99 -> "رعدوبرق"
+    else -> "متغیر"
+}
+
+@Composable
+private fun HeroMetricItem(
+    modifier: Modifier = Modifier,
+    icon: ImageVector,
+    label: String,
+    value: String,
+    color: Color,
+    mutedColor: Color,
+    unit: String? = null
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = color.copy(alpha = 0.9f),
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = mutedColor,
+                maxLines = 1
+            )
+        }
+        Spacer(modifier = Modifier.height(5.dp))
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = value,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Black,
+                color = color,
+                maxLines = 1
+            )
+            if (unit != null) {
+                Spacer(modifier = Modifier.width(2.dp))
+                Text(
+                    text = unit,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = mutedColor,
+                    modifier = Modifier.padding(bottom = 2.dp),
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun MountainHeroCard(
     mountain: MountainEntity,
@@ -2345,8 +2457,18 @@ fun MountainHeroCard(
         (activePressure / 1013.25) * 100.0
     }
 
-    // 5. Rapid Change Safety Threshold Alert
-    val isHazardousLevel = activeWind >= 38.0 || activeGusts >= 55.0 || activeApparent <= -15.0 || activeTemp <= -20.0
+    // 5. Dynamic always-visible safety status (never collapses when altitude changes).
+    val heroAlertLevel = resolveHeroAlertLevel(
+        windSpeed = activeWind,
+        windGusts = activeGusts,
+        apparentTemp = activeApparent,
+        airTemp = activeTemp,
+        oxygenPct = activeOxygenPct,
+        precipitationProbability = precipitationOutlook.probability.takeIf {
+            precipitationOutlook.probabilityAvailable
+        },
+        weatherCode = current?.weatherCode ?: 0
+    )
 
     // Dynamic Freezing Level Assessment
     val freezingSummary = remember(freezingLevelHeight, mountain.altitude) {
@@ -2750,347 +2872,513 @@ fun MountainHeroCard(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // RealFeel Composite Box for Selected Active Altitude
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(
-                            if (isDark) Color(0xFF0F1420) else Color(0xFFF1F5F9)
-                        )
-                        .border(
-                            1.dp,
-                            if (isHazardousLevel) {
-                                if (isDark) Color(0xFFFF5252).copy(alpha = 0.6f) else Color(0xFFB91C1C).copy(alpha = 0.6f)
-                            } else {
-                                getAccentColor().copy(alpha = 0.25f)
-                            },
-                            RoundedCornerShape(22.dp)
-                        )
-                        .padding(16.dp)
-                ) {
-                    // 5. Rapid Hazard Alert Banner inside Hero Card if threshold crossed
-                    if (isHazardousLevel) {
-                        val infiniteTransition = rememberInfiniteTransition(label = "rapidHazardPulse")
-                        val alertAlpha by infiniteTransition.animateFloat(
-                            initialValue = 0.45f,
-                            targetValue = 1.0f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 900, easing = LinearEasing),
-                                repeatMode = RepeatMode.Reverse
-                            ),
-                            label = "alertAlpha"
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)).copy(alpha = 0.15f * alertAlpha)
-                                )
-                                .border(
-                                    1.dp,
-                                    (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)).copy(alpha = alertAlpha),
-                                    RoundedCornerShape(12.dp)
-                                )
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Warning,
-                                contentDescription = "Rapid Hazard Alert",
-                                tint = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            val absAppAlert = kotlin.math.abs(activeApparent)
-                            val pAppAlertFormatted = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppAlert))
-                            val appAlertSign = if (activeApparent < -0.05) "−" else if (activeApparent > 0.05) "+" else ""
-                            val pWindAlert = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeWind))
-                            Text(
-                                text = "⚠️ منطقه پرخطر در ${PersianDateHelper.formatToPersianDigits(activeAltitude)} متر (باد: $pWindAlert ک‌م/س | احساسی: \u200E$appAlertSign$pAppAlertFormatted°C)",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isDark) Color(0xFFFF8A80) else Color(0xFFB91C1C),
-                                lineHeight = 15.sp,
-                                maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(12.dp))
+                // Weather Snapshot Panel — calm, minimal, and scannable at a glance.
+                val tempColor = when {
+                    activeTemp <= 0.0 -> if (isDark) Color(0xFF63E6F0) else Color(0xFF0E7490)
+                    activeTemp < 20.0 -> if (isDark) Color(0xFF6EE7B7) else Color(0xFF15803D)
+                    else -> if (isDark) Color(0xFFFCD34D) else Color(0xFFB45309)
+                }
+                val dangerColor = if (isDark) Color(0xFFFF6B6B) else Color(0xFFB91C1C)
+                val cautionColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
+                val safeColor = if (isDark) Color(0xFF34D399) else Color(0xFF15803D)
+                val panelShape = RoundedCornerShape(24.dp)
+                val alertColor = when (heroAlertLevel) {
+                    HeroAlertLevel.DANGER -> dangerColor
+                    HeroAlertLevel.CAUTION -> cautionColor
+                    HeroAlertLevel.SAFE -> safeColor
+                }
+                val alertIcon = when (heroAlertLevel) {
+                    HeroAlertLevel.DANGER -> Icons.Default.Warning
+                    HeroAlertLevel.CAUTION -> Icons.Default.Info
+                    HeroAlertLevel.SAFE -> Icons.Default.CheckCircle
+                }
+                val panelBorderColor = when (heroAlertLevel) {
+                    HeroAlertLevel.DANGER -> alertColor.copy(alpha = 0.42f)
+                    HeroAlertLevel.CAUTION -> alertColor.copy(alpha = 0.30f)
+                    HeroAlertLevel.SAFE -> getAccentColor().copy(alpha = if (isDark) 0.16f else 0.22f)
+                }
+                val panelBackground = Brush.verticalGradient(
+                    colors = if (isDark) {
+                        listOf(Color(0xFF111A28), Color(0xFF0A0F18))
+                    } else {
+                        listOf(Color(0xFFFFFFFF), Color(0xFFF6F9FC))
                     }
+                )
 
-                    // 6. Main Prominent RealFeel Temperature Readout (centered) + 3-column metric tiles
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        // هم‌راستای «دمای شاخص» در کل اپ: دمای واقعی همیشه مقدار
-                        // اصلی بزرگ است (CurrentWeatherSection هم همین است).
-                        // پیش‌تر در شرایط سوزباد/گرما، دمای حسی بزرگ می‌شد و در
-                        // کارت دیگر دمای واقعی — کوهنورد دو دمای متفاوت می‌دید.
-                        // حالا: واقعی = بزرگ + برچسب، دمای حسی/گرما = پیل مکمل.
-                        val mainDisplayTemp = activeTemp
-                        val absMainTemp = kotlin.math.abs(mainDisplayTemp)
-                        val pMainTempFormatted = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absMainTemp))
-                        val mainSign = if (mainDisplayTemp < -0.05) "−" else if (mainDisplayTemp > 0.05) "+" else ""
+                // Dynamic status copy — the banner itself never leaves the layout.
+                val pAppAlertFormatted = PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(activeApparent))
+                )
+                val appAlertSign = if (activeApparent < -0.05) "−" else ""
+                val pWindAlert = PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.0f", activeWind)
+                )
+                val pGustAlert = PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.0f", activeGusts)
+                )
+                val pOxyAlert = PersianDateHelper.formatToPersianDigits(activeOxygenPct.toInt())
+                val pPrecipAlert = PersianDateHelper.formatToPersianDigits(precipitationOutlook.probability)
+                val pAltAlert = PersianDateHelper.formatToPersianDigits(activeAltitude)
+                val pAirAlertFormatted = PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(activeTemp))
+                )
+                val airAlertSign = if (activeTemp < -0.05) "−" else ""
+                val currentAlertWeatherCode = current?.weatherCode ?: 0
+                val genericAlertSummary =
+                    "ارتفاع $pAltAlert متر  •  باد $pWindAlert ک‌م/س  •  دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C"
 
-                        val mainLabel = "دمای واقعی هوا"
+                val hasWindDanger = activeWind >= 38.0
+                val hasGustDanger = activeGusts >= 55.0
+                val hasColdDanger = activeTemp <= -20.0 || activeApparent <= -15.0
+                val hasHeatDanger = activeTemp >= 35.0 || activeApparent >= 40.0
+                val hasOxygenDanger = activeOxygenPct < 60.0
+                val hasThunderDanger = currentAlertWeatherCode >= 95
+                val dangerCauseCount = listOf(
+                    hasWindDanger, hasGustDanger, hasColdDanger,
+                    hasHeatDanger, hasOxygenDanger, hasThunderDanger
+                ).count { it }
 
-                        Text(
-                            text = mainLabel,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.6f)
-                        )
+                val hasWindCaution = activeWind >= 25.0 || activeGusts >= 40.0
+                val hasThermalCaution = activeTemp <= -5.0 || activeApparent <= -5.0 ||
+                    activeTemp >= 30.0 || activeApparent >= 33.0
+                val hasOxygenCaution = activeOxygenPct < 75.0
+                val hasPrecipCaution = precipitationOutlook.probabilityAvailable &&
+                    precipitationOutlook.probability >= 60
+                val cautionCauseCount = listOf(
+                    hasWindCaution, hasThermalCaution, hasOxygenCaution, hasPrecipCaution
+                ).count { it }
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                val heroAlertTitle = when (heroAlertLevel) {
+                    HeroAlertLevel.DANGER -> when {
+                        dangerCauseCount > 1 -> "هشدار شرایط پرخطر"
+                        hasWindDanger || hasGustDanger -> "هشدار باد شدید"
+                        hasColdDanger -> "هشدار سرمای شدید"
+                        hasHeatDanger -> "هشدار گرمای شدید"
+                        hasOxygenDanger -> "هشدار کمبود اکسیژن"
+                        else -> "هشدار رعدوبرق"
+                    }
+                    HeroAlertLevel.CAUTION -> when {
+                        cautionCauseCount > 1 -> "شرایط نیازمند احتیاط"
+                        hasWindCaution -> "احتیاط در برابر باد"
+                        hasThermalCaution -> "احتیاط در برابر دما"
+                        hasOxygenCaution -> "احتیاط: کاهش اکسیژن"
+                        else -> "احتیاط: احتمال بارش"
+                    }
+                    HeroAlertLevel.SAFE -> "شرایط جوی مساعد"
+                }
 
-                        Row(
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "\u200E$mainSign$pMainTempFormatted°C",
-                                fontSize = 34.sp,
-                                fontWeight = FontWeight.Black,
-                                color = if (mainDisplayTemp <= 0.0) (if (isDark) Color(0xFF00E5FF) else Color(0xFF00838F)) else (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
-                            )
-
-                            // دمای شاخص مکمل (حسی/سوزباد یا گرما) — همیشه مکملِ دمای
-                            // واقعیِ اصلی، تا با CurrentWeatherSection یکی باشد.
-                            if ((activeTemp - activeApparent).let { kotlin.math.abs(it) } >= 0.5) {
-                                val absFeel = kotlin.math.abs(activeApparent)
-                                val pFeelFormatted = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absFeel))
-                                val feelSign = if (activeApparent < -0.05) "−" else if (activeApparent > 0.05) "+" else ""
-                                val feelLabel = if (activeApparent < activeTemp) "سوزباد" else "حسی"
-                                Surface(
-                                    shape = RoundedCornerShape(9.dp),
-                                    color = getTextColor(0.05f),
-                                    border = BorderStroke(0.6.dp, getTextColor(0.10f))
-                                ) {
-                                    Text(
-                                        text = "$feelLabel: \u200E$feelSign$pFeelFormatted°C",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = getTextColor(0.6f),
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                        maxLines = 1
-                                    )
-                                }
-                            } else {
-                                Text(
-                                    text = "(بدون اثر سوزباد)",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Normal,
-                                    color = getTextColor(0.45f),
-                                    modifier = Modifier.padding(bottom = 6.dp)
-                                )
-                            }
-                        }
-
-                        val heroPrecipActive = precipitationOutlook.probabilityAvailable && precipitationOutlook.probability > 0
-                        val heroPrecipColor = getPrecipitationAccentColor(heroPrecipActive)
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        // پیل فشرده احتمال بارش ۳ ساعته در تراز صعود جاری (بدون افزودن کاشی چهارم به ردیف باد/تندباد/اکسیژن)
-                        Surface(
-                            shape = RoundedCornerShape(100),
-                            color = if (heroPrecipActive) {
-                                heroPrecipColor.copy(alpha = if (isDark) 0.12f else 0.08f)
-                            } else {
-                                if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f)
-                            },
-                            border = BorderStroke(
-                                width = 1.dp,
-                                color = if (heroPrecipActive) heroPrecipColor.copy(alpha = 0.35f) else getTextColor(0.10f)
-                            )
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(
-                                        weatherCode = precipitationOutlook.weatherCode,
-                                        temperatureC = precipitationOutlook.temperatureC,
-                                        snowOverride = precipitationOutlook.isSnow
-                                    ),
-                                    contentDescription = if (precipitationOutlook.isSnow) "احتمال بارش برف" else "احتمال بارش باران",
-                                    tint = heroPrecipColor,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Column {
-                                    Text(
-                                        text = when {
-                                            !precipitationOutlook.probabilityAvailable -> "احتمال بارش: داده در دسترس نیست"
-                                            precipitationOutlook.probability <= 0 -> "بارش محتمل نیست"
-                                            else -> "احتمال بارش ۳ساعته: ٪${PersianDateHelper.formatToPersianDigits(precipitationOutlook.probability)} (${if (precipitationOutlook.isSnow) "برف" else "باران"})"
-                                        },
-                                        fontSize = 10.sp,
-                                        fontWeight = if (heroPrecipActive) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (heroPrecipActive) heroPrecipColor else getTextColor(0.52f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (heroPrecipActive && precipitationOutlook.isSnow && precipitationOutlook.snowAmountCm > 0.05) {
-                                        val snowAmt = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", precipitationOutlook.snowAmountCm))
-                                        Text(
-                                            text = "برف تازه: $snowAmt س‌م",
-                                            fontSize = 8.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = heroPrecipColor.copy(alpha = 0.85f),
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(16.dp))
-
-                        // Three equal-width metric tiles: Wind / Gusts / Oxygen
-                        val pWind = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeWind))
-                        val pGusts = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeGusts))
-                        val pOxy = PersianDateHelper.formatToPersianDigits(activeOxygenPct.toInt())
-
-                        val windTileColor = if (activeWind > 35.0) (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)) else getAccentColor()
-                        val gustTileColor = if (activeGusts > 45.0) (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)) else getAccentColor()
-                        val oxyTileColor = when {
-                            activeOxygenPct < 60.0 -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                            activeOxygenPct < 75.0 -> if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
-                            else -> if (isDark) Color(0xFF00E676) else Color(0xFF2E7D32)
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            // Wind tile
-                            Surface(
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(14.dp),
-                                color = windTileColor.copy(alpha = if (isDark) 0.08f else 0.06f),
-                                border = BorderStroke(0.8.dp, windTileColor.copy(alpha = 0.35f))
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(modifier = Modifier.height(16.dp), contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.Air,
-                                            contentDescription = "Wind",
-                                            tint = windTileColor,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "باد",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = getTextColor(0.55f),
-                                        maxLines = 1
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = "$pWind ک‌م/س",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = windTileColor,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-
-                            // Gusts tile
-                            Surface(
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(14.dp),
-                                color = gustTileColor.copy(alpha = if (isDark) 0.08f else 0.06f),
-                                border = BorderStroke(0.8.dp, gustTileColor.copy(alpha = 0.35f))
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(modifier = Modifier.height(16.dp), contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.Thunderstorm,
-                                            contentDescription = "Gusts",
-                                            tint = gustTileColor,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "تندباد",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = getTextColor(0.55f),
-                                        maxLines = 1
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = "$pGusts ک‌م/س",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = gustTileColor,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-
-                            // Oxygen tile
-                            Surface(
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(14.dp),
-                                color = oxyTileColor.copy(alpha = if (isDark) 0.08f else 0.06f),
-                                border = BorderStroke(0.8.dp, oxyTileColor.copy(alpha = 0.35f))
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(modifier = Modifier.height(16.dp), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = "🫁",
-                                            fontSize = 12.sp
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "اکسیژن",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = getTextColor(0.55f),
-                                        maxLines = 1
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = "$pOxy٪",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = oxyTileColor,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
+                val dangerRiskParts = buildList {
+                    if (hasColdDanger) add("دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C")
+                    if (hasHeatDanger) add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                    if (hasWindDanger) add("باد $pWindAlert ک‌م/س")
+                    if (hasGustDanger) add("تندباد $pGustAlert ک‌م/س")
+                    if (hasOxygenDanger) add("اکسیژن $pOxyAlert٪")
+                    if (hasThunderDanger) add("رعدوبرق")
+                }
+                val cautionRiskParts = buildList {
+                    if (hasWindCaution) {
+                        if (activeWind >= 25.0) add("باد $pWindAlert ک‌م/س")
+                        else add("تندباد $pGustAlert ک‌م/س")
+                    }
+                    if (hasThermalCaution) add("دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C")
+                    if (hasOxygenCaution) add("اکسیژن $pOxyAlert٪")
+                    if (hasPrecipCaution) add("احتمال بارش $pPrecipAlert٪")
+                }
+                val heroAlertDetail = when (heroAlertLevel) {
+                    HeroAlertLevel.SAFE -> genericAlertSummary
+                    else -> {
+                        val parts = if (heroAlertLevel == HeroAlertLevel.DANGER) dangerRiskParts else cautionRiskParts
+                        if (parts.isEmpty()) {
+                            genericAlertSummary
+                        } else {
+                            "ارتفاع $pAltAlert متر  •  ${parts.take(2).joinToString("  •  ")}"
                         }
                     }
                 }
 
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(panelShape)
+                        .background(panelBackground)
+                        .border(1.dp, panelBorderColor, panelShape)
+                        .padding(18.dp)
+                ) {
+                    // Persistent dynamic status banner — same structure and height at every altitude,
+                    // so switching altitude steps never causes a layout jump.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                alertColor.copy(
+                                    alpha = when (heroAlertLevel) {
+                                        HeroAlertLevel.DANGER -> 0.12f
+                                        HeroAlertLevel.CAUTION -> 0.10f
+                                        HeroAlertLevel.SAFE -> 0.07f
+                                    }
+                                )
+                            )
+                            .border(
+                                1.dp,
+                                alertColor.copy(
+                                    alpha = when (heroAlertLevel) {
+                                        HeroAlertLevel.DANGER -> 0.32f
+                                        HeroAlertLevel.CAUTION -> 0.28f
+                                        HeroAlertLevel.SAFE -> 0.20f
+                                    }
+                                ),
+                                RoundedCornerShape(14.dp)
+                            )
+                            .padding(horizontal = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        Icon(
+                            imageVector = alertIcon,
+                            contentDescription = heroAlertTitle,
+                            tint = alertColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = heroAlertTitle,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Black,
+                                color = alertColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = heroAlertDetail,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = alertColor.copy(alpha = 0.88f),
+                                lineHeight = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Primary readout: actual air temperature + compact condition badge.
+                    val weatherCode = current?.weatherCode ?: 0
+                    val weatherIsDay = current?.isDay ?: 1
+                    val conditionLabel = remember(weatherCode, weatherIsDay) {
+                        compactHeroWeatherLabel(weatherCode, weatherIsDay)
+                    }
+                    val conditionTint = when {
+                        WeatherCodeHelper.isSnowOrIcePrecipitation(weatherCode, activeTemp) || weatherCode in 71..77 || weatherCode in 85..86 ->
+                            if (isDark) Color(0xFF7DD3FC) else Color(0xFF0E7490)
+                        weatherCode in 51..67 || weatherCode in 80..82 || weatherCode >= 95 ->
+                            if (isDark) Color(0xFF7FB8FF) else Color(0xFF1D4ED8)
+                        weatherCode == 0 && weatherIsDay != 0 ->
+                            if (isDark) Color(0xFFFFD166) else Color(0xFFB45309)
+                        else -> getAccentColor()
+                    }
+
+                    val mainDisplayTemp = activeTemp
+                    val pMainTempFormatted = PersianDateHelper.formatToPersianDigits(
+                        String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(mainDisplayTemp))
+                    )
+                    val mainSign = if (mainDisplayTemp < -0.05) "−" else ""
+                    val feelsDiff = activeApparent - activeTemp
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "دمای واقعی هوا",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = getTextColor(0.52f),
+                                letterSpacing = 0.2.sp
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            CompositionLocalProvider(
+                                LocalLayoutDirection provides LayoutDirection.Ltr
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = "\u200E$mainSign$pMainTempFormatted",
+                                        fontSize = 38.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = tempColor
+                                    )
+                                    Text(
+                                        text = "°C",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = tempColor.copy(alpha = 0.85f),
+                                        modifier = Modifier.padding(bottom = 7.dp),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+
+                            // Feels-like (wind chill / heat) stays visually attached to the actual temperature.
+                            if (kotlin.math.abs(feelsDiff) >= 0.5) {
+                                val isColder = feelsDiff < 0.0
+                                val feelColor = if (isColder) {
+                                    if (isDark) Color(0xFF7DD3FC) else Color(0xFF0369A1)
+                                } else {
+                                    if (isDark) Color(0xFFFDBA74) else Color(0xFFC2410C)
+                                }
+                                val pFeelFormatted = PersianDateHelper.formatToPersianDigits(
+                                    String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(activeApparent))
+                                )
+                                val feelSign = if (activeApparent < -0.05) "−" else ""
+                                val feelLabel = if (isColder) "سوزباد" else "دمای محسوس"
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isColder) Icons.Default.AcUnit else Icons.Default.Thermostat,
+                                        contentDescription = null,
+                                        tint = feelColor,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "$feelLabel:",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = getTextColor(0.58f)
+                                    )
+                                    Text(
+                                        text = "\u200E$feelSign$pFeelFormatted°C",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = feelColor
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Thermostat,
+                                        contentDescription = null,
+                                        tint = getTextColor(0.45f),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "بدون تفاوت محسوس با دمای هوا",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = getTextColor(0.5f)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.width(60.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(52.dp)
+                                    .clip(RoundedCornerShape(17.dp))
+                                    .background(conditionTint.copy(alpha = if (isDark) 0.10f else 0.08f))
+                                    .border(
+                                        1.dp,
+                                        conditionTint.copy(alpha = if (isDark) 0.22f else 0.18f),
+                                        RoundedCornerShape(17.dp)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = WeatherCodeHelper.getIcon(weatherCode, weatherIsDay),
+                                    contentDescription = WeatherCodeHelper.getDescription(weatherCode, weatherIsDay),
+                                    tint = conditionTint,
+                                    modifier = Modifier.size(27.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(5.dp))
+                            Text(
+                                text = conditionLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = getTextColor(0.78f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // 3-hour precipitation summary for the active altitude.
+                    val heroPrecipAvailable = precipitationOutlook.probabilityAvailable
+                    val heroPrecipActive = heroPrecipAvailable && precipitationOutlook.probability > 0
+                    val heroPrecipColor = getPrecipitationAccentColor(heroPrecipActive)
+                    val heroPrecipValueColor = if (heroPrecipActive) {
+                        heroPrecipColor
+                    } else {
+                        getTextColor(0.48f)
+                    }
+                    val heroPrecipSubtitle = when {
+                        !heroPrecipAvailable -> "داده در دسترس نیست"
+                        precipitationOutlook.probability <= 0 -> "بارش محتمل نیست"
+                        precipitationOutlook.isSnow && precipitationOutlook.snowAmountCm > 0.05 -> {
+                            val snowAmt = PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.1f", precipitationOutlook.snowAmountCm)
+                            )
+                            "برف تازه: $snowAmt س‌م"
+                        }
+                        precipitationOutlook.isSnow -> "بارش برف"
+                        else -> "بارش باران"
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(
+                                if (heroPrecipActive) {
+                                    heroPrecipColor.copy(alpha = if (isDark) 0.10f else 0.07f)
+                                } else {
+                                    getTextColor(if (isDark) 0.035f else 0.025f)
+                                }
+                            )
+                            .border(
+                                1.dp,
+                                if (heroPrecipActive) {
+                                    heroPrecipColor.copy(alpha = 0.24f)
+                                } else {
+                                    getTextColor(0.07f)
+                                },
+                                RoundedCornerShape(15.dp)
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(heroPrecipColor.copy(alpha = if (heroPrecipActive) 0.14f else 0.07f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(
+                                    weatherCode = precipitationOutlook.weatherCode,
+                                    temperatureC = precipitationOutlook.temperatureC,
+                                    snowOverride = precipitationOutlook.isSnow
+                                ),
+                                contentDescription = if (precipitationOutlook.isSnow) "احتمال بارش برف" else "احتمال بارش باران",
+                                tint = heroPrecipColor,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "احتمال بارش ۳ ساعته",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = getTextColor(0.58f),
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = heroPrecipSubtitle,
+                                fontSize = 9.5.sp,
+                                fontWeight = if (heroPrecipActive) FontWeight.Bold else FontWeight.Medium,
+                                color = if (heroPrecipActive) heroPrecipColor else getTextColor(0.5f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = if (heroPrecipAvailable) {
+                                "${PersianDateHelper.formatToPersianDigits(precipitationOutlook.probability)}٪"
+                            } else {
+                                "—"
+                            },
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Black,
+                            color = heroPrecipValueColor,
+                            maxLines = 1
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // Quiet 3-column metric strip: wind / gusts / oxygen.
+                    val pWind = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeWind))
+                    val pGusts = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeGusts))
+                    val pOxy = PersianDateHelper.formatToPersianDigits(activeOxygenPct.toInt())
+                    val windTileColor = if (activeWind > 35.0) dangerColor else getAccentColor()
+                    val gustTileColor = if (activeGusts > 45.0) dangerColor else getAccentColor()
+                    val oxyTileColor = when {
+                        activeOxygenPct < 60.0 -> if (isDark) Color(0xFFFF6B6B) else Color(0xFFC53030)
+                        activeOxygenPct < 75.0 -> if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
+                        else -> if (isDark) Color(0xFF34D399) else Color(0xFF15803D)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        HeroMetricItem(
+                            modifier = Modifier.weight(1f),
+                            icon = Icons.Default.Air,
+                            label = "باد",
+                            value = pWind,
+                            unit = "ک‌م/س",
+                            color = windTileColor,
+                            mutedColor = getTextColor(0.54f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(36.dp)
+                                .background(getTextColor(0.09f))
+                        )
+                        HeroMetricItem(
+                            modifier = Modifier.weight(1f),
+                            icon = Icons.Default.Thunderstorm,
+                            label = "تندباد",
+                            value = pGusts,
+                            unit = "ک‌م/س",
+                            color = gustTileColor,
+                            mutedColor = getTextColor(0.54f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(36.dp)
+                                .background(getTextColor(0.09f))
+                        )
+                        HeroMetricItem(
+                            modifier = Modifier.weight(1f),
+                            icon = Icons.Default.MonitorHeart,
+                            label = "اکسیژن",
+                            value = "$pOxy٪",
+                            color = oxyTileColor,
+                            mutedColor = getTextColor(0.54f)
+                        )
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(18.dp))
-                
+
                 // Cyberpunk styled thin divider line
                 Row(
                     modifier = Modifier.fillMaxWidth(),
