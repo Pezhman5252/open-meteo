@@ -11391,8 +11391,10 @@ fun HourlyForecastSection(
                 val freezing = if (freezingRaw == null || freezingRaw < 0.0) -1.0 else freezingRaw
                 val freezingP = if (freezing < 0.0) "نامشخص" else PersianDateHelper.formatToPersianDigits(freezing.toInt())
 
-                val rawWindDir = hourly.windDirection80m?.getOrNull(absoluteIdx) ?: hourly.windDirection10m?.getOrNull(absoluteIdx) ?: 0.0
-                val windDirP = com.example.ui.util.MountaineeringHelper.getWindDirectionPersian(rawWindDir)
+                val rawWindDir = hourly.windDirection80m?.getOrNull(absoluteIdx)
+                    ?: hourly.windDirection10m?.getOrNull(absoluteIdx)
+                val windDirP = rawWindDir?.let { com.example.ui.util.MountaineeringHelper.getWindDirectionPersian(it) }
+                    ?: "نامشخص"
 
                 val qnhP = hourly.pressureMsl?.getOrNull(absoluteIdx) ?: 1013.25
                 val rawPress = com.example.ui.util.MountaineeringHelper.calculateBarometricPressure(
@@ -11451,7 +11453,7 @@ fun HourlyForecastSection(
                     freezingLevelPersian = freezingP,
                     uvIndexVal = rawHourlyUv,
                     uvIndexPersian = uvIndexP,
-                    windDirectionVal = rawWindDir,
+                    windDirectionVal = rawWindDir ?: 0.0,
                     windDirectionPersian = windDirP,
                     pressureVal = rawPress,
                     pressurePersian = pressP,
@@ -11477,7 +11479,11 @@ fun HourlyForecastSection(
                     when {
                         windPercent >= 50.0 && windDiff >= 10.0 -> {
                             val pDiff = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", windDiff))
-                            "هشدار: افزایش ۵۰٪+ سرعت باد در ساعت بعد (+$pDiff ک‌م/س)"
+                            if (item.windSpeedVal <= 0.0) {
+                                "هشدار: شروع ناگهانی باد با سرعت $pDiff ک‌م/س در ساعت بعد"
+                            } else {
+                                "هشدار: افزایش ۵۰٪+ سرعت باد در ساعت بعد (+$pDiff ک‌م/س)"
+                            }
                         }
                         tempDrop >= 5.0 -> {
                             val pDrop = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", tempDrop))
@@ -11560,7 +11566,7 @@ fun HourlyForecastSection(
                 val safetyReport = remember(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily) { getHourlySafetyReport(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily = daily) }
                 val isCurrent = item.index == currentHourIdx
                 // ساعت‌های گذشته‌ی امروز: خُفه (dim) تا از ساعات «الان» و «باقی‌مانده»
-                // متمایز شوند. قفل (فید ۰/۴ ساعت رایگان) حالت خودش را می‌سازد و
+                // متمایز شوند. قفل (۶ ساعت رایگان) حالت خودش را می‌سازد و
                 // پیشوند when زیر، قفل را قبل از past بررسی می‌کند.
                 val isPastHour = currentHourIdx >= 0 && item.index < currentHourIdx
                 val cardDimAlpha = if (isLocked) 0.55f else if (isPastHour) 0.5f else 1.0f
