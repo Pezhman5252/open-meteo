@@ -87,7 +87,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-        aidl = true
     }
     testOptions { unitTests { isIncludeAndroidResources = true } }
 }
@@ -154,6 +153,7 @@ dependencies {
     "ksp"(libs.androidx.room.compiler)
     "ksp"(libs.moshi.kotlin.codegen)
     implementation(libs.poolakey)
+    implementation(libs.bazaar.updater)
     coreLibraryDesugaring(libs.desugar.jdk.libs)
 }
 

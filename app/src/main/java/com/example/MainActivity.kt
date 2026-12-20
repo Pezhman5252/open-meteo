@@ -76,6 +76,7 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.Vazirmatn
 import com.example.ui.util.BazaarBillingManager
+import com.farsitel.bazaar.updater.NewVersionState
 import ir.cafebazaar.poolakey.entity.PurchaseState
 import com.example.ui.weather.WeatherViewModel
 import com.example.ui.weather.TicketUpdateAlert
@@ -109,9 +110,9 @@ class MainActivity : ComponentActivity() {
                 // Trigger startup server-side subscription check (if activation code exists)
                 viewModel.checkSubscriptionOnStartup(context)
 
-                // Soft Bazaar update check (official guideline: bind to the Bazaar
-                // UpdateCheckService, compare versionCode, remind at most once/day).
-                // Silently no-ops when Bazaar is absent or the app is not on Bazaar.
+                // Soft Bazaar update reminder via BazaarUpdater SDK: detects a new
+                // version (or one Bazaar already downloaded) and lets the user
+                // complete the in-app Bazaar update flow. Silent when absent/up to date.
                 viewModel.checkForBazaarUpdate(this@MainActivity)
 
                 if (BazaarBillingManager.isBazaarInstalled(context)) {
@@ -158,7 +159,7 @@ class MainActivity : ComponentActivity() {
                 viewModel.updateTheme(context)
             }
             val showBillingDialog by viewModel.showBillingDialog.collectAsStateWithLifecycle()
-            val updateReminderVersion by viewModel.updateReminderVersion.collectAsStateWithLifecycle()
+            val updateReminderState by viewModel.updateReminderState.collectAsStateWithLifecycle()
             var currentTab by remember { mutableStateOf(AppTab.Dashboard) }
 
             // ---------- «به‌روزرسانی تیکت از پشتیبانی» — silent foreground watcher ----------
@@ -326,16 +327,18 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
-                        if (updateReminderVersion > 0L) {
+                        val reminderState = updateReminderState
+                        if (reminderState != null) {
+                            val isDownloaded = reminderState == NewVersionState.NEW_VERSION_DOWNLOADED
                             AlertDialog(
                                 onDismissRequest = { viewModel.dismissUpdateReminder() },
                                 confirmButton = {
                                     Button(
-                                        onClick = { activity?.let { viewModel.openBazaarPage(it) } },
+                                        onClick = { activity?.let { viewModel.updateFromBazaar(it) } },
                                         shape = RoundedCornerShape(12.dp)
                                     ) {
                                         Text(
-                                            text = "به‌روزرسانی",
+                                            text = if (isDownloaded) "نصب به‌روزرسانی" else "به‌روزرسانی",
                                             fontFamily = Vazirmatn,
                                             fontWeight = FontWeight.Bold
                                         )
@@ -354,7 +357,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 title = {
                                     Text(
-                                        text = "نسخه جدید در دسترس است",
+                                        text = if (isDownloaded) "نسخه جدید آماده نصب است" else "نسخه جدید در دسترس است",
                                         fontFamily = Vazirmatn,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onSurface
@@ -362,7 +365,11 @@ class MainActivity : ComponentActivity() {
                                 },
                                 text = {
                                     Text(
-                                        text = "نسخه تازه‌تر «هواشناسی کوهستان» در کافه‌بازار منتشر شده است. به‌روزرسانی برای دریافت آخرین بهبودها و اصلاحات ایمنی توصیه می‌شود.",
+                                        text = if (isDownloaded) {
+                                            "کافه‌بازار نسخه تازه‌تر «هواشناسی کوهستان» را دانلود کرده است. برای تکمیل به‌روزرسانی، نصب را تأیید کنید."
+                                        } else {
+                                            "نسخه تازه‌تر «هواشناسی کوهستان» در کافه‌بازار منتشر شده است. برای دریافت آخرین بهبودها و اصلاحات ایمنی، همین‌جا به‌روزرسانی را انجام دهید."
+                                        },
                                         fontFamily = Vazirmatn,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
