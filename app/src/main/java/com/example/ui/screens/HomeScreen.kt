@@ -11100,7 +11100,8 @@ data class HourlyRiskLevels(
     val uv: RiskLevel,
     val cape: RiskLevel,
     val thunder: RiskLevel,
-    val pressure: RiskLevel?
+    val pressure: RiskLevel?,
+    val isFreezingRain: Boolean = false
 ) {
     /** Worst condition within this hour; unknown metrics are ignored. */
     val overall: RiskLevel
@@ -11168,7 +11169,8 @@ internal fun evaluateHourlyRisks(
         uv = RiskPolicy.uv(uvIndex, isNight = isNight),
         cape = RiskPolicy.cape(capeJKg),
         thunder = RiskPolicy.thunder(weatherCode),
-        pressure = RiskPolicy.pressureAtAltitude(pressureHpa.takeIf { it.isFinite() && it > 0.0 }, altitudeM)
+        pressure = RiskPolicy.pressureAtAltitude(pressureHpa.takeIf { it.isFinite() && it > 0.0 }, altitudeM),
+        isFreezingRain = isFreezingRain
     )
 }
 
@@ -11189,6 +11191,147 @@ private fun hourlyRiskLabelsAt(levels: HourlyRiskLevels, level: RiskLevel): Stri
 }
 
 private fun hourlyRiskLabel(level: RiskLevel): String = when (level) {
+    RiskLevel.DANGER -> "بحرانی"
+    RiskLevel.CAUTION -> "نیازمند احتیاط"
+    RiskLevel.SAFE -> "ایمن"
+}
+
+data class DailyRiskLevels(
+    val wind: RiskLevel,
+    val gust: RiskLevel,
+    val temperature: RiskLevel,
+    val apparent: RiskLevel,
+    val precipitation: RiskLevel,
+    val snowfall: RiskLevel,
+    val uv: RiskLevel,
+    val thunder: RiskLevel,
+    val visibility: RiskLevel? = null,
+    val humidity: RiskLevel? = null,
+    val freezing: RiskLevel? = null,
+    val cape: RiskLevel? = null,
+    val pressure: RiskLevel? = null,
+    val isFreezingRain: Boolean = false
+) {
+    /** Worst condition within this day; unknown (`null`) metrics are ignored. */
+    val overall: RiskLevel
+        get() = RiskAggregation.worstOf(
+            wind, gust, temperature, apparent, precipitation, snowfall,
+            visibility, humidity, freezing, uv, cape, thunder, pressure
+        ) ?: RiskLevel.SAFE
+}
+
+/**
+ * Evaluates the daily summary values (min/max temperature, wind maxima,
+ * accumulated rain/snow, peak probability/UV and representative weather code)
+ * through [RiskPolicy]. Hourly-level risks are merged separately.
+ */
+internal fun evaluateDailyRisks(
+    tempMaxC: Double,
+    tempMinC: Double,
+    apparentMinC: Double,
+    apparentMaxC: Double,
+    windSpeedMaxKmh: Double,
+    windGustMaxKmh: Double,
+    altitudeM: Int,
+    precipitationProbabilityMaxPct: Int?,
+    precipitationSumMm: Double,
+    snowfallSumCm: Double,
+    weatherCode: Int,
+    uvIndex: Double
+): DailyRiskLevels {
+    val precipMm = if (precipitationSumMm.isFinite()) precipitationSumMm.coerceAtLeast(0.0) else 0.0
+    val reportedSnowCm = if (snowfallSumCm.isFinite()) snowfallSumCm.coerceAtLeast(0.0) else 0.0
+    val effectiveSnowfallCm = when {
+        reportedSnowCm > 0.0 -> reportedSnowCm
+        tempMinC <= 0.5 && precipMm > 0.0 -> precipMm * 0.8
+        else -> 0.0
+    }
+    val isFreezingRain = weatherCode in setOf(56, 57, 66, 67)
+    val temperatureRisk = RiskAggregation.worstOf(
+        RiskPolicy.temperature(tempMinC, apparentMinC),
+        RiskPolicy.temperature(tempMaxC, apparentMaxC)
+    ) ?: RiskLevel.SAFE
+    val apparentRisk = RiskAggregation.worstOf(
+        RiskPolicy.apparent(apparentMinC),
+        RiskPolicy.apparent(apparentMaxC)
+    ) ?: RiskLevel.SAFE
+    return DailyRiskLevels(
+        wind = RiskPolicy.wind(windSpeedMaxKmh, windGustMaxKmh, altitudeM),
+        gust = RiskPolicy.windGust(windGustMaxKmh, altitudeM),
+        temperature = temperatureRisk,
+        apparent = apparentRisk,
+        precipitation = RiskPolicy.precipitation(
+            probabilityPct = precipitationProbabilityMaxPct,
+            amountMm = precipMm,
+            isFreezingRain = isFreezingRain,
+            period = RiskPolicy.Period.DAILY
+        ),
+        snowfall = RiskPolicy.snowfall(effectiveSnowfallCm, RiskPolicy.Period.DAILY),
+        uv = RiskPolicy.uv(uvIndex),
+        thunder = RiskPolicy.thunder(weatherCode),
+        isFreezingRain = isFreezingRain
+    )
+}
+
+internal fun HourlyRiskLevels.asDailyRiskLevels(): DailyRiskLevels = DailyRiskLevels(
+    wind = wind,
+    gust = gust,
+    temperature = temperature,
+    apparent = apparent,
+    precipitation = precipitation,
+    snowfall = snowfall,
+    uv = uv,
+    thunder = thunder,
+    visibility = visibility,
+    humidity = humidity,
+    freezing = freezing,
+    cape = cape,
+    pressure = pressure,
+    isFreezingRain = isFreezingRain
+)
+
+/** Merges two daily risk summaries, keeping the worst value of each metric. */
+internal fun mergeDailyRisks(a: DailyRiskLevels, b: DailyRiskLevels): DailyRiskLevels = DailyRiskLevels(
+    wind = maxRiskLevel(a.wind, b.wind),
+    gust = maxRiskLevel(a.gust, b.gust),
+    temperature = maxRiskLevel(a.temperature, b.temperature),
+    apparent = maxRiskLevel(a.apparent, b.apparent),
+    precipitation = maxRiskLevel(a.precipitation, b.precipitation),
+    snowfall = maxRiskLevel(a.snowfall, b.snowfall),
+    uv = maxRiskLevel(a.uv, b.uv),
+    thunder = maxRiskLevel(a.thunder, b.thunder),
+    visibility = RiskAggregation.worstOf(a.visibility, b.visibility),
+    humidity = RiskAggregation.worstOf(a.humidity, b.humidity),
+    freezing = RiskAggregation.worstOf(a.freezing, b.freezing),
+    cape = RiskAggregation.worstOf(a.cape, b.cape),
+    pressure = RiskAggregation.worstOf(a.pressure, b.pressure),
+    isFreezingRain = a.isFreezingRain || b.isFreezingRain
+)
+
+/** Adds one hour's central risk evaluation into a daily accumulator. */
+internal fun mergeDailyRisk(daily: DailyRiskLevels, hour: HourlyRiskLevels): DailyRiskLevels =
+    mergeDailyRisks(daily, hour.asDailyRiskLevels())
+
+private fun maxRiskLevel(a: RiskLevel, b: RiskLevel): RiskLevel =
+    if (b.severity > a.severity) b else a
+
+private fun dailyRiskLabelsAt(levels: DailyRiskLevels, level: RiskLevel): String {
+    val labels = mutableListOf<String>()
+    if (levels.wind == level || levels.gust == level) labels.add("باد/تندباد")
+    if (levels.temperature == level || levels.apparent == level) labels.add("دما/سوزباد")
+    if (levels.precipitation == level) labels.add("بارش")
+    if (levels.snowfall == level) labels.add("برف تازه")
+    if (levels.visibility == level) labels.add("دید/ابر")
+    if (levels.humidity == level) labels.add("رطوبت/مه")
+    if (levels.freezing == level) labels.add("تراز انجماد")
+    if (levels.uv == level) labels.add("UV")
+    if (levels.cape == level) labels.add("CAPE")
+    if (levels.thunder == level) labels.add("رعدوبرق")
+    if (levels.pressure == level) labels.add("افت فشار")
+    return labels.joinToString("، ")
+}
+
+private fun dailyRiskLabel(level: RiskLevel): String = when (level) {
     RiskLevel.DANGER -> "بحرانی"
     RiskLevel.CAUTION -> "نیازمند احتیاط"
     RiskLevel.SAFE -> "ایمن"
@@ -11231,21 +11374,6 @@ fun getMetricStatus(
         border = BorderStroke(borderWidth, tone.border),
         tint = tone.tint
     )
-}
-
-/**
- * Compatibility adapter for legacy string-based callers (daily detail is
- * migrated in a later phase); colors still come exclusively from [RiskPalette].
- */
-fun getMetricStatus(
-    level: String,
-    isDark: Boolean
-): MetricStatus = getMetricStatus(legacyMetricLevel(level), isDark)
-
-private fun legacyMetricLevel(level: String): RiskLevel = when (level) {
-    "CRITICAL" -> RiskLevel.DANGER
-    "WARNING" -> RiskLevel.CAUTION
-    else -> RiskLevel.SAFE
 }
 
 fun getHourlySafetyReport(
@@ -13076,8 +13204,9 @@ data class CompiledDailyItem(
     val weatherDesc: String,
     val worstHourIsDay: Int = 1,
     val safetyLabel: String,
-    val safetyColor: Color,
     val safetyDescription: String,
+    val riskLevel: RiskLevel,
+    val risks: DailyRiskLevels,
     val safeHoursCount: Int = 24,
     val totalHoursCount: Int = 24,
     val diurnalSwing: Double = 0.0,
@@ -13249,8 +13378,31 @@ fun DailyForecastSection(
                 longitude = mountain.longitude
             )
 
+            val dailyPrecipProbMax = (daily.precipitationProbabilityMax?.getOrNull(i) ?: 0).coerceIn(0, 100)
+            val dailyPrecipSum = daily.precipitationSum?.getOrNull(i) ?: 0.0
+            val dailySnowfallSum = daily.snowfallSum?.getOrNull(i) ?: 0.0
+            // Same inputs as the daily detail panel so its UV badge and the daily
+            // card share one central risk value.
+            val dailyUvSnowCover = dailySnowfallSum > 0.0 ||
+                (dailyPrecipSum > 0.0 && adjTempMin <= 0.0)
+            val resolvedDailyUv = com.example.ui.util.MountaineeringHelper.calculateResolvedUvIndex(
+                current = com.example.data.remote.CurrentWeather(
+                    time = "${dateStr}T12:00",
+                    isDay = 1
+                ),
+                hourly = null,
+                altitude = altitude,
+                mountainAltitude = mountain.altitude,
+                snowCover = dailyUvSnowCover,
+                snowfallRate = dailySnowfallSum,
+                daily = daily,
+                hourlyIndex = i * 24 + 12,
+                offsetHours = peakOffsetHours
+            )
+
             var safeHoursCount = 24
             var totalHoursCount = 24
+            var hourlyWorstRisks: DailyRiskLevels? = null
             // کد WMO و وضعیت روز/شبِ «بدترین ساعت» که گزارش ایمنی روز از آن انتخاب می‌شود —
             // تا آیکون/توضیح با رنگ ایمنی هم‌منبع باشند. (کد تجمیعی daily تمایز
             // روز/شب ندارد؛ طبق §21 اسکیل 0=صاف شب با 0=صاف روز یکسان است)
@@ -13362,6 +13514,28 @@ fun DailyForecastSection(
                             longitude = mountain.longitude
                         )
 
+                        val hourRisks = evaluateHourlyRisks(
+                            tempC = adjTemp,
+                            apparentC = adjApparent,
+                            windSpeedKmh = adjWindSp,
+                            windGustKmh = adjWindGusts,
+                            altitudeM = altitude,
+                            humidityPct = humidityVal.toDouble(),
+                            precipitationMm = precMm,
+                            precipProbabilityPct = (hourly.precipitationProbability?.getOrNull(absoluteHourIdx) ?: 0).coerceIn(0, 100),
+                            snowfallCm = snowfallVal,
+                            visibilityMeters = hourly.visibility?.getOrNull(absoluteHourIdx)?.takeIf { it >= 0.0 },
+                            cloudCoverPct = hourly.cloudCover?.getOrNull(absoluteHourIdx)?.takeIf { it >= 0.0 },
+                            freezingLevelM = hourly.freezingLevelHeight?.getOrNull(absoluteHourIdx)?.takeIf { it >= 0.0 },
+                            uvIndex = resolvedDailyUv,
+                            isNight = isNightHour2,
+                            capeJKg = hourly.cape?.getOrNull(absoluteHourIdx) ?: 0.0,
+                            weatherCode = hourly.weatherCode?.getOrNull(absoluteHourIdx) ?: 0,
+                            pressureHpa = adjPressureHour
+                        )
+                        hourlyWorstRisks = hourlyWorstRisks?.let { mergeDailyRisk(it, hourRisks) }
+                            ?: hourRisks.asDailyRiskLevels()
+
                         if (hourReport.status == com.example.ui.util.SafetyStatus.GREEN) {
                             localSafeCount++
                         }
@@ -13400,12 +13574,31 @@ fun DailyForecastSection(
 
             val wDesc = WeatherCodeHelper.getDescription(wCode, worstHourIsDay)
 
-            val dailyPrecipProbMax = (daily.precipitationProbabilityMax?.getOrNull(i) ?: 0).coerceIn(0, 100)
-            val dailyPrecipSum = daily.precipitationSum?.getOrNull(i) ?: 0.0
-            val dailySnowfallSum = daily.snowfallSum?.getOrNull(i) ?: 0.0
             val dailyIsSnowEvent = dailySnowfallSum > 0.0 ||
                 (dailyPrecipSum > 0.0 && adjTempMin <= 0.0) ||
                 WeatherCodeHelper.isSnowOrIcePrecipitation(rawDailyWeatherCode)
+
+            val finalApparentMin = MountaineeringHelper.calculateWindChill(adjTempMin, adjWindSpeedMax)
+            val finalApparentMax = MountaineeringHelper.calculateWindChill(adjTempMax, adjWindSpeedMax)
+            val dailySummaryRisks = evaluateDailyRisks(
+                tempMaxC = adjTempMax,
+                tempMinC = adjTempMin,
+                apparentMinC = finalApparentMin,
+                apparentMaxC = finalApparentMax,
+                windSpeedMaxKmh = adjWindSpeedMax,
+                windGustMaxKmh = adjWindGustsMax,
+                altitudeM = altitude,
+                precipitationProbabilityMaxPct = dailyPrecipProbMax,
+                precipitationSumMm = dailyPrecipSum,
+                snowfallSumCm = dailySnowfallSum,
+                weatherCode = rawDailyWeatherCode,
+                uvIndex = resolvedDailyUv
+            )
+            val dailyRisks = hourlyWorstRisks?.let { mergeDailyRisks(it, dailySummaryRisks) } ?: dailySummaryRisks
+            val finalDailyRisk = RiskAggregation.combine(finalDailyReport.status, listOf(dailyRisks.overall))
+            val engineDailyRisk = RiskAggregation.of(finalDailyReport.status)
+            val centralDailyWorse = finalDailyRisk.severity > engineDailyRisk.severity
+            val centralDailyReason = if (centralDailyWorse) dailyRiskLabelsAt(dailyRisks, finalDailyRisk) else ""
 
             val absMax = kotlin.math.abs(adjTempMax)
             val absMin = kotlin.math.abs(adjTempMin)
@@ -13419,19 +13612,15 @@ fun DailyForecastSection(
                 "هشدار: نوسان شدید دمای شبانه‌روزی (${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", diurnalSwing))} درجه تفاوت بین روز و شب) - خطر هیپوترمی ناگهانی و لزوم لایه‌بندی زودهنگام لباس و تجهیزات خواب مناسب"
             } else null
 
-            val (safetyLabelVal, safetyColorVal, safetyDescVal) = when (finalDailyReport.status) {
-                com.example.ui.util.SafetyStatus.RED -> {
-                    val c = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                    Triple("صعود پرخطر", c, "تحلیل ایمنی قله: " + finalDailyReport.description)
-                }
-                com.example.ui.util.SafetyStatus.YELLOW -> {
-                    val c = if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                    Triple("نیازمند احتیاط", c, "تحلیل ایمنی قله: " + finalDailyReport.description)
-                }
-                else -> {
-                    val c = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                    Triple("صعود مناسب", c, "تحلیل ایمنی قله: " + finalDailyReport.description)
-                }
+            val safetyLabelVal = when (finalDailyRisk) {
+                RiskLevel.DANGER -> "صعود پرخطر"
+                RiskLevel.CAUTION -> "نیازمند احتیاط"
+                RiskLevel.SAFE -> "صعود مناسب"
+            }
+            val safetyDescVal = if (centralDailyWorse && centralDailyReason.isNotEmpty()) {
+                "تحلیل ایمنی قله: تحلیل مرکزی: $centralDailyReason در سطح ${dailyRiskLabel(finalDailyRisk)} قرار دارد.\n${finalDailyReport.description}"
+            } else {
+                "تحلیل ایمنی قله: ${finalDailyReport.description}"
             }
 
             CompiledDailyItem(
@@ -13446,8 +13635,9 @@ fun DailyForecastSection(
                 weatherDesc = wDesc,
                 worstHourIsDay = worstHourIsDay,
                 safetyLabel = safetyLabelVal,
-                safetyColor = safetyColorVal,
                 safetyDescription = safetyDescVal,
+                riskLevel = finalDailyRisk,
+                risks = dailyRisks,
                 safeHoursCount = safeHoursCount,
                 totalHoursCount = totalHoursCount,
                 diurnalSwing = diurnalSwing,
@@ -13578,6 +13768,7 @@ fun DailyForecastSection(
                 filteredItems.forEach { item ->
                     val i = item.index
                     val isExpanded = expandedIndex == i
+                    val itemTone = RiskPalette.tone(item.riskLevel, isDark)
 
                     val animatedBgColor by androidx.compose.animation.animateColorAsState(
                         targetValue = if (isExpanded) {
@@ -13659,14 +13850,14 @@ fun DailyForecastSection(
                                     modifier = Modifier
                                         .size(30.dp)
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(item.safetyColor.copy(alpha = 0.12f))
-                                        .border(BorderStroke(1.2.dp, item.safetyColor.copy(alpha = 0.35f)), RoundedCornerShape(8.dp)),
+                                        .background(itemTone.container)
+                                        .border(BorderStroke(1.2.dp, itemTone.border), RoundedCornerShape(8.dp)),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = WeatherCodeHelper.getIcon(item.weatherCode, item.worstHourIsDay),
                                         contentDescription = "Daily Weather Icon",
-                                        tint = item.safetyColor,
+                                        tint = itemTone.tint,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
@@ -13807,7 +13998,6 @@ data class DailyDetailStats(
     val alpineStart: String,
     val descentDeadline: String,
     val safetyStatus: String,
-    val safetyBadgeColor: Color,
     val safetyDescription: String,
     val climbMoonAltitude: Double,
     val climbEffectiveIllum: Double,
@@ -13818,7 +14008,9 @@ data class DailyDetailStats(
     val alpineStartEndTime: String = "—",
     val alpineDeadlineTime: String = "—",
     val alpineConservative: Boolean = false,
-    val descentUrgent: Boolean = false
+    val descentUrgent: Boolean = false,
+    val alpineRiskLevel: RiskLevel = RiskLevel.SAFE,
+    val descentRiskLevel: RiskLevel = RiskLevel.SAFE
 )
 
 @Composable
@@ -13924,6 +14116,8 @@ fun DailyDetailExpandablePanel(
         val alpineDeadlineTimeVal: String
         val alpineConservativeVal: Boolean
         val descentUrgentVal: Boolean
+        val alpineRiskLevelVal: RiskLevel
+        val descentRiskLevelVal: RiskLevel
 
         if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
             val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
@@ -13962,8 +14156,28 @@ fun DailyDetailExpandablePanel(
             alpineStartTimeVal = alpineStartP
             alpineStartEndTimeVal = alpineMoveEndP
             alpineDeadlineTimeVal = alpineEndP
-            alpineConservativeVal = adjWindSpeedMax > 24.0 || precipProbMaxVal > 35 || adjTempMin < -10.0
-            descentUrgentVal = adjWindSpeedMax > 21.0 || precipProbMaxVal > 30 || wCode in listOf(51, 61, 71, 80)
+            val alpineHazards = listOfNotNull(
+                item.risks.wind,
+                item.risks.gust,
+                item.risks.temperature,
+                item.risks.apparent,
+                item.risks.precipitation,
+                item.risks.snowfall,
+                item.risks.thunder,
+                item.risks.freezing
+            )
+            val alpineUrgentHazards = listOfNotNull(
+                item.risks.wind,
+                item.risks.gust,
+                item.risks.precipitation,
+                item.risks.snowfall,
+                item.risks.thunder,
+                item.risks.freezing
+            )
+            alpineRiskLevelVal = RiskAggregation.worstOf(alpineHazards) ?: RiskLevel.SAFE
+            descentRiskLevelVal = RiskAggregation.worstOf(alpineUrgentHazards) ?: RiskLevel.SAFE
+            alpineConservativeVal = alpineRiskLevelVal.isAtLeast(RiskLevel.CAUTION)
+            descentUrgentVal = descentRiskLevelVal.isAtLeast(RiskLevel.CAUTION)
 
             if (alpineConservativeVal) {
                 alpineStartVal = "شروع محافظه‌کارانه: $alpineStartP الی $alpineMoveEndP (تأخیر به دلیل ناپایداری‌های جوی تراز صعود)"
@@ -13988,6 +14202,8 @@ fun DailyDetailExpandablePanel(
             alpineDeadlineTimeVal = "—"
             alpineConservativeVal = false
             descentUrgentVal = false
+            alpineRiskLevelVal = RiskLevel.SAFE
+            descentRiskLevelVal = RiskLevel.SAFE
         }
 
         var moonNameVal = ""
@@ -14117,7 +14333,6 @@ fun DailyDetailExpandablePanel(
             alpineStart = alpineStartVal,
             descentDeadline = descentDeadlineVal,
             safetyStatus = item.safetyLabel,
-            safetyBadgeColor = item.safetyColor,
             safetyDescription = item.safetyDescription,
             climbMoonAltitude = climbMoonAltitudeVal,
             climbEffectiveIllum = climbEffectiveIllumVal,
@@ -14128,11 +14343,14 @@ fun DailyDetailExpandablePanel(
             alpineStartEndTime = alpineStartEndTimeVal,
             alpineDeadlineTime = alpineDeadlineTimeVal,
             alpineConservative = alpineConservativeVal,
-            descentUrgent = descentUrgentVal
+            descentUrgent = descentUrgentVal,
+            alpineRiskLevel = alpineRiskLevelVal,
+            descentRiskLevel = descentRiskLevelVal
         )
     }
 
     val isDark = MaterialTheme.colorScheme.background.isDark
+    val safetyTone = RiskPalette.tone(item.riskLevel, isDark)
 
     Column(
         modifier = Modifier
@@ -14142,8 +14360,8 @@ fun DailyDetailExpandablePanel(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(stats.safetyBadgeColor.copy(alpha = 0.06f), RoundedCornerShape(12.dp))
-                .border(1.dp, stats.safetyBadgeColor.copy(alpha = 0.22f), RoundedCornerShape(12.dp))
+                .background(safetyTone.container, RoundedCornerShape(12.dp))
+                .border(1.dp, safetyTone.border, RoundedCornerShape(12.dp))
                 .padding(12.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -14151,14 +14369,14 @@ fun DailyDetailExpandablePanel(
                     modifier = Modifier
                         .size(6.dp)
                         .clip(RoundedCornerShape(100))
-                        .background(stats.safetyBadgeColor)
+                        .background(safetyTone.tint)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = stats.safetyStatus,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Black,
-                    color = stats.safetyBadgeColor
+                    color = safetyTone.tint
                 )
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -14174,27 +14392,35 @@ fun DailyDetailExpandablePanel(
         Spacer(modifier = Modifier.height(12.dp))
 
         // Grid of 6 metrics (2 columns, 3 rows) — هر جفت کارت هم‌ارتفاع و با ساختار یکسان
-        val windLimit = MountaineeringHelper.getWindLimit(stats.windSpeedMax, stats.windGustsMax, altitude)
-        val windStatus = getMetricStatus(windLimit, isDark)
+        val windStatus = getMetricStatus(item.risks.wind, isDark)
 
-        val isFreezingRain = stats.weatherCode in listOf(56, 57, 66, 67)
+        val isFreezingRain = stats.weatherCode in listOf(56, 57, 66, 67) || item.risks.isFreezingRain
         val precipTypeLabel = if (stats.isSnowEvent) "برف" else "باران"
-        val precipLimit = if (isFreezingRain || stats.precipProbMax > 80) "CRITICAL" else if (stats.precipProbMax > 40) "WARNING" else "SAFE"
-        val precipStatus = getMetricStatus(precipLimit, isDark)
+        val precipLevel = RiskPolicy.precipitation(
+            probabilityPct = stats.precipProbMax,
+            amountMm = 0.0,
+            isFreezingRain = isFreezingRain,
+            period = RiskPolicy.Period.DAILY
+        )
+        val precipStatus = getMetricStatus(precipLevel, isDark)
         val precipChanceSubtitle = when {
             isFreezingRain -> "هشدار بحرانی: باران یخ‌زده"
-            stats.precipProbMax > 80 -> "احتمال بسیار بالای بارش $precipTypeLabel"
-            stats.precipProbMax > 40 -> "احتمال متوسط بارش $precipTypeLabel"
+            precipLevel == RiskLevel.DANGER -> "احتمال بسیار بالای بارش $precipTypeLabel"
+            precipLevel == RiskLevel.CAUTION -> "احتمال متوسط بارش $precipTypeLabel"
             stats.precipProbMax > 0 -> "احتمال کم بارش $precipTypeLabel"
             else -> "بارش $precipTypeLabel پیش‌بینی نشده"
         }
 
-        val rainLimit = if (isFreezingRain || stats.precipSum > 15.0) "CRITICAL" else if (stats.precipSum > 5.0) "WARNING" else "SAFE"
-        val rainStatus = getMetricStatus(rainLimit, isDark)
+        val rainLevel = RiskPolicy.precipitation(
+            probabilityPct = null,
+            amountMm = stats.precipSum,
+            isFreezingRain = isFreezingRain,
+            period = RiskPolicy.Period.DAILY
+        )
+        val rainStatus = getMetricStatus(rainLevel, isDark)
         val precipPersian = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.precipSum))}"
 
-        val appLimit = if (stats.appMin < -20.0) "CRITICAL" else if (stats.appMin < -10.0) "WARNING" else "SAFE"
-        val appStatus = getMetricStatus(appLimit, isDark)
+        val appStatus = getMetricStatus(item.risks.apparent, isDark)
         val absAppMin = kotlin.math.abs(stats.appMin)
         val absAppMax = kotlin.math.abs(stats.appMax)
         val appMinSign = if (stats.appMin < 0.0) "-" else if (stats.appMin > 0.0) "+" else ""
@@ -14202,11 +14428,10 @@ fun DailyDetailExpandablePanel(
         val appMinP = "\u200E$appMinSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppMin))}"
         val appMaxP = "\u200E$appMaxSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppMax))}"
 
-        val uvLimit = if (stats.uvMax >= 8.0) "CRITICAL" else if (stats.uvMax >= 3.0) "WARNING" else "SAFE"
-        val uvStatus = getMetricStatus(uvLimit, isDark)
+        val uvStatus = getMetricStatus(item.risks.uv, isDark)
 
-        val snowLimit = if (stats.snowfallSum > 25.0) "CRITICAL" else if (stats.snowfallSum > 5.0) "WARNING" else "SAFE"
-        val snowStatus = getMetricStatus(snowLimit, isDark)
+        val snowLevel = item.risks.snowfall
+        val snowStatus = getMetricStatus(snowLevel, isDark)
         val snowPersian = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.snowfallSum))}"
 
         Column(
@@ -14255,7 +14480,7 @@ fun DailyDetailExpandablePanel(
                     icon = Icons.Default.Umbrella,
                     title = "ارتفاع بارش مایع (باران)",
                     value = "$precipPersian میلی‌متر",
-                    subtitle = if (isFreezingRain) "هشدار بحرانی: باران یخ‌زده و لایه یخی" else if (stats.precipSum > 15.0) "ریسک بالای گل‌ولای و سیلاب" else if (stats.precipSum > 5.0) "بارش قابل توجه و لغزندگی مسیر" else "بارش مایع موثر ثبت نشده",
+                    subtitle = if (isFreezingRain) "هشدار بحرانی: باران یخ‌زده و لایه یخی" else if (rainLevel == RiskLevel.DANGER) "ریسک بالای گل‌ولای و سیلاب" else if (rainLevel == RiskLevel.CAUTION) "بارش قابل توجه و لغزندگی مسیر" else "بارش مایع موثر ثبت نشده",
                     tint = rainStatus.tint,
                     statusBg = rainStatus.bg,
                     statusBorder = rainStatus.border
@@ -14300,7 +14525,7 @@ fun DailyDetailExpandablePanel(
                     icon = Icons.Default.AcUnit,
                     title = "انباشت برف تازه قله",
                     value = "$snowPersian سانتی‌متر",
-                    subtitle = if (stats.snowfallSum > 25.0) "ریسک بالای سقوط بهمن" else if (stats.snowfallSum > 5.0) "نشست برف و کندی حرکت" else "شرایط نرمال پوشش برف مسیر",
+                    subtitle = if (snowLevel == RiskLevel.DANGER) "ریسک بالای سقوط بهمن" else if (snowLevel == RiskLevel.CAUTION) "نشست برف و کندی حرکت" else "شرایط نرمال پوشش برف مسیر",
                     tint = snowStatus.tint,
                     statusBg = snowStatus.bg,
                     statusBorder = snowStatus.border
@@ -14363,16 +14588,17 @@ fun DailyDetailExpandablePanel(
             )
 
             // 3. Alpine Start & Turnaround Windows (Dynamic Warning/Safety Adaptive Style)
-            val alpineColor = stats.safetyBadgeColor
             AlpineWindowPanel(
                 startTime = stats.alpineStartTime,
                 endTime = stats.alpineStartEndTime,
                 deadlineTime = stats.alpineDeadlineTime,
                 isConservative = stats.alpineConservative,
                 isDescentUrgent = stats.descentUrgent,
-                tint = alpineColor,
-                bg = alpineColor.copy(alpha = 0.05f),
-                border = BorderStroke(1.2.dp, alpineColor.copy(alpha = 0.25f)),
+                conservativeLevel = stats.alpineRiskLevel,
+                urgentLevel = stats.descentRiskLevel,
+                tint = safetyTone.tint,
+                bg = safetyTone.container,
+                border = BorderStroke(1.2.dp, safetyTone.border),
                 isDark = isDark
             )
         }
@@ -14583,12 +14809,13 @@ fun AlpineWindowPanel(
     deadlineTime: String,
     isConservative: Boolean,
     isDescentUrgent: Boolean,
+    conservativeLevel: RiskLevel? = null,
+    urgentLevel: RiskLevel? = null,
     tint: Color,
     bg: Color,
     border: BorderStroke,
     isDark: Boolean
 ) {
-    val warningColor = if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
     val hasWindow = startTime != "—" && endTime != "—" && deadlineTime != "—"
     val badgeText = when {
         !hasWindow -> "داده نامشخص"
@@ -14596,11 +14823,21 @@ fun AlpineWindowPanel(
         else -> "شروع استاندارد"
     }
     val badgeColor = when {
-        !hasWindow -> getTextColor(0.55f)
-        isConservative -> warningColor
+        !hasWindow -> RiskPalette.tint(null, isDark)
+        isConservative -> RiskPalette.tint(
+            conservativeLevel?.takeIf { it.isAtLeast(RiskLevel.CAUTION) } ?: RiskLevel.CAUTION,
+            isDark
+        )
         else -> tint
     }
-    val deadlineColor = if (isDescentUrgent) warningColor else tint
+    val deadlineColor = if (isDescentUrgent) {
+        RiskPalette.tint(
+            urgentLevel?.takeIf { it.isAtLeast(RiskLevel.CAUTION) } ?: RiskLevel.CAUTION,
+            isDark
+        )
+    } else {
+        tint
+    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),

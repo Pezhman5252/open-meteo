@@ -961,26 +961,6 @@ object MountaineeringHelper {
         return maxOf(speedRisk, gustRisk).coerceIn(0, 100)
     }
 
-    fun getWindLimit(windSpeedMax: Double, windGustsMax: Double, altitude: Int): String {
-        return when {
-            altitude > 3500 -> {
-                if (windSpeedMax > 35.0 || windGustsMax > 50.0) "CRITICAL"
-                else if (windSpeedMax > 25.0 || windGustsMax > 38.0) "WARNING"
-                else "SAFE"
-            }
-            altitude > 2000 -> {
-                if (windSpeedMax > 45.0 || windGustsMax > 65.0) "CRITICAL"
-                else if (windSpeedMax > 30.0 || windGustsMax > 45.0) "WARNING"
-                else "SAFE"
-            }
-            else -> {
-                if (windSpeedMax > 60.0 || windGustsMax > 80.0) "CRITICAL"
-                else if (windSpeedMax > 40.0 || windGustsMax > 55.0) "WARNING"
-                else "SAFE"
-            }
-        }
-    }
-
     // ۲.۶ ریسک تابش فرابنفش (UV Radiation Risk Index - WHO / WMO Standard Piecewise Classification)
     fun calculateUvRisk(uvIndex: Double): Int {
         val uv = sanitizeUvIndex(uvIndex)
