@@ -10689,10 +10689,10 @@ fun getHourlySafetyReport(
         windDirection80m = 0.0,
         surfacePressure = adjPressure,
         pressureMsl = hourly.pressureMsl?.getOrNull(item.index) ?: 1013.25,
-        freezingLevelHeight = item.freezingLevelMeters,
+        freezingLevelHeight = item.freezingLevelMeters.takeIf { it >= 0.0 },
         windGusts10m = item.windGustsVal,
-        visibility = item.visibilityMeters,
-        cloudCover = item.cloudCoverVal.toDouble(),
+        visibility = item.visibilityMeters.takeIf { it >= 0.0 },
+        cloudCover = item.cloudCoverVal.takeIf { it >= 0 }?.toDouble(),
         cloudCoverLow = hourly.cloudCoverLow?.getOrNull(item.index),
         cloudCoverMid = hourly.cloudCoverMid?.getOrNull(item.index),
         cloudCoverHigh = hourly.cloudCoverHigh?.getOrNull(item.index),
@@ -11332,7 +11332,7 @@ fun HourlyForecastSection(
                     fullTime
                 }
                 val hourP = PersianDateHelper.formatToPersianDigits(hourFormatted)
-                val probVal = hourly.precipitationProbability?.getOrNull(absoluteIdx) ?: 0
+                val probVal = (hourly.precipitationProbability?.getOrNull(absoluteIdx) ?: 0).coerceIn(0, 100)
                 
                 // Raw values from hourly data
                 val rawWindSp = hourly.windSpeed80m?.getOrNull(absoluteIdx) ?: hourly.windSpeed10m?.getOrNull(absoluteIdx) ?: 0.0
@@ -11342,7 +11342,7 @@ fun HourlyForecastSection(
                 // Apply scale adjustments based on selected altitude using standard lapse rate (+0.65°C per 100 meters down / -0.65°C per 100 meters up)
                 val adjTemp = rawTempVal + (diff * 0.0065)
                 val absTemp = kotlin.math.abs(adjTemp)
-                val tempSign = if (adjTemp < 0.0) "-" else ""
+                val tempSign = if (adjTemp < -0.05) "-" else ""
                 val tempP = "\u200E$tempSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absTemp))}"
                 
                 // Wind speed scales dynamically from elevation ratios (Power Law)
@@ -11357,30 +11357,17 @@ fun HourlyForecastSection(
                 // Apparent temp feels based on adjusted wind and adjusted temperature
                 val isNightHour1 = hourly.isDay?.getOrNull(absoluteIdx) == 0
                 val adjApparent = MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour1)
-                var finalWeatherCode = hourly.weatherCode.getOrNull(absoluteIdx) ?: 0
-                if (adjTemp <= 0.0) {
-                    finalWeatherCode = when (finalWeatherCode) {
-                        61, 80 -> 71
-                        63, 81 -> 73
-                        65, 82 -> 75
-                        else -> finalWeatherCode
-                    }
-                } else if (adjTemp > 2.0) {
-                    finalWeatherCode = when (finalWeatherCode) {
-                        71, 85 -> 61
-                        73, 86 -> 63
-                        75 -> 65
-                        else -> finalWeatherCode
-                    }
-                }
+                val rawWeatherCode = hourly.weatherCode.getOrNull(absoluteIdx) ?: 0
+                val finalWeatherCode = WeatherCodeHelper.normalizePrecipitationCode(rawWeatherCode, adjTemp)
                 val absApparent = kotlin.math.abs(adjApparent)
-                val apparentSign = if (adjApparent < 0.0) "-" else ""
+                val apparentSign = if (adjApparent < -0.05) "-" else ""
                 val apparentP = "\u200E$apparentSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absApparent))}"
                 
-                val humidityVal = hourly.relativeHumidity2m?.getOrNull(absoluteIdx)?.toInt() ?: 0
+                val humidityVal = (hourly.relativeHumidity2m?.getOrNull(absoluteIdx)?.toInt() ?: 0).coerceIn(0, 100)
                 val humidityP = PersianDateHelper.formatToPersianDigits(humidityVal)
 
-                val rawWindGusts = hourly.windGusts10m?.getOrNull(absoluteIdx) ?: (rawWindSp * MountaineeringHelper.calculateDynamicGustFactor(hourly.cape?.getOrNull(absoluteIdx)))
+                val rawWindGusts = hourly.windGusts10m?.getOrNull(absoluteIdx)
+                    ?: (rawWind10m * MountaineeringHelper.calculateDynamicGustFactor(hourly.cape?.getOrNull(absoluteIdx)))
                 val adjWindGusts = MountaineeringHelper.adjustWindWithAltitude(
                     referenceWind = rawWindGusts,
                     referenceElevation = mountain.altitude.toDouble(),
@@ -11392,15 +11379,17 @@ fun HourlyForecastSection(
                 val precMm = hourly.precipitation?.getOrNull(absoluteIdx) ?: 0.0
                 val precP = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", precMm))
 
-                val clouds = hourly.cloudCover?.getOrNull(absoluteIdx)?.toInt() ?: -1
-                val cloudsP = if (clouds == -1) "نامشخص" else PersianDateHelper.formatToPersianDigits(clouds)
+                val cloudsRaw = hourly.cloudCover?.getOrNull(absoluteIdx)
+                val clouds = if (cloudsRaw == null || cloudsRaw < 0.0) -1 else cloudsRaw.toInt().coerceIn(0, 100)
+                val cloudsP = if (clouds < 0) "نامشخص" else PersianDateHelper.formatToPersianDigits(clouds)
 
                 val vis = hourly.visibility?.getOrNull(absoluteIdx) ?: -1.0
                 val visKm = if (vis < 0.0) -1.0 else vis / 1000.0
                 val visP = if (visKm < 0.0) "نامشخص" else PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", visKm))
 
-                val freezing = hourly.freezingLevelHeight?.getOrNull(absoluteIdx) ?: 0.0
-                val freezingP = PersianDateHelper.formatToPersianDigits(freezing.toInt())
+                val freezingRaw = hourly.freezingLevelHeight?.getOrNull(absoluteIdx)
+                val freezing = if (freezingRaw == null || freezingRaw < 0.0) -1.0 else freezingRaw
+                val freezingP = if (freezing < 0.0) "نامشخص" else PersianDateHelper.formatToPersianDigits(freezing.toInt())
 
                 val rawWindDir = hourly.windDirection80m?.getOrNull(absoluteIdx) ?: hourly.windDirection10m?.getOrNull(absoluteIdx) ?: 0.0
                 val windDirP = com.example.ui.util.MountaineeringHelper.getWindDirectionPersian(rawWindDir)
@@ -11476,7 +11465,12 @@ fun HourlyForecastSection(
                 val nextItem = rawItems.getOrNull(i + 1)
                 val suddenChangeWarn = if (nextItem != null) {
                     val windDiff = nextItem.windSpeedVal - item.windSpeedVal
-                    val windPercent = if (item.windSpeedVal > 0) (windDiff / item.windSpeedVal) * 100.0 else 0.0
+                    val windPercent = when {
+                        item.windSpeedVal > 0.0 -> (windDiff / item.windSpeedVal) * 100.0
+                        // شروع باد از صفر هم جهش محسوب می‌شود اگر به آستانه‌ی +۱۰ برسد
+                        nextItem.windSpeedVal >= 10.0 -> 100.0
+                        else -> 0.0
+                    }
                     val tempDrop = item.tempVal - nextItem.tempVal
                     val pressureDrop = item.pressureVal - nextItem.pressureVal
 
@@ -11619,19 +11613,19 @@ fun HourlyForecastSection(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 12.dp, horizontal = 4.dp),
+                            .padding(vertical = 10.dp, horizontal = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        // اسلات ثابت 16dp برای نشانگر — قفل/نقطه/الان ارتفاع یکسان
+                        // اسلات ثابت برای نشانگر — قفل/نقطه/الان هم‌ارتفاع
                         // دارند تا همهی خانههای ساعتی هماندازه بمانند
                         Box(
-                            modifier = Modifier.height(16.dp),
+                            modifier = Modifier.height(14.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             when {
                                 isCurrent -> Box(
                                     modifier = Modifier
-                                        .width(24.dp)
+                                        .width(22.dp)
                                         .height(3.dp)
                                         .clip(RoundedCornerShape(100))
                                         .background(if (isDark) Color(0xFF00E5FF) else Color(0xFF00B0FF))
@@ -11640,7 +11634,7 @@ fun HourlyForecastSection(
                                     val lockColor = if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)
                                     Box(
                                         modifier = Modifier
-                                            .size(14.dp)
+                                            .size(12.dp)
                                             .clip(RoundedCornerShape(100))
                                             .background(lockColor.copy(alpha = 0.20f))
                                             .border(1.dp, lockColor.copy(alpha = 0.5f), RoundedCornerShape(100)),
@@ -11648,15 +11642,15 @@ fun HourlyForecastSection(
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Lock,
-                                            contentDescription = "PRO Locked",
+                                            contentDescription = "قفل اشتراک پرو",
                                             tint = lockColor,
-                                            modifier = Modifier.size(9.dp)
+                                            modifier = Modifier.size(8.dp)
                                         )
                                     }
                                 }
                                 else -> Box(
                                     modifier = Modifier
-                                        .size(4.dp)
+                                        .size(3.dp)
                                         .clip(RoundedCornerShape(100))
                                         .background(getTextColor(0.15f))
                                 )
@@ -11666,9 +11660,10 @@ fun HourlyForecastSection(
                             text = item.hourPersian,
                             fontSize = 11.sp,
                             color = getTextColor(0.80f),
-                            fontWeight = if (isSelected) FontWeight.Black else FontWeight.Bold
+                            fontWeight = if (isSelected) FontWeight.Black else FontWeight.Bold,
+                            maxLines = 1
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(5.dp))
                         
                         Box(
                             modifier = Modifier
@@ -11679,58 +11674,56 @@ fun HourlyForecastSection(
                         ) {
                             Icon(
                                 imageVector = WeatherCodeHelper.getIcon(item.weatherCode, item.isDay),
-                                contentDescription = "Weather Icon",
+                                contentDescription = WeatherCodeHelper.getDescription(item.weatherCode, item.isDay),
                                 tint = themeAccentColor,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
 
-                        if (item.suddenChangeWarning != null || item.frostbiteWarning != null) {
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Surface(
-                                shape = RoundedCornerShape(100),
-                                color = if (item.suddenChangeWarning != null) Color(0xFFE65100) else Color(0xFFB91C1C)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = if (item.suddenChangeWarning != null) Icons.Default.Bolt else Icons.Default.AcUnit,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(8.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Text(
-                                        text = if (item.suddenChangeWarning != null) "جهش" else "سرما",
-                                        fontSize = 7.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = Color.White
-                                    )
-                                }
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        // Fixed alert slot: icon-only badges for sudden change / frostbite.
+                        Row(
+                            modifier = Modifier.height(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            item.suddenChangeWarning?.let { warning ->
+                                HourlyAlertBadge(
+                                    icon = Icons.Default.Bolt,
+                                    tint = if (isDark) Color(0xFFFFB74D) else Color(0xFFC2410C),
+                                    contentDescription = warning
+                                )
+                            }
+                            item.frostbiteWarning?.let { warning ->
+                                HourlyAlertBadge(
+                                    icon = Icons.Default.AcUnit,
+                                    tint = if (isDark) Color(0xFF81D4FA) else Color(0xFF0277BD),
+                                    contentDescription = warning
+                                )
                             }
                         }
-                        
-                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = "${item.tempPersian}°",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Black,
-                            color = getTextColor()
+                            color = getTextColor(),
+                            maxLines = 1
                         )
                         
-                        Spacer(modifier = Modifier.height(6.dp))
-                        
+                        Spacer(modifier = Modifier.height(5.dp))
+
                         // Micro Line Divider
                         Box(
                             modifier = Modifier
-                                .width(30.dp)
+                                .width(28.dp)
                                 .height(1.dp)
                                 .background(getTextColor(0.08f))
                         )
-                        
-                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Spacer(modifier = Modifier.height(5.dp))
 
                         // Hourly Wind speed representation
                         Row(
@@ -11739,20 +11732,21 @@ fun HourlyForecastSection(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Air,
-                                contentDescription = "Wind Speed",
+                                contentDescription = "سرعت باد",
                                 tint = getTextColor(0.5f),
                                 modifier = Modifier.size(10.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
                             Text(
                                 text = item.windSpeedPersian,
                                 fontSize = 9.sp,
                                 color = getTextColor(0.6f),
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
                             )
                         }
 
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(3.dp))
 
                         // Precipitation Probability
                         Row(
@@ -11760,18 +11754,24 @@ fun HourlyForecastSection(
                             horizontalArrangement = Arrangement.Center
                         ) {
                             val isSnowPrecip = WeatherCodeHelper.isSnowOrIcePrecipitation(item.weatherCode, item.tempVal)
+                            val precipTint = when {
+                                item.prob <= 0 -> getTextColor(0.3f)
+                                isSnowPrecip -> if (isDark) Color(0xFF81D4FA) else Color(0xFF0277BD)
+                                else -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0288D1)
+                            }
                             Icon(
                                 imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(item.weatherCode, item.tempVal),
-                                contentDescription = if (isSnowPrecip) "Snow Probability" else "Rain Probability",
-                                tint = if (item.prob > 0) Color(0xFF0288D1) else getTextColor(0.3f),
+                                contentDescription = if (isSnowPrecip) "احتمال بارش برف" else "احتمال بارش باران",
+                                tint = precipTint,
                                 modifier = Modifier.size(10.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
                             Text(
-                                text = "%${item.probPersian}",
+                                text = "٪${item.probPersian}",
                                 fontSize = 9.sp,
-                                color = if (item.prob > 0) Color(0xFF0288D1) else getTextColor(0.4f),
-                                fontWeight = if (item.prob > 0) FontWeight.Black else FontWeight.Medium
+                                color = if (item.prob > 0) precipTint else getTextColor(0.4f),
+                                fontWeight = if (item.prob > 0) FontWeight.Black else FontWeight.Medium,
+                                maxLines = 1
                             )
                         }
                     }
@@ -11796,7 +11796,9 @@ fun HourlyForecastSection(
         // Advanced Tactical Analyst Cockpit Panel
         // برای ساعات قفل‌شده (کاربر رایگان) کابین تحلیل نمایش داده نمیشود
         currentSelectedHour?.takeIf { isPremium || (it.index - currentHourIdx) < 6 }?.let { item ->
-            val report = remember(item, hourly, altitude, isDark, mountain, peakOffsetHours) { getHourlySafetyReport(item, hourly, altitude, isDark, mountain, peakOffsetHours) }
+            val report = remember(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily) {
+                getHourlySafetyReport(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily = daily)
+            }
             
             // Soft high-contrast theme colours suited matching light/dark theme perfectly
             val cockpitThemeColor = report.color
@@ -11976,14 +11978,18 @@ fun HourlyForecastSection(
 
                     // Row 1
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Temp Card (Apparent Temperature / Wind Chill)
                         val apparentLimit = if (item.apparentTempVal < -20.0) "CRITICAL" else if (item.apparentTempVal < -10.0) "WARNING" else "SAFE"
                         val apparentStatus = getMetricStatus(apparentLimit, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = apparentStatus.border,
                             colors = CardDefaults.cardColors(containerColor = apparentStatus.bg)
@@ -12031,7 +12037,9 @@ fun HourlyForecastSection(
                         val windLimit = MountaineeringHelper.getWindLimit(item.windSpeedVal, item.windGustsVal, altitude)
                         val windStatus = getMetricStatus(windLimit, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = windStatus.border,
                             colors = CardDefaults.cardColors(containerColor = windStatus.bg)
@@ -12080,7 +12088,9 @@ fun HourlyForecastSection(
 
                     // Row 2
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Clouds & Visibility
@@ -12093,8 +12103,12 @@ fun HourlyForecastSection(
                             else -> "SAFE"
                         }
                         val cloudsStatus = getMetricStatus(cloudsLimit, isDark)
+                        val cloudsText = if (item.cloudCoverVal < 0) "نامشخص" else "${item.cloudCoverPersian}٪"
+                        val visibilityText = if (hasVisData) "${item.visibilityPersian} ک‌م" else "نامشخص"
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = cloudsStatus.border,
                             colors = CardDefaults.cardColors(containerColor = cloudsStatus.bg)
@@ -12129,24 +12143,30 @@ fun HourlyForecastSection(
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = "${item.cloudCoverPersian}٪ / ${item.visibilityPersian} ک‌م",
+                                        text = "$cloudsText / $visibilityText",
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
-                                        color = cloudsStatus.tint
+                                        color = cloudsStatus.tint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                         }
 
                         // Freezing Level
-                        val freezingLimit = if (altitude > item.freezingLevelMeters) {
+                        val freezingLimit = if (item.freezingLevelMeters < 0.0) {
+                            "SAFE"
+                        } else if (altitude > item.freezingLevelMeters) {
                             if ((altitude - item.freezingLevelMeters) > 2000) "CRITICAL" else "WARNING"
                         } else {
                             "SAFE"
                         }
                         val freezingStatus = getMetricStatus(freezingLimit, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = freezingStatus.border,
                             colors = CardDefaults.cardColors(containerColor = freezingStatus.bg)
@@ -12181,7 +12201,7 @@ fun HourlyForecastSection(
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = "${item.freezingLevelPersian} متر",
+                                        text = if (item.freezingLevelMeters < 0.0) "نامشخص" else "${item.freezingLevelPersian} متر",
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
                                         color = freezingStatus.tint
@@ -12319,14 +12339,18 @@ fun HourlyForecastSection(
 
                     // Row 4
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Wind Direction Card
                         val windDirLimit = if (item.windSpeedVal > 60.0 || item.windGustsVal > 80.0) "CRITICAL" else if (item.windSpeedVal > 35.0 || item.windGustsVal > 50.0) "WARNING" else "SAFE"
                         val windDirStatus = getMetricStatus(windDirLimit, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = windDirStatus.border,
                             colors = CardDefaults.cardColors(containerColor = windDirStatus.bg)
@@ -12375,7 +12399,9 @@ fun HourlyForecastSection(
                         val pressLimit = if (item.pressureVal < stdPress - 20.0) "CRITICAL" else if (item.pressureVal < stdPress - 10.0) "WARNING" else "SAFE"
                         val pressStatus = getMetricStatus(pressLimit, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = pressStatus.border,
                             colors = CardDefaults.cardColors(containerColor = pressStatus.bg)
@@ -14314,6 +14340,29 @@ private fun DailyTimeChip(
                 overflow = TextOverflow.Ellipsis
             )
         }
+    }
+}
+
+@Composable
+private fun HourlyAlertBadge(
+    icon: ImageVector,
+    tint: Color,
+    contentDescription: String
+) {
+    Box(
+        modifier = Modifier
+            .size(15.dp)
+            .clip(RoundedCornerShape(100))
+            .background(tint.copy(alpha = 0.14f))
+            .border(0.6.dp, tint.copy(alpha = 0.30f), RoundedCornerShape(100)),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(9.dp)
+        )
     }
 }
 
