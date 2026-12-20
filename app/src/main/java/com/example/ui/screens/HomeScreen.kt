@@ -6934,6 +6934,77 @@ fun ClimbingSafetyCard(
 }
 }
 
+data class AtmosphereRiskLevels(
+    val wind: RiskLevel,
+    val oxygen: RiskLevel,
+    val chill: RiskLevel,
+    val freezing: RiskLevel?,
+    val uv: RiskLevel,
+    val humidity: RiskLevel,
+    val gust: RiskLevel,
+    val visibility: RiskLevel?,
+    val spread: RiskLevel,
+    val cape: RiskLevel,
+    val snowfall: RiskLevel
+)
+
+/**
+ * Evaluates every [CurrentWeatherSection] gauge through the central [RiskPolicy]
+ * so its tag and color can never drift from shared thresholds.
+ */
+internal fun evaluateAtmosphereRisks(
+    windSpeedKmh: Double,
+    windGustKmh: Double,
+    windChillC: Double,
+    oxygenPct: Int,
+    freezingLevelM: Int?,
+    altitudeM: Int,
+    uvIndex: Double,
+    isNight: Boolean,
+    humidityPct: Double,
+    visibilityMeters: Double?,
+    cloudCoverPct: Double?,
+    spreadC: Double,
+    airTempC: Double,
+    capeJKg: Double,
+    snowfallCm: Double
+): AtmosphereRiskLevels = AtmosphereRiskLevels(
+    wind = RiskPolicy.windSpeed(windSpeedKmh, altitudeM),
+    oxygen = RiskPolicy.oxygen(oxygenPct.toDouble()),
+    chill = RiskPolicy.coldApparent(windChillC),
+    freezing = RiskPolicy.freezingLevel(freezingLevelM?.toDouble(), altitudeM),
+    uv = RiskPolicy.uv(uvIndex, isNight = isNight),
+    humidity = RiskPolicy.humidity(
+        relativeHumidityPct = humidityPct,
+        visibilityMeters = visibilityMeters,
+        cloudCoverPct = cloudCoverPct
+    ),
+    gust = RiskPolicy.windGust(windGustKmh, altitudeM),
+    visibility = RiskPolicy.visibility(visibilityMeters, cloudCoverPct),
+    spread = RiskPolicy.dewPointSpread(spreadC, airTempC),
+    cape = RiskPolicy.cape(capeJKg),
+    snowfall = RiskPolicy.snowfall(snowfallCm, RiskPolicy.Period.HOURLY)
+)
+
+/**
+ * Worst-condition risk for one point of the 12-hour pressure/storm chart.
+ * Pressure drop is a 3-hour trend; wind is evaluated at the climb altitude.
+ */
+internal fun evaluateStormPointRisk(
+    stormProbabilityPct: Int,
+    pressureDrop3hHpa: Double,
+    gustsKmh: Double,
+    capeJKg: Double,
+    weatherCode: Int,
+    altitudeM: Int
+): RiskLevel = RiskAggregation.worstOf(
+    RiskPolicy.hazardIndex(stormProbabilityPct),
+    RiskPolicy.pressureTrend3h(pressureDrop3hHpa),
+    RiskPolicy.windGust(gustsKmh, altitudeM),
+    RiskPolicy.cape(capeJKg),
+    RiskPolicy.thunder(weatherCode)
+) ?: RiskLevel.SAFE
+
 data class AtmosphereStats(
     val windSpeed80m: Double,
     val windDirection80m: Double,
@@ -6946,12 +7017,9 @@ data class AtmosphereStats(
     val oxygenRatio: Int,
     val hypoxiaWarning: String,
     val chillStatus: String,
-    val pathIsFrozen: Boolean,
     val frozenWarning: String,
     val uvStatus: String,
     val uvHint: String,
-    val uvColorHex: String,
-    val cloudCeilingInFog: Boolean,
     val humidityWarning: String,
     val visibility: Double,
     val visibilityWarning: String,
@@ -6963,16 +7031,13 @@ data class AtmosphereStats(
     val isDayColorHex: String,
     val dewPoint: Double,
     val dewPointWarning: String,
-    val dewPointColorHex: String,
     val cape: Double,
     val capeWarning: String,
-    val capeColorHex: String,
     val snowfall: Double,
     val snowfallWarning: String,
-    val snowfallColorHex: String,
     val spread: Double,
     val spreadWarning: String,
-    val spreadColorHex: String,
+    val risks: AtmosphereRiskLevels,
     val precipProb3h: Int,
     val precipProbAvailable: Boolean,
     val precipIsSnow: Boolean,
@@ -7029,83 +7094,87 @@ fun CurrentWeatherSection(
             offsetHours = offsetHours
         )
         
-        val windCat = when {
-            windSpeed80mVal > 65.0 -> "تندباد بحرانی و خطر سقوط"
-            windSpeed80mVal > 45.0 -> "خطر تخلیه تعادل فیزیکی"
-            windSpeed80mVal > 25.0 -> "تندباد شدید خط‌الراس"
-            else -> "جریان باد معتدل و ایمن"
+        val windCategoryLevel = RiskPolicy.windSpeed(windSpeed80mVal, altitude)
+        val windCat = when (windCategoryLevel) {
+            RiskLevel.DANGER -> "تندباد بحرانی و خطر سقوط"
+            RiskLevel.CAUTION -> "تندباد شدید خط‌الراس"
+            RiskLevel.SAFE -> "جریان باد معتدل و ایمن"
         }
         
         val oxRatio = ((surfacePressureVal / 1013.25) * 100).toInt()
-        val hypoxiaWarn = when {
-            oxRatio < 60 -> "خطر HAPE/HACE (بحرانی)"
-            oxRatio < 68 -> "ریسک هیپوکسی حاد"
-            oxRatio < 76 -> "کاهش چشمگیر بار اکسیژن"
-            else -> "اکسیژن اتمسفر پایدار"
+        val oxygenLevel = RiskPolicy.oxygen(oxRatio.toDouble())
+        val hypoxiaWarn = when (oxygenLevel) {
+            RiskLevel.DANGER -> "خطر HAPE/HACE (بحرانی)"
+            RiskLevel.CAUTION -> "ریسک هیپوکسی / کاهش چشمگیر بار اکسیژن"
+            RiskLevel.SAFE -> "اکسیژن اتمسفر پایدار"
         }
         
-        val chillStat = when {
-            windChillVal < -27.0 -> "خطر انجماد سریع بافت‌ها"
-            windChillVal < -15.0 -> "سرمازدگی مفرط (Frostbite)"
-            windChillVal < -5.0 -> "سوزباد شدید فرساینده"
-            windChillVal < 0.0 -> "احساس سرمای نفوذکننده"
-            else -> "تطابق حرارتی ایمن"
+        val chillLevel = RiskPolicy.coldApparent(windChillVal)
+        val chillStat = when (chillLevel) {
+            RiskLevel.DANGER -> "خطر انجماد سریع بافت‌ها"
+            RiskLevel.CAUTION -> "سوزباد شدید فرساینده"
+            RiskLevel.SAFE -> "تطابق حرارتی ایمن"
         }
         
-        val frozen = freezingLevelVal < altitude
-        val frozenWarn = if (frozen) "معابر صعود یخ‌زده (کرامپون)" else "تراز انجماد بالاتر از صعود"
+        val frozenRiskLevel = RiskPolicy.freezingLevel(freezingLevelVal.toDouble(), altitude)
+        val frozenWarn = when (frozenRiskLevel) {
+            RiskLevel.DANGER -> "معابر صعود یخ‌زده (کرامپون)"
+            RiskLevel.CAUTION -> "نزدیک به تراز انجماد (احتیاط یخ)"
+            RiskLevel.SAFE -> "تراز انجماد بالاتر از صعود"
+            null -> "داده تراز انجماد در دسترس نیست"
+        }
         
-        val uvStat = when {
-            isNightCurrent || uvIndexVal <= 0.0 -> "بدون پرتو (شب)"
-            uvIndexVal >= 11.0 -> "فرابحرانی (خطر پوست و چشم)"
-            uvIndexVal >= 8.0 -> "بسیار زیاد (برف‌کوری شدید)"
-            uvIndexVal >= 6.0 -> "زیاد (عینک Cat 3/4 و کلاه)"
-            uvIndexVal >= 3.0 -> "متوسط (عینک آفتابی کوه)"
-            else -> "کم و ایمن (Low)"
+        val uvLevel = RiskPolicy.uv(uvIndexVal, isNight = isNightCurrent)
+        val uvStat = when (uvLevel) {
+            RiskLevel.DANGER -> "بسیار زیاد / فرابحرانی (خطر پوست و چشم)"
+            RiskLevel.CAUTION -> "متوسط تا زیاد (عینک آفتابی کوه)"
+            RiskLevel.SAFE -> if (isNightCurrent || uvIndexVal <= 0.0) "بدون پرتو (شب)" else "کم و ایمن (Low)"
         }
         val uvHintText = when {
             isNightCurrent || uvIndexVal <= 0.0 -> "بدون تابش خورشیدی در شب"
             isSnowCoverPresent -> "تشدید با بازتاب برف و ارتفاع"
             else -> "تعدیل‌شده برای ارتفاع تراز"
         }
-        val uvColHex = when {
-            isNightCurrent || uvIndexVal <= 0.0 -> "#00FF87"
-            uvIndexVal >= 11.0 -> "#FF5252"
-            uvIndexVal >= 8.0 -> "#FF7043"
-            uvIndexVal >= 6.0 -> "#FFD54F"
-            uvIndexVal >= 3.0 -> "#81D4FA"
-            else -> "#00FF87"
-        }
         
         val visibilityVal = current.visibility ?: -1.0
         val cloudCoverVal = current.cloudCover ?: -1.0
-        val fog = (visibilityVal in 0.0..1000.0) || (humidityVal > 95.0 && cloudCoverVal > 80.0)
-        val humWarn = when {
-            fog -> "کور شدن دید (وایت‌اوت)"
-            humidityVal > 85.0 -> "رطوبت بالا و اشباع ابر"
-            else -> "جو نیمه‌اشباع و سبک"
+        val visibilityInput = visibilityVal.takeIf { it >= 0.0 }
+        val cloudInput = cloudCoverVal.takeIf { it >= 0.0 }
+        val humidityLevel = RiskPolicy.humidity(
+            relativeHumidityPct = humidityVal,
+            visibilityMeters = visibilityInput,
+            cloudCoverPct = cloudInput
+        )
+        val humWarn = when (humidityLevel) {
+            RiskLevel.DANGER -> "کور شدن دید (وایت‌اوت)"
+            RiskLevel.CAUTION -> "رطوبت بالا و اشباع ابر"
+            RiskLevel.SAFE -> "جو نیمه‌اشباع و سبک"
         }
-        
+
+        val visibilityLevel = RiskPolicy.visibility(visibilityInput, cloudInput)
         val visWarn = when {
             visibilityVal < 0.0 -> "داده در دسترس نیست"
-            visibilityVal < 1000.0 -> "دید بحرانی (خطر گم‌شدگی)"
-            visibilityVal < 4000.0 -> "دید متوسط (مه سبک)"
+            visibilityLevel == RiskLevel.DANGER -> "دید بحرانی (خطر گم‌شدگی)"
+            visibilityLevel == RiskLevel.CAUTION -> "دید متوسط (مه سبک)"
             else -> "دید باز و ایده‌آل"
         }
 
         val windGustsVal = current.windGusts10m ?: (current.windSpeed10m * MountaineeringHelper.calculateDynamicGustFactor(current.cape))
-        val gustWarn = when {
-            windGustsVal > 65.0 -> "تندباد سهمگین لحظه‌ای"
-            windGustsVal > 50.0 -> "تندباد شدید ناگهانی"
-            windGustsVal > 30.0 -> "ریسک باد لحظه‌ای"
-            else -> "باد لحظه‌ای ایمن"
+        val gustLevel = RiskPolicy.windGust(windGustsVal, altitude)
+        val gustWarn = when (gustLevel) {
+            RiskLevel.DANGER -> "تندباد سهمگین لحظه‌ای"
+            RiskLevel.CAUTION -> "تندباد شدید ناگهانی"
+            RiskLevel.SAFE -> "باد لحظه‌ای ایمن"
         }
 
         val cloudWarn = when {
-            visibilityVal in 0.0..1000.0 -> "دید بحرانی (وایت‌اوت)"
-            cloudCoverVal < 0.0 -> "داده در دسترس نیست"
+            visibilityLevel == null -> "داده در دسترس نیست"
+            visibilityLevel == RiskLevel.DANGER -> "دید بحرانی (وایت‌اوت)"
+            cloudCoverVal < 0.0 -> if (visibilityVal >= 0.0) "پوشش ابر نامشخص" else "داده در دسترس نیست"
             cloudCoverVal > 85.0 -> "آسمان تمام ابری"
-            cloudCoverVal > 40.0 -> "نیمه ابری تا ابری"
+            cloudCoverVal > 65.0 -> if (visibilityLevel == RiskLevel.CAUTION && visibilityVal in 0.0..4000.0) "ابر متراکم و دید محدود" else "ابرگرفتگی متراکم"
+            cloudCoverVal > 40.0 -> if (visibilityLevel == RiskLevel.CAUTION && visibilityVal in 0.0..4000.0) "نیمه ابری و دید محدود" else "نیمه ابری تا ابری"
+            visibilityLevel == RiskLevel.CAUTION -> "دید محدود (مه سبک)"
             else -> "آسمان کاملاً صاف"
         }
 
@@ -7116,61 +7185,38 @@ fun CurrentWeatherSection(
         // Dew Point calculations adjusted dynamically based on active status temperature
         val dewPointVal = current.dewPoint2m ?: MountaineeringHelper.calculateDewPoint(current.temperature2m, humidityVal)
         val tempDiff = current.temperature2m - dewPointVal
-        val dewPointWarn = when {
-            tempDiff < 2.0 && current.temperature2m <= 0.0 -> "خطر حاد شبنم یخ‌بند"
-            tempDiff < 2.0 -> "خطر مه اشباع شدید"
-            else -> "جو مطلوب بدون کندانسه"
-        }
-        val dewPointCol = when {
-            tempDiff < 2.0 && current.temperature2m <= 0.0 -> "#FF5252"
-            tempDiff < 2.0 -> "#FFD54F"
-            else -> "#00FFE0"
+        val spreadLevel = RiskPolicy.dewPointSpread(tempDiff, current.temperature2m)
+        val dewPointWarn = when (spreadLevel) {
+            RiskLevel.DANGER -> if (tempDiff < 1.0) "خطر مه اشباع شدید" else "خطر حاد شبنم یخ‌بند"
+            RiskLevel.CAUTION -> "نزدیک به اشباع / احتمال مه"
+            RiskLevel.SAFE -> "جو مطلوب بدون کندانسه"
         }
 
         // CAPE Convective Air Instability & Lightning potential calculations
         val hourlyIndex = MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
         val capeVal = current.cape ?: hourly?.cape?.getOrNull(hourlyIndex) ?: 0.0
-        val capeWarn = when {
-            capeVal > 1000.0 -> "خطر حاد صاعقه خط‌الراس"
-            capeVal > 400.0 -> "ناپایداری شدید الکتریکی"
-            capeVal > 100.0 -> "پتانسیل رعدوبرق موضعی"
-            else -> "جو کاملاً ایمن و پایدار"
-        }
-        val capeCol = when {
-            capeVal > 1000.0 -> "#FF5252"
-            capeVal > 400.0 -> "#FF7043"
-            capeVal > 100.0 -> "#FFD54F"
-            else -> "#00FF87"
+        val capeLevel = RiskPolicy.cape(capeVal)
+        val capeWarn = when (capeLevel) {
+            RiskLevel.DANGER -> "خطر حاد صاعقه خط‌الراس"
+            RiskLevel.CAUTION -> "ناپایداری شدید الکتریکی"
+            RiskLevel.SAFE -> if (capeVal >= 100.0) "ناپایداری خفیف بدون خطر" else "جو کاملاً ایمن و پایدار"
         }
 
         // Snowfall stats and accumulation tracking
         val snowfallVal = current.snowfall ?: 0.0
-        val snowfallWarn = when {
-            snowfallVal > 3.0 -> "بحران بهمن و کولاک"
-            snowfallVal > 1.0 -> "انباشت سنگین برف تازه"
-            snowfallVal > 0.0 -> "بارش تجمعی خفیف"
-            else -> "بدون دگرگونی برف سطحی"
-        }
-        val snowfallCol = when {
-            snowfallVal > 3.0 -> "#FF5252"
-            snowfallVal > 1.0 -> "#FF7043"
-            snowfallVal > 0.0 -> "#FFD54F"
-            else -> "#00FF87"
+        val snowfallLevel = RiskPolicy.snowfall(snowfallVal, RiskPolicy.Period.HOURLY)
+        val snowfallWarn = when (snowfallLevel) {
+            RiskLevel.DANGER -> "بحران بهمن و کولاک"
+            RiskLevel.CAUTION -> "انباشت سنگین برف تازه"
+            RiskLevel.SAFE -> if (snowfallVal > 0.0) "بارش خفیف بدون خطر تجمعی" else "بدون دگرگونی برف سطحی"
         }
 
         // Spread representing difference between environmental temperature and dew point
         val spreadVal = current.temperature2m - dewPointVal
-        val spreadWarn = when {
-            spreadVal < 1.0 -> "مه و اشباع کامل سطحی"
-            spreadVal < 3.0 -> "مه‌گیر و پتانسیل تراکم سریع"
-            spreadVal < 10.0 -> "رطوبت معتدل غیرترشونده"
-            else -> "هوای خشک و دید باز"
-        }
-        val spreadCol = when {
-            spreadVal < 1.0 -> "#FF5252"
-            spreadVal < 3.0 -> "#FFD54F"
-            spreadVal < 10.0 -> "#00FFE0"
-            else -> "#00FF87"
+        val spreadWarn = when (spreadLevel) {
+            RiskLevel.DANGER -> if (spreadVal < 1.0) "مه و اشباع کامل سطحی" else "خطر شبنم یخ‌بند"
+            RiskLevel.CAUTION -> "مه‌گیر و پتانسیل تراکم سریع"
+            RiskLevel.SAFE -> if (spreadVal < 10.0) "رطوبت معتدل غیرترشونده" else "هوای خشک و دید باز"
         }
 
         val precipOutlook = resolvePrecipitationOutlook(
@@ -7185,6 +7231,24 @@ fun CurrentWeatherSection(
             currentHourTemperatureC = current.temperature2m
         )
 
+        val atmosphereRisks = evaluateAtmosphereRisks(
+            windSpeedKmh = windSpeed80mVal,
+            windGustKmh = windGustsVal,
+            windChillC = windChillVal,
+            oxygenPct = oxRatio,
+            freezingLevelM = freezingLevelVal,
+            altitudeM = altitude,
+            uvIndex = uvIndexVal,
+            isNight = isNightCurrent,
+            humidityPct = humidityVal,
+            visibilityMeters = visibilityInput,
+            cloudCoverPct = cloudInput,
+            spreadC = spreadVal,
+            airTempC = current.temperature2m,
+            capeJKg = capeVal,
+            snowfallCm = snowfallVal
+        )
+
         AtmosphereStats(
             windSpeed80m = windSpeed80mVal,
             windDirection80m = windDirection80mVal,
@@ -7196,13 +7260,10 @@ fun CurrentWeatherSection(
             oxygenRatio = oxRatio,
             hypoxiaWarning = hypoxiaWarn,
             chillStatus = chillStat,
-            pathIsFrozen = frozen,
             frozenWarning = frozenWarn,
             uvStatus = uvStat,
             uvHint = uvHintText,
-            uvColorHex = uvColHex,
             uvIndex = uvIndexVal,
-            cloudCeilingInFog = fog,
             humidityWarning = humWarn,
             visibility = visibilityVal,
             visibilityWarning = visWarn,
@@ -7214,16 +7275,13 @@ fun CurrentWeatherSection(
             isDayColorHex = isDayCol,
             dewPoint = dewPointVal,
             dewPointWarning = dewPointWarn,
-            dewPointColorHex = dewPointCol,
             cape = capeVal,
             capeWarning = capeWarn,
-            capeColorHex = capeCol,
             snowfall = snowfallVal,
             snowfallWarning = snowfallWarn,
-            snowfallColorHex = snowfallCol,
             spread = spreadVal,
             spreadWarning = spreadWarn,
-            spreadColorHex = spreadCol,
+            risks = atmosphereRisks,
             precipProb3h = precipOutlook.probability,
             precipProbAvailable = precipOutlook.probabilityAvailable,
             precipIsSnow = precipOutlook.isSnow,
@@ -7427,7 +7485,7 @@ fun CurrentWeatherSection(
                                 imageVector = Icons.Default.SevereCold,
                                 contentDescription = "Severe Cold",
                                 modifier = Modifier.size(12.dp),
-                                tint = dynamicAccentColor
+                                tint = RiskPalette.tint(stats.risks.chill, isDark)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             val chillPillAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(stats.windChill)))
@@ -7436,7 +7494,7 @@ fun CurrentWeatherSection(
                                 text = "سوزباد: \u200E$chillPillSign$chillPillAbs°C \u200E(${stats.chillStatus})",
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = getTextColor(0.85f),
+                                color = RiskPalette.tint(stats.risks.chill, isDark),
                                 maxLines = 1,
                                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
@@ -7593,11 +7651,18 @@ fun CurrentWeatherSection(
                         Spacer(modifier = Modifier.height(2.dp))
                         // رنگ همسو با خطر: مسیر یخزده = هشدار (کهربایی/قرمز)؛
                         // مسیر بدون یخ = ایمن (سبز) — قبلاً معکوس بود
+                        val pathLevel = stats.risks.freezing
+                        val pathText = when (pathLevel) {
+                            RiskLevel.DANGER -> "یخبندان کامل"
+                            RiskLevel.CAUTION -> "نزدیک به انجماد"
+                            RiskLevel.SAFE -> "مرطوب / بدون یخ"
+                            null -> "داده در دسترس نیست"
+                        }
                         Text(
-                            text = if (stats.pathIsFrozen) "یخبندان کامل" else "مرطوب / بدون یخ",
+                            text = pathText,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (stats.pathIsFrozen) (if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)) else (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
+                            color = RiskPalette.tint(pathLevel, isDark)
                         )
                     }
 
@@ -7611,15 +7676,17 @@ fun CurrentWeatherSection(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         // اشباع هوا (مه): همآستانه با سنجشگر «فاصله اشباع مه» (۱/۳/۱۰)
+                        val spreadLevel = stats.risks.spread
+                        val spreadText = when (spreadLevel) {
+                            RiskLevel.DANGER -> if (stats.spread < 1.0) "اشباع کامل (مه)" else "خطر شبنم یخ‌بند"
+                            RiskLevel.CAUTION -> "نیمه‌اشباع"
+                            RiskLevel.SAFE -> "دید شفاف"
+                        }
                         Text(
-                            text = when {
-                                stats.spread < 1.0 -> "اشباع کامل (مه)"
-                                stats.spread < 3.0 -> "نیمه‌اشباع"
-                                else -> "دید شفاف"
-                            },
+                            text = spreadText,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (stats.spread < 1.0) Color(0xFFFF5252) else if (stats.spread < 3.0) (if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)) else (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
+                            color = RiskPalette.tint(spreadLevel, isDark)
                         )
                     }
                 }
@@ -7661,7 +7728,7 @@ fun CurrentWeatherSection(
                             value = "${PersianDateHelper.formatToPersianDigits(windValFormatted)} ک.م/س",
                             hint = "جهت: ${MountaineeringHelper.getWindDirectionPersian(stats.windDirection80m)}",
                             tagText = stats.windCategory,
-                            tagColor = if (stats.windSpeed80m > 65.0) Color(0xFFFF5252) else if (stats.windSpeed80m > 45.0) Color(0xFFFF7043) else if (stats.windSpeed80m > 25.0) Color(0xFFFFD54F) else Color(0xFF00FFE0)
+                            tagLevel = stats.risks.wind
                         )
                     }
                     Box(modifier = Modifier.weight(1f)) {
@@ -7672,7 +7739,7 @@ fun CurrentWeatherSection(
                             value = "${PersianDateHelper.formatToPersianDigits(pressureFormatted)} hPa",
                             hint = "غلظت اکسیژن: ${PersianDateHelper.formatToPersianDigits(stats.oxygenRatio)}٪",
                             tagText = stats.hypoxiaWarning,
-                            tagColor = if (stats.oxygenRatio < 60) Color(0xFFFF5252) else if (stats.oxygenRatio < 68) Color(0xFFFF7043) else if (stats.oxygenRatio < 76) Color(0xFFFFD54F) else Color(0xFF00FFA3)
+                            tagLevel = stats.risks.oxygen
                         )
                     }
                 }
@@ -7691,7 +7758,7 @@ fun CurrentWeatherSection(
                             value = "\u200E$chillSign$chillValAbs°C",
                             hint = "برپایه تندباد خط‌الراس",
                             tagText = stats.chillStatus,
-                            tagColor = if (stats.windChill < -27.0) Color(0xFFFF5252) else if (stats.windChill < -15.0) Color(0xFFFF7043) else if (stats.windChill < -5.0) Color(0xFFFFD54F) else Color(0xFF00FFE0)
+                            tagLevel = stats.risks.chill
                         )
                     }
                     Box(modifier = Modifier.weight(1f)) {
@@ -7701,7 +7768,7 @@ fun CurrentWeatherSection(
                             value = "${PersianDateHelper.formatToPersianDigits(stats.freezingLevel)} متر",
                             hint = "ارتفاع فرضی مرز ذوب",
                             tagText = stats.frozenWarning,
-                            tagColor = if (stats.pathIsFrozen) Color(0xFFFF5252) else Color(0xFF00FF87)
+                            tagLevel = stats.risks.freezing
                         )
                     }
                 }
@@ -7719,7 +7786,7 @@ fun CurrentWeatherSection(
                             value = PersianDateHelper.formatToPersianDigits(uvFormatted),
                             hint = stats.uvHint,
                             tagText = stats.uvStatus,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.uvColorHex))
+                            tagLevel = stats.risks.uv
                         )
                     }
                     Box(modifier = Modifier.weight(1f)) {
@@ -7730,7 +7797,7 @@ fun CurrentWeatherSection(
                             value = "${PersianDateHelper.formatToPersianDigits(humFormatted)}٪",
                             hint = "تراکم بخار آب پیرامون قله",
                             tagText = stats.humidityWarning,
-                            tagColor = if (stats.cloudCeilingInFog) Color(0xFFFF5252) else if (stats.humidity > 85.0) Color(0xFFFFD54F) else Color(0xFF00FFE0)
+                            tagLevel = stats.risks.humidity
                         )
                     }
                 }
@@ -7747,7 +7814,7 @@ fun CurrentWeatherSection(
                             value = "${PersianDateHelper.formatToPersianDigits(stats.windGusts.toInt())} ک.م/س",
                             hint = "حداکثر رخداد در خط‌الراس",
                             tagText = stats.windGustsWarning,
-                            tagColor = if (stats.windGusts > 65.0) Color(0xFFFF5252) else if (stats.windGusts > 50.0) Color(0xFFFF7043) else if (stats.windGusts > 30.0) Color(0xFFFFD54F) else Color(0xFF00FF87)
+                            tagLevel = stats.risks.gust
                         )
                     }
                     Box(modifier = Modifier.weight(1f)) {
@@ -7766,7 +7833,7 @@ fun CurrentWeatherSection(
                             value = if (stats.cloudCover < 0.0) "نامشخص" else "${PersianDateHelper.formatToPersianDigits(stats.cloudCover.toInt())}٪ پوشش",
                             hint = visHintText,
                             tagText = stats.cloudCoverWarning,
-                            tagColor = if (stats.visibility in 0.0..1000.0) Color(0xFFFF5252) else if (stats.cloudCover < 0.0) Color(0xFF90A4AE) else if (stats.cloudCover > 65.0 || (stats.visibility in 1000.0..4000.0)) Color(0xFFFFD54F) else Color(0xFF00FF87)
+                            tagLevel = stats.risks.visibility
                         )
                     }
                 }
@@ -7785,7 +7852,7 @@ fun CurrentWeatherSection(
                             value = "\u200E$dewSign$dewValAbs°C",
                             hint = "تراز مایش سردترین نقطه",
                             tagText = stats.dewPointWarning,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.dewPointColorHex))
+                            tagLevel = stats.risks.spread
                         )
                     }
                     Box(modifier = Modifier.weight(1f)) {
@@ -7795,7 +7862,7 @@ fun CurrentWeatherSection(
                             value = "${PersianDateHelper.formatToPersianDigits(stats.cape.toInt())} J/kg",
                             hint = "انرژی ناپایداری توفنده جو",
                             tagText = stats.capeWarning,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.capeColorHex))
+                            tagLevel = stats.risks.cape
                         )
                     }
                 }
@@ -7813,7 +7880,7 @@ fun CurrentWeatherSection(
                             value = "${PersianDateHelper.formatToPersianDigits(snowFormatted)} سانتی‌متر",
                             hint = "بارش برف تازه سطحی تراز",
                             tagText = stats.snowfallWarning,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.snowfallColorHex))
+                            tagLevel = stats.risks.snowfall
                         )
                     }
                     Box(modifier = Modifier.weight(1f)) {
@@ -7824,7 +7891,7 @@ fun CurrentWeatherSection(
                             value = "${PersianDateHelper.formatToPersianDigits(spreadFormatted)}°C",
                             hint = "اختلاف دما با نقطه شبنم تراز",
                             tagText = stats.spreadWarning,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.spreadColorHex))
+                            tagLevel = stats.risks.spread
                         )
                     }
                 }
@@ -7847,8 +7914,7 @@ data class HourlyPressureStormPoint(
     val precipProb: Int,
     val weatherCode: Int,
     val p3hDrop: Double,
-    val isDanger: Boolean,
-    val isCaution: Boolean
+    val riskLevel: RiskLevel
 )
 
 @Composable
@@ -7979,15 +8045,19 @@ fun PressureStormChart(
                 }
 
                 val stormPct = (baseLightningRisk + pressureDropBonus).coerceIn(0, 100)
-                
-                val isDanger = stormPct >= 60 || actualP3hDrop >= 2.0 || gusts >= 65.0 || capeVal >= 500.0
-                val isCaution = stormPct >= 35 || actualP3hDrop >= 1.0 || gusts >= 45.0 || capeVal >= 150.0
 
-                val finalRiskScore = when {
-                    isDanger -> maxOf(stormPct, 65)
-                    isCaution -> maxOf(stormPct, 40)
-                    else -> stormPct
-                }
+                val pointRiskLevel = evaluateStormPointRisk(
+                    stormProbabilityPct = stormPct,
+                    pressureDrop3hHpa = actualP3hDrop,
+                    gustsKmh = gusts,
+                    capeJKg = capeVal,
+                    weatherCode = code,
+                    altitudeM = altitude
+                )
+                val finalRiskScore = maxOf(
+                    stormPct,
+                    RiskAggregation.floorScore(pointRiskLevel)
+                ).coerceIn(0, 100)
 
                 list.add(
                     HourlyPressureStormPoint(
@@ -8000,8 +8070,7 @@ fun PressureStormChart(
                         precipProb = precipProb,
                         weatherCode = code,
                         p3hDrop = actualP3hDrop,
-                        isDanger = isDanger,
-                        isCaution = isCaution
+                        riskLevel = pointRiskLevel
                     )
                 )
             }
@@ -8015,8 +8084,17 @@ fun PressureStormChart(
     val lastP = points.last().pressure
     val deltaP = lastP - firstP
 
-    val isSevereStormRisk = points.any { it.isDanger } || deltaP <= -5.0
-    val isModerateStormRisk = points.any { it.isCaution } || deltaP <= -2.5
+    val pointsWorstLevel = RiskAggregation.worstOf(points.map { it.riskLevel }) ?: RiskLevel.SAFE
+    val trendRiskLevel = RiskPolicy.pressureTrend12h(-deltaP)
+    val overallRiskLevel = RiskAggregation.worstOf(
+        pointsWorstLevel,
+        trendRiskLevel
+    ) ?: RiskLevel.SAFE
+    val alertTone = RiskPalette.tone(overallRiskLevel, isDark)
+    val stormSeriesTone = RiskPalette.tone(RiskLevel.DANGER, isDark)
+    val stormSeriesBaseTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
+    val isSevereStormRisk = overallRiskLevel == RiskLevel.DANGER
+    val isModerateStormRisk = overallRiskLevel == RiskLevel.CAUTION
 
     val alertMessage = when {
         deltaP <= -5.0 -> "⚠️ افت شدید فشار بارومتریک (هشدار ورود سیستم طوفان‌زا)"
@@ -8026,16 +8104,12 @@ fun PressureStormChart(
         else -> "⚖️ روند فشار جوی و پایداری هوا در ۱۲ ساعت آینده متعادل"
     }
 
-    val alertColor = when {
-        isSevereStormRisk -> Color(0xFFFF5252)
-        isModerateStormRisk -> Color(0xFFFF9100)
-        else -> Color(0xFF00FF87)
-    }
+    val alertColor = alertTone.tint
 
-    val headerBadgeText = when {
-        isSevereStormRisk -> "هشدار طوفان (۱۲س) ⚡"
-        isModerateStormRisk -> "احتیاط صعود (۱۲س) 🌩️"
-        else -> "جو پایدار (۱۲س) ☀️"
+    val headerBadgeText = when (overallRiskLevel) {
+        RiskLevel.DANGER -> "هشدار طوفان (۱۲س) ⚡"
+        RiskLevel.CAUTION -> "احتیاط صعود (۱۲س) 🌩️"
+        RiskLevel.SAFE -> "جو پایدار (۱۲س) ☀️"
     }
 
     var selectedIndex by remember { mutableIntStateOf(0) }
@@ -8086,8 +8160,8 @@ fun PressureStormChart(
             ) {
                 Surface(
                     shape = RoundedCornerShape(100),
-                    color = alertColor.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, alertColor.copy(alpha = 0.4f))
+                    color = alertTone.container,
+                    border = BorderStroke(1.dp, alertTone.border)
                 ) {
                     Text(
                         text = headerBadgeText,
@@ -8140,7 +8214,7 @@ fun PressureStormChart(
                     Box(
                         modifier = Modifier
                             .size(10.dp, 8.dp)
-                            .background(Color(0xFFFF5252).copy(alpha = 0.5f), RoundedCornerShape(2.dp))
+                            .background(stormSeriesTone.tint.copy(alpha = 0.5f), RoundedCornerShape(2.dp))
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
@@ -8156,8 +8230,8 @@ fun PressureStormChart(
 
             // Canvas Chart
             val pressureColor = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7)
-            val stormAreaTopColor = Color(0xFFFF5252).copy(alpha = 0.35f)
-            val stormAreaBottomColor = Color(0xFFFF9100).copy(alpha = 0.05f)
+            val stormAreaTopColor = stormSeriesTone.tint.copy(alpha = 0.35f)
+            val stormAreaBottomColor = stormSeriesBaseTone.tint.copy(alpha = 0.05f)
             val gridLineColor = getTextColor(0.12f)
             val textColor = getTextColor(0.6f)
 
@@ -8291,7 +8365,7 @@ fun PressureStormChart(
 
                     drawPath(
                         path = stormPath,
-                        color = Color(0xFFFF5252).copy(alpha = 0.7f),
+                        color = stormSeriesTone.tint.copy(alpha = 0.7f),
                         style = Stroke(width = 1.5.dp.toPx())
                     )
 
@@ -8391,19 +8465,15 @@ fun PressureStormChart(
                 else -> "⚖️ بدون تغییر"
             }
 
-            val isHourDanger = selectedPoint.isDanger
-            val isHourCaution = selectedPoint.isCaution
+            val selectedLevel = selectedPoint.riskLevel
+            val selectedTone = RiskPalette.tone(selectedLevel, isDark)
 
-            val stormRiskBadgeText = when {
-                isHourDanger -> "خطر طوفان ⚡"
-                isHourCaution -> "احتیاط صعود 🌩️"
-                else -> "شرایط پایدار ☀️"
+            val stormRiskBadgeText = when (selectedLevel) {
+                RiskLevel.DANGER -> "خطر طوفان ⚡"
+                RiskLevel.CAUTION -> "احتیاط صعود 🌩️"
+                RiskLevel.SAFE -> "شرایط پایدار ☀️"
             }
-            val stormRiskBadgeColor = when {
-                isHourDanger -> Color(0xFFFF5252)
-                isHourCaution -> Color(0xFFFF9100)
-                else -> Color(0xFF00FF87)
-            }
+            val stormRiskBadgeColor = selectedTone.tint
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -8453,8 +8523,8 @@ fun PressureStormChart(
 
                         Surface(
                             shape = RoundedCornerShape(100),
-                            color = stormRiskBadgeColor.copy(alpha = 0.12f),
-                            border = BorderStroke(1.dp, stormRiskBadgeColor.copy(alpha = 0.4f))
+                            color = selectedTone.container,
+                            border = BorderStroke(1.dp, selectedTone.border)
                         ) {
                             Text(
                                 text = stormRiskBadgeText,
@@ -8576,15 +8646,12 @@ fun PressureStormChart(
                     ) {
                         // Card 3: Wind Gusts
                         val gustsVal = selectedPoint.windGusts.toInt()
-                        val gustsColor = when {
-                            gustsVal >= 65 -> Color(0xFFFF5252)
-                            gustsVal >= 45 -> Color(0xFFFF9100)
-                            else -> getTextColor(0.9f)
-                        }
-                        val gustsStatusStr = when {
-                            gustsVal >= 65 -> "طوفانی و خطرناک"
-                            gustsVal >= 45 -> "تندباد شدید"
-                            else -> "سرعت عادی باد"
+                        val gustsLevel = RiskPolicy.windGust(selectedPoint.windGusts, altitude)
+                        val gustsColor = RiskPalette.tint(gustsLevel, isDark)
+                        val gustsStatusStr = when (gustsLevel) {
+                            RiskLevel.DANGER -> "طوفانی و خطرناک"
+                            RiskLevel.CAUTION -> "تندباد شدید"
+                            RiskLevel.SAFE -> "سرعت عادی باد"
                         }
 
                         Surface(
@@ -8626,15 +8693,12 @@ fun PressureStormChart(
 
                         // Card 4: CAPE Index
                         val capeVal = selectedPoint.cape.toInt()
-                        val capeColor = when {
-                            capeVal >= 500 -> Color(0xFFFF5252)
-                            capeVal >= 150 -> Color(0xFFFF9100)
-                            else -> getTextColor(0.9f)
-                        }
-                        val capeStatusStr = when {
-                            capeVal >= 500 -> "ریسک بالا صاعقه"
-                            capeVal >= 150 -> "ناپایدار موضعی"
-                            else -> "جو کاملاً پایدار"
+                        val capeLevel = RiskPolicy.cape(selectedPoint.cape)
+                        val capeColor = RiskPalette.tint(capeLevel, isDark)
+                        val capeStatusStr = when (capeLevel) {
+                            RiskLevel.DANGER -> "ریسک بالا صاعقه"
+                            RiskLevel.CAUTION -> "ناپایداری موضعی"
+                            RiskLevel.SAFE -> "جو کاملاً پایدار"
                         }
 
                         Surface(
@@ -8677,21 +8741,17 @@ fun PressureStormChart(
 
                     // Mountaineering Safety Advisory Banner
                     Spacer(modifier = Modifier.height(10.dp))
-                    val hourAdvisory = when {
-                        isHourDanger -> 
+                    val hourAdvisory = when (selectedLevel) {
+                        RiskLevel.DANGER ->
                             "⛔ هشدار صعود: جو بسیار ناپایدار است. صعود به خط‌الرأس در این ساعت خطر صاعقه و سقوط دارد."
-                        isHourCaution -> 
+                        RiskLevel.CAUTION ->
                             "⚠️ احتیاط کوهنوردی: احتمال پدیده‌های ناگهانی جوی یا افزایش باد وجود دارد. پناهگاه‌ها را مدنظر داشته باشید."
-                        else -> 
+                        RiskLevel.SAFE ->
                             "✅ شرایط مساعد کوهنوردی: فشار جو متعادل و ریسک طوفان در این ساعت پایین است."
                     }
 
-                    val advisoryBg = stormRiskBadgeColor.copy(alpha = 0.12f)
-                    val advisoryTxtColor = when {
-                        isHourDanger -> Color(0xFFFF5252)
-                        isHourCaution -> Color(0xFFFF9100)
-                        else -> Color(0xFF00E676)
-                    }
+                    val advisoryBg = selectedTone.container
+                    val advisoryTxtColor = selectedTone.tint
 
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -8721,41 +8781,10 @@ fun AtmosphereGridTile(
     value: String,
     hint: String,
     tagText: String,
-    tagColor: Color
-
+    tagLevel: RiskLevel?
 ) {
     val isDark = MaterialTheme.colorScheme.background.isDark
-    val finalTagColor = remember(tagColor, isDark) {
-        if (isDark) {
-            tagColor
-        } else {
-            val r = tagColor.red
-            val g = tagColor.green
-            val b = tagColor.blue
-            when {
-                // Neon Cyan / Ice Blue -> Deep Teal
-                g > 0.75f && b > 0.85f && r < 0.2f -> Color(0xFF006D77)
-                // Neon Green -> Forest Green
-                g > 0.85f && r < 0.2f -> Color(0xFF15803D)
-                // Yellow / Bright Amber -> Dark Gold/Orange
-                r > 0.85f && g > 0.75f && b < 0.4f -> Color(0xFFB45309)
-                // Orange -> Dark Amber/Red-Orange
-                r > 0.85f && g > 0.5f && b < 0.2f -> Color(0xFFC2410C)
-                // Red / Pink-Red -> Dark Crimson
-                r > 0.85f && g < 0.4f && b < 0.4f -> Color(0xFFB91C1C)
-                // Soft Silver Slate
-                r > 0.5f && g > 0.6f && b > 0.61f && r < 0.8f -> Color(0xFF374151)
-                else -> {
-                    val luminance = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                    if (luminance > 0.6f) {
-                        Color(r * 0.5f, g * 0.5f, b * 0.5f, tagColor.alpha)
-                    } else {
-                        tagColor
-                    }
-                }
-            }
-        }
-    }
+    val tagTone = RiskPalette.tone(tagLevel, isDark)
 
     Card(
         modifier = Modifier
@@ -8773,7 +8802,7 @@ fun AtmosphereGridTile(
                 modifier = Modifier
                     .fillMaxHeight()
                     .width(3.5.dp)
-                    .background(finalTagColor.copy(alpha = 0.85f))
+                    .background(tagTone.tint.copy(alpha = 0.85f))
                     .align(Alignment.CenterStart)
             )
 
@@ -8791,7 +8820,7 @@ fun AtmosphereGridTile(
                         Icon(
                             imageVector = icon,
                             contentDescription = title,
-                            tint = finalTagColor,
+                            tint = tagTone.tint,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
@@ -8825,15 +8854,15 @@ fun AtmosphereGridTile(
                 
                 Surface(
                     shape = RoundedCornerShape(100),
-                    color = finalTagColor.copy(alpha = 0.08f),
-                    border = BorderStroke(1.dp, finalTagColor.copy(alpha = 0.15f)),
+                    color = tagTone.container,
+                    border = BorderStroke(1.dp, tagTone.border),
                     modifier = Modifier.align(Alignment.Start)
                 ) {
                     Text(
                         text = tagText,
                         fontSize = 8.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        color = finalTagColor,
+                        color = tagTone.tint,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                         maxLines = 1,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis

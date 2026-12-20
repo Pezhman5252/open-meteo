@@ -94,6 +94,10 @@ object RiskPolicy {
     // ---------- Pressure ----------
     private const val PRESSURE_CAUTION_DROP_HPA = 10.0
     private const val PRESSURE_DANGER_DROP_HPA = 20.0
+    private const val PRESSURE_TREND_3H_CAUTION_DROP_HPA = 1.0
+    private const val PRESSURE_TREND_3H_DANGER_DROP_HPA = 2.0
+    private const val PRESSURE_TREND_12H_CAUTION_DROP_HPA = 2.5
+    private const val PRESSURE_TREND_12H_DANGER_DROP_HPA = 5.0
     private const val ISA_BASE_PRESSURE_HPA = 1013.25
     private const val ISA_LAPSE_FACTOR = 0.0000225577
     private const val ISA_EXPONENT = 5.25588
@@ -339,6 +343,26 @@ object RiskPolicy {
     /** Convenience overload comparing surface pressure with ISA at [altitudeM]. */
     fun pressureAtAltitude(surfaceHpa: Double?, altitudeM: Int): RiskLevel? =
         pressure(surfaceHpa, standardPressureAt(altitudeM))
+
+    /**
+     * 3-hour barometric pressure drop risk. [dropHpa] is positive when the
+     * pressure is falling; a rise is always safe.
+     */
+    fun pressureTrend3h(dropHpa: Double): RiskLevel = when {
+        dropHpa >= PRESSURE_TREND_3H_DANGER_DROP_HPA -> RiskLevel.DANGER
+        dropHpa >= PRESSURE_TREND_3H_CAUTION_DROP_HPA -> RiskLevel.CAUTION
+        else -> RiskLevel.SAFE
+    }
+
+    /**
+     * 12-hour barometric pressure drop risk. [dropHpa] is positive when the
+     * pressure is falling; a rise is always safe.
+     */
+    fun pressureTrend12h(dropHpa: Double): RiskLevel = when {
+        dropHpa >= PRESSURE_TREND_12H_DANGER_DROP_HPA -> RiskLevel.DANGER
+        dropHpa >= PRESSURE_TREND_12H_CAUTION_DROP_HPA -> RiskLevel.CAUTION
+        else -> RiskLevel.SAFE
+    }
 
     /**
      * Normalized 0..100 hazard index (lightning, avalanche, whiteout, wind,

@@ -325,6 +325,23 @@ class RiskPolicyTest {
         assertEquals(RiskLevel.SAFE, RiskPolicy.pressureAtAltitude(expected - 5.0, 4000))
     }
 
+    @Test
+    fun pressureTrendThresholds() {
+        // 3-hour trend: caution >= 1 hPa, danger >= 2 hPa.
+        assertEquals(RiskLevel.SAFE, RiskPolicy.pressureTrend3h(-0.5))
+        assertEquals(RiskLevel.SAFE, RiskPolicy.pressureTrend3h(0.99))
+        assertEquals(RiskLevel.CAUTION, RiskPolicy.pressureTrend3h(1.0))
+        assertEquals(RiskLevel.CAUTION, RiskPolicy.pressureTrend3h(1.99))
+        assertEquals(RiskLevel.DANGER, RiskPolicy.pressureTrend3h(2.0))
+
+        // 12-hour trend: caution >= 2.5 hPa, danger >= 5 hPa.
+        assertEquals(RiskLevel.SAFE, RiskPolicy.pressureTrend12h(0.0))
+        assertEquals(RiskLevel.SAFE, RiskPolicy.pressureTrend12h(2.49))
+        assertEquals(RiskLevel.CAUTION, RiskPolicy.pressureTrend12h(2.5))
+        assertEquals(RiskLevel.CAUTION, RiskPolicy.pressureTrend12h(4.99))
+        assertEquals(RiskLevel.DANGER, RiskPolicy.pressureTrend12h(5.0))
+    }
+
     // ---------- Hazard index ----------
 
     @Test
