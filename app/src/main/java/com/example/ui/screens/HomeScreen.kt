@@ -11518,6 +11518,17 @@ fun HourlyForecastSection(
 
     val isDark = MaterialTheme.colorScheme.background.isDark
     val currentSelectedHour = itemsFlow.find { it.index == selectedHourIndex }
+    val hourlyListState = rememberLazyListState()
+    var didScrollToCurrentHour by rememberSaveable(mountain.id, altitude) { mutableStateOf(false) }
+    LaunchedEffect(currentHourIdx, itemsFlow, hourlyListState) {
+        if (!didScrollToCurrentHour && currentHourIdx >= 0) {
+            val currentPos = itemsFlow.indexOfFirst { it.index == currentHourIdx }
+            if (currentPos >= 0) {
+                hourlyListState.scrollToItem(currentPos)
+                didScrollToCurrentHour = true
+            }
+        }
+    }
     
     androidx.compose.runtime.CompositionLocalProvider(
         androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Rtl
@@ -11553,6 +11564,7 @@ fun HourlyForecastSection(
         }
 
         LazyRow(
+            state = hourlyListState,
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 8.dp)
