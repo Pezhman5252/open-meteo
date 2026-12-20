@@ -107,6 +107,10 @@ object RiskPolicy {
     private const val HAZARD_CAUTION = 30
     private const val HAZARD_DANGER = 60
 
+    // ---------- Golden climbing window (safe hours per day) ----------
+    private const val GOLDEN_WINDOW_SAFE_HOURS = 8
+    private const val GOLDEN_WINDOW_CAUTION_HOURS = 4
+
     /**
      * Combined wind risk from sustained speed and gusts at the climb altitude.
      * Bands:
@@ -380,6 +384,16 @@ object RiskPolicy {
         risk0to100 >= HAZARD_DANGER -> RiskLevel.DANGER
         risk0to100 >= HAZARD_CAUTION -> RiskLevel.CAUTION
         else -> RiskLevel.SAFE
+    }
+
+    /**
+     * Golden climbing window length for a day, in safe window hours:
+     * 8+ hours is favorable, 4..7 needs caution, fewer than 4 is danger.
+     */
+    fun goldenWindow(safeHours: Int): RiskLevel = when {
+        safeHours >= GOLDEN_WINDOW_SAFE_HOURS -> RiskLevel.SAFE
+        safeHours >= GOLDEN_WINDOW_CAUTION_HOURS -> RiskLevel.CAUTION
+        else -> RiskLevel.DANGER
     }
 
     /** Most severe of two levels; used to stay independent of aggregation package. */

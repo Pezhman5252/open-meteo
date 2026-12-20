@@ -1626,12 +1626,6 @@ fun findGoldenWindows(
         val windGusts = adjWindGusts
         val snowfall = MountaineeringHelper.normalizeSnowfallCm(hourly.snowfall?.getOrNull(i))
 
-        val windRisk = MountaineeringHelper.calculateWindRisk(
-            windSpeed = adjWind,
-            windGusts = windGusts,
-            altitude = altitude
-        )
-        
         // Dynamic safety thresholds strictly adjusted by summit/target altitude
         val maxWindLimit = if (altitude >= 3800) 28.0 else if (altitude >= 2800) 35.0 else 40.0
         val maxGustLimit = if (altitude >= 3800) 38.0 else if (altitude >= 2800) 45.0 else 50.0
@@ -1758,13 +1752,14 @@ fun getActiveHoursForDate(
 @Composable
 fun DayTimelineBar(
     windows: List<GoldenWindow>,
-    statusColor: Color,
+    statusLevel: RiskLevel,
     currentHour: Float = -1f,
     targetDate: String = "",
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.background.isDark
-    val trackBg = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFE2E8F0)
+    val statusTone = RiskPalette.tone(statusLevel, isDark)
+    val trackBg = statusTone.track
     val accentColor = getAccentColor()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     
@@ -1815,7 +1810,7 @@ fun DayTimelineBar(
                 
                 if (endClamped > startClamped) {
                     drawLine(
-                        color = statusColor,
+                        color = statusTone.tint,
                         start = Offset(startClamped, height / 2),
                         end = Offset(endClamped, height / 2),
                         strokeWidth = strokeWidth,
@@ -1867,11 +1862,8 @@ fun DayGoldenSummary(
     val totalSafeHours = windows.sumOf { it.durationHours }
     val isDark = MaterialTheme.colorScheme.background.isDark
     
-    val statusColor = when {
-        totalSafeHours >= 8 -> if (isDark) Color(0xFF00FF87) else Color(0xFF2E7D32)
-        totalSafeHours >= 4 -> if (isDark) Color(0xFFFFD54F) else Color(0xFFF57F17)
-        else -> if (isDark) Color(0xFFFF5252) else Color(0xFFD32F2F)
-    }
+    val summaryLevel = RiskPolicy.goldenWindow(totalSafeHours)
+    val statusColor = RiskPalette.tint(summaryLevel, isDark)
 
     val animatedBgColor by androidx.compose.animation.animateColorAsState(
         targetValue = if (isExpanded) {
@@ -1964,7 +1956,7 @@ fun DayGoldenSummary(
                 ) {
                     DayTimelineBar(
                         windows = windows,
-                        statusColor = statusColor,
+                        statusLevel = summaryLevel,
                         currentHour = if (isToday) currentHour else -1f,
                         targetDate = dateStr,
                         modifier = Modifier.fillMaxWidth()
@@ -2069,7 +2061,7 @@ fun DayGoldenSummary(
                         text = "⚠️ هیچ بازه ایمنی در این روز یافت نشد. شرایط جوی قله شامل سرعت باد، صاعقه یا دید افقی در وضعیت بحرانی قرار دارد. صعود به هیچ عنوان توصیه نمی‌شود.",
                         fontSize = 9.sp,
                         lineHeight = 14.sp,
-                        color = if (isDark) Color(0xFFFF8A80) else Color(0xFFB91C1C)
+                        color = RiskPalette.tint(RiskLevel.DANGER, isDark)
                     )
                 } else {
                     windows.forEach { window ->
@@ -2088,10 +2080,10 @@ fun DayGoldenSummary(
                     
                     Spacer(modifier = Modifier.height(6.dp))
                     
-                    val tipText = when {
-                        totalSafeHours >= 8 -> "🟢 شرایط فوق‌العاده پایدار: پنجره طولانی‌مدت برای برنامه‌ریزی صعودهای سنگین و هم‌هوایی بدون عجله بسیار مناسب است."
-                        totalSafeHours >= 4 -> "🟡 پنجره صعود محدود: شرایط جوی فقط برای چند ساعت پایدار است. پیشنهاد می‌شود به صعود سبکبار (Fast & Light) و کوتاه بسنده کنید."
-                        else -> "🟠 شرایط بسیار حساس: بازه زمانی صعود به شدت کوتاه است. فقط برای جابه‌جایی‌های جزئی بین کمپ‌ها یا کوهپیمایی ارتفاع پایین مناسب است."
+                    val tipText = when (summaryLevel) {
+                        RiskLevel.SAFE -> "🟢 شرایط فوق‌العاده پایدار: پنجره طولانی‌مدت برای برنامه‌ریزی صعودهای سنگین و هم‌هوایی بدون عجله بسیار مناسب است."
+                        RiskLevel.CAUTION -> "🟡 پنجره صعود محدود: شرایط جوی فقط برای چند ساعت پایدار است. پیشنهاد می‌شود به صعود سبکبار (Fast & Light) و کوتاه بسنده کنید."
+                        RiskLevel.DANGER -> "🔴 شرایط بسیار حساس: بازه زمانی صعود به شدت کوتاه است. فقط برای جابه‌جایی‌های جزئی بین کمپ‌ها یا کوهپیمایی ارتفاع پایین مناسب است."
                     }
                     
                     Text(
@@ -11840,15 +11832,35 @@ fun GoldenWindowSection(
                 }
             }
         } else {
-            val noWindowCardBg = if (isDark) Color(0xFF1E0A0C) else Color(0xFFFFEBEE)
-            val noWindowBorderColor = if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFB91C1C).copy(alpha = 0.4f)
+            val hasForecastData = !hourly?.time.isNullOrEmpty() &&
+                !daily?.time.isNullOrEmpty() &&
+                dailyGoldenItems.isNotEmpty()
+            val noWindowLevel: RiskLevel? = if (hasForecastData) RiskLevel.DANGER else null
+            val noWindowTone = RiskPalette.tone(noWindowLevel, isDark)
+            val noWindowTitle = if (hasForecastData) {
+                "عدم وجود پنجره صعود ایمن"
+            } else {
+                "دادهٔ پنجره طلایی در دسترس نیست"
+            }
+            val noWindowSubtitle = if (hasForecastData) {
+                val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(selectedDaysCount)
+                "هیچ پنجرهٔ ایمنی در $daysCountPersian روز آینده پیش‌بینی نمی‌شود."
+            } else {
+                "دادهٔ پیش‌بینی ساعتی و روزانه برای تحلیل پنجره صعود ایمن کافی نیست."
+            }
+            val noWindowFooter = if (hasForecastData) {
+                "با توجه به تحلیل لایه‌های جوی، سرعت باد، احتمال بارش و ریسک صاعقه، صعود در این بازه با خطرات جدی همراه است. لطفاً صعود خود را به تاخیر بیندازید."
+            } else {
+                "برای محاسبهٔ پنجره طلایی صعود ایمن، دادهٔ پیش‌بینی ساعتی و روزانه لازم است."
+            }
+            val noWindowIcon = if (hasForecastData) Icons.Default.Warning else Icons.Default.Info
 
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
-                border = BorderStroke(1.dp, noWindowBorderColor),
+                border = BorderStroke(1.dp, noWindowTone.border),
                 colors = CardDefaults.cardColors(
-                    containerColor = noWindowCardBg
+                    containerColor = noWindowTone.container
                 )
             ) {
                 Column(
@@ -11861,30 +11873,29 @@ fun GoldenWindowSection(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFFFF5252).copy(alpha = if (isDark) 0.12f else 0.18f)),
+                                .background(noWindowTone.tint.copy(alpha = if (isDark) 0.12f else 0.18f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Warning,
-                                contentDescription = "No Window",
-                                tint = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                                imageVector = noWindowIcon,
+                                contentDescription = if (hasForecastData) "No Window" else "Forecast Unavailable",
+                                tint = noWindowTone.tint,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "عدم وجود پنجره صعود ایمن",
+                                text = noWindowTitle,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Black,
-                                color = if (isDark) Color(0xFFFFE2E2) else Color(0xFFB91C1C)
+                                color = noWindowTone.tint
                             )
                             Spacer(modifier = Modifier.height(2.dp))
-                            val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(selectedDaysCount)
                             Text(
-                                text = "هیچ پنجرهٔ ایمنی در $daysCountPersian روز آینده پیش‌بینی نمی‌شود.",
+                                text = noWindowSubtitle,
                                 fontSize = 9.sp,
-                                color = if (isDark) Color(0xFFFF5252).copy(alpha = 0.7f) else Color(0xFFB91C1C).copy(alpha = 0.8f),
+                                color = noWindowTone.tint.copy(alpha = if (isDark) 0.7f else 0.8f),
                                 fontWeight = FontWeight.Medium
                             )
                         }
@@ -11959,9 +11970,9 @@ fun GoldenWindowSection(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Text(
-                        text = "با توجه به تحلیل لایه‌های جوی، سرعت باد، احتمال بارش و ریسک صاعقه، صعود در این بازه با خطرات جدی همراه است. لطفاً صعود خود را به تاخیر بیندازید.",
+                        text = noWindowFooter,
                         fontSize = 10.5.sp,
-                        color = if (isDark) Color.White.copy(alpha = 0.7f) else Color(0xFF4A1515),
+                        color = getTextColor(0.7f),
                         lineHeight = 16.sp
                     )
                 }
