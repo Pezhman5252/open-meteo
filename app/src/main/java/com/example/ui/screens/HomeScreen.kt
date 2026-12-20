@@ -4250,6 +4250,8 @@ data class UpcomingHourRisk(
     val timeString: String,
     val hourText: String,
     val status: com.example.ui.util.SafetyStatus,
+    val riskLevel: RiskLevel,
+    val risks: HourlyRiskLevels,
     val report: com.example.ui.util.SafetyReport,
     val temp: Double,
     val windSpeed: Double,
@@ -4415,7 +4417,12 @@ private fun buildHourlyAlerts(
         val lastHour = block.last()
         val timeRangeText = formatAlertTimeRange(firstHour.timeString, lastHour.timeString, baseTimeString)
 
-        val maxRiskIndex = block.maxOfOrNull { it.report.riskScore } ?: 0
+        val engineMaxRiskIndex = block.maxOfOrNull { it.report.riskScore } ?: 0
+        val blockWorstLevel = RiskAggregation.worstOf(block.map { it.riskLevel })
+            ?: RiskAggregation.of(targetStatus)
+        // Keep the displayed index inside the band of the block's final level so
+        // a central-only danger can never be shown as a low percentage.
+        val maxRiskIndex = maxOf(engineMaxRiskIndex, RiskAggregation.floorScore(blockWorstLevel))
         val maxLightning = block.maxOfOrNull { it.report.lightningRisk } ?: 0
         val maxCape = block.maxOfOrNull { it.report.capeJKg } ?: 0.0
         val maxWindRisk = block.maxOfOrNull { it.report.windRisk } ?: 0
@@ -4518,7 +4525,15 @@ private fun buildHourlyAlerts(
 
         // Fallbacks
         if (hazardItems.isEmpty()) {
-            val fallbackName = if (targetStatus == com.example.ui.util.SafetyStatus.RED) "طوفان و ناپایداری حاد جوی" else "تغییرات دما و باد"
+            val worstHour = block.maxByOrNull { it.riskLevel.severity }
+            val centralLabels = worstHour?.let {
+                hourlyRiskLabelsAt(it.risks, it.riskLevel)
+            }.orEmpty()
+            val fallbackName = when {
+                centralLabels.isNotEmpty() -> centralLabels
+                targetStatus == com.example.ui.util.SafetyStatus.RED -> "طوفان و ناپایداری حاد جوی"
+                else -> "تغییرات دما و باد"
+            }
             val fallbackIcon = if (targetStatus == com.example.ui.util.SafetyStatus.RED) androidx.compose.material.icons.Icons.Default.GppBad else androidx.compose.material.icons.Icons.Default.Warning
             val pRiskVal = PersianDateHelper.formatToPersianDigits(maxRiskIndex)
             hazardItems.add(
@@ -4725,6 +4740,44 @@ fun ClimbingSafetyCard(
                 }
                 val formattedHourText = PersianDateHelper.formatToPersianDigits(hourText)
 
+                val precipMm = hourly.precipitation?.getOrNull(i) ?: 0.0
+                val precipProb = (hourly.precipitationProbability?.getOrNull(i) ?: 0).coerceIn(0, 100)
+                val snowfallRate = hourly.snowfall?.getOrNull(i) ?: 0.0
+                val hasSnowCover = snowfallRate > 0.0 || (precipMm > 0.0 && adjTemp <= 0.5)
+                val rawHourlyUv = MountaineeringHelper.calculateResolvedUvIndex(
+                    current = com.example.data.remote.CurrentWeather(
+                        time = timeString,
+                        isDay = if (isNightHour) 0 else 1
+                    ),
+                    hourly = hourly,
+                    altitude = altitude,
+                    mountainAltitude = mountain.altitude,
+                    snowCover = hasSnowCover,
+                    snowfallRate = snowfallRate,
+                    hourlyIndex = i,
+                    daily = daily,
+                    offsetHours = offsetHours
+                )
+                val hourlyRisks = evaluateHourlyRisks(
+                    tempC = adjTemp,
+                    apparentC = adjApparent,
+                    windSpeedKmh = adjWindSp,
+                    windGustKmh = adjGusts,
+                    altitudeM = altitude,
+                    humidityPct = humidityVal.toDouble(),
+                    precipitationMm = precipMm,
+                    precipProbabilityPct = precipProb,
+                    snowfallCm = snowfallRate,
+                    visibilityMeters = hourly.visibility?.getOrNull(i)?.takeIf { it >= 0.0 },
+                    cloudCoverPct = hourly.cloudCover?.getOrNull(i)?.takeIf { it >= 0 }?.toDouble(),
+                    freezingLevelM = hourly.freezingLevelHeight?.getOrNull(i)?.takeIf { it >= 0.0 },
+                    uvIndex = rawHourlyUv,
+                    isNight = isNightHour,
+                    capeJKg = hourly.cape?.getOrNull(i) ?: 0.0,
+                    weatherCode = finalWeatherCode,
+                    pressureHpa = adjPressure
+                )
+
                 val simulatedCurrent = if (isCurrentHour) MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
                     cur = current,
                     hourly = hourly,
@@ -4777,17 +4830,23 @@ fun ClimbingSafetyCard(
                     latitude = mountain.latitude,
                     longitude = mountain.longitude
                 )
+                val combinedLevel = RiskAggregation.combine(
+                    hourlyReport.status,
+                    listOf(hourlyRisks.overall)
+                )
                 UpcomingHourRisk(
                     index = i,
                     timeString = timeString,
                     hourText = formattedHourText,
-                    status = hourlyReport.status,
+                    status = safetyStatusOf(combinedLevel),
+                    riskLevel = combinedLevel,
+                    risks = hourlyRisks,
                     report = hourlyReport,
                     temp = adjTemp,
                     windSpeed = adjWindSp,
                     weatherCode = finalWeatherCode,
                     isDay = hourly.isDay?.getOrNull(i) ?: 1,
-                    precipProb = hourly.precipitationProbability?.getOrNull(i) ?: 0
+                    precipProb = precipProb
                 )
             }
         }
@@ -4808,8 +4867,38 @@ fun ClimbingSafetyCard(
         selectedHourTimeString.isEmpty() || selectedHourTimeString == upcomingHoursRisks.firstOrNull()?.timeString
     }
 
-    val upcomingRedHoursExist = remember(upcomingHoursRisks) {
-        upcomingHoursRisks.any { it.status == com.example.ui.util.SafetyStatus.RED }
+    // The card color follows the same worst-of-hour evaluation used by the
+    // hourly forecast cards, so both surfaces can never disagree.
+    val selectedHourRisk = remember(upcomingHoursRisks, selectedHourTimeString) {
+        if (upcomingHoursRisks.isEmpty()) null
+        else upcomingHoursRisks.find { it.timeString == selectedHourTimeString }
+            ?: upcomingHoursRisks.firstOrNull()
+    }
+    val effectiveRiskLevel = selectedHourRisk?.riskLevel ?: RiskAggregation.of(report.status)
+    val engineRiskLevel = RiskAggregation.of(report.status)
+    val centralWorse = selectedHourRisk != null && effectiveRiskLevel.severity > engineRiskLevel.severity
+    val centralReason = if (centralWorse) {
+        selectedHourRisk?.risks?.let { hourlyRiskLabelsAt(it, effectiveRiskLevel) }.orEmpty()
+    } else ""
+    val displayDescription = if (centralReason.isNotEmpty()) {
+        "تحلیل مرکزی: $centralReason در سطح ${hourlyRiskLabel(effectiveRiskLevel)} قرار دارد.\n${report.description}"
+    } else {
+        report.description
+    }
+    val displayTitle = if (centralWorse) when (effectiveRiskLevel) {
+        RiskLevel.DANGER -> "شرایط صعود غیرایمن (بحرانی)"
+        RiskLevel.CAUTION -> "صعود نیازمند تدابیر ایمنی ویژه"
+        RiskLevel.SAFE -> report.title
+    } else {
+        report.title
+    }
+    val displayRiskScore = maxOf(report.riskScore, RiskAggregation.floorScore(effectiveRiskLevel))
+    val displayRiskCategory = if (centralWorse) when (effectiveRiskLevel) {
+        RiskLevel.DANGER -> "ریسک بسیار بالا / ممنوعیت شدید"
+        RiskLevel.CAUTION -> "ریسک کم به متوسط / نیازمند مراقبت"
+        RiskLevel.SAFE -> report.riskCategory
+    } else {
+        report.riskCategory
     }
 
     val visibleHoursRisks = remember(upcomingHoursRisks, isPremium) {
@@ -4841,31 +4930,28 @@ fun ClimbingSafetyCard(
     val scDividerColor = if (isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.08f)
     val scCyanAccent = if (isDark) Color(0xFF00FFE0) else Color(0xFF0F766E)
 
-    val glowColor = when (report.status) {
-        SafetyStatus.GREEN -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-        SafetyStatus.YELLOW -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-        SafetyStatus.RED -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-    }
-    
-    val bgGradient = when (report.status) {
-        SafetyStatus.GREEN -> {
+    val glowTone = RiskPalette.tone(effectiveRiskLevel, isDark)
+    val glowColor = glowTone.tint
+
+    val bgGradient = when (effectiveRiskLevel) {
+        RiskLevel.SAFE -> {
             if (isDark) Brush.verticalGradient(listOf(Color(0xFF0E1A14), Color(0xFF070B0A)))
             else Brush.verticalGradient(listOf(Color(0xFFF0FDF4), Color(0xFFDCFCE7)))
         }
-        SafetyStatus.YELLOW -> {
+        RiskLevel.CAUTION -> {
             if (isDark) Brush.verticalGradient(listOf(Color(0xFF1F160C), Color(0xFF0C0907)))
             else Brush.verticalGradient(listOf(Color(0xFFFFFBEB), Color(0xFFFEF3C7)))
         }
-        SafetyStatus.RED -> {
+        RiskLevel.DANGER -> {
             if (isDark) Brush.verticalGradient(listOf(Color(0xFF240E11), Color(0xFF0D0607)))
             else Brush.verticalGradient(listOf(Color(0xFFFEF2F2), Color(0xFFFEE2E2)))
         }
     }
 
-    val icon = when (report.status) {
-        SafetyStatus.GREEN -> Icons.Default.CheckCircle
-        SafetyStatus.YELLOW -> Icons.Default.Warning
-        SafetyStatus.RED -> Icons.Default.GppBad
+    val icon = when (effectiveRiskLevel) {
+        RiskLevel.SAFE -> Icons.Default.CheckCircle
+        RiskLevel.CAUTION -> Icons.Default.Warning
+        RiskLevel.DANGER -> Icons.Default.GppBad
     }
 
     androidx.compose.runtime.CompositionLocalProvider(
@@ -4921,7 +5007,7 @@ fun ClimbingSafetyCard(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = report.title,
+                            text = displayTitle,
                             fontSize = 14.5.sp,
                             fontWeight = FontWeight.Black,
                             color = glowColor
@@ -4939,10 +5025,10 @@ fun ClimbingSafetyCard(
                     modifier = Modifier.padding(horizontal = 2.dp)
                 ) {
                     Text(
-                        text = when (report.status) {
-                            SafetyStatus.GREEN -> "وضعیت صعود: آزاد (سبز)"
-                            SafetyStatus.YELLOW -> "وضعیت صعود: با احتیاط و هشدار (زرد)"
-                            SafetyStatus.RED -> "وضعیت صعود: ممنوع و خطرناک (قرمز)"
+                        text = when (effectiveRiskLevel) {
+                            RiskLevel.SAFE -> "وضعیت صعود: آزاد (سبز)"
+                            RiskLevel.CAUTION -> "وضعیت صعود: با احتیاط و هشدار (زرد)"
+                            RiskLevel.DANGER -> "وضعیت صعود: ممنوع و خطرناک (قرمز)"
                         },
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Black,
@@ -4972,12 +5058,10 @@ fun ClimbingSafetyCard(
                             val isFirst = upcomingHoursRisks.firstOrNull()?.timeString == hourRisk.timeString
                             val isSelected = selectedHourTimeString == hourRisk.timeString || (selectedHourTimeString.isEmpty() && isFirst)
                             
-                            val itemColor = when {
-                                isLocked -> if (isDark) Color(0xFF475569) else Color(0xFF94A3B8)
-                                hourRisk.status == com.example.ui.util.SafetyStatus.GREEN -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                hourRisk.status == com.example.ui.util.SafetyStatus.YELLOW -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                                else -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                            }
+                            val itemColor = RiskPalette.tint(
+                                if (isLocked) null else hourRisk.riskLevel,
+                                isDark
+                            )
                             
                             val bgAlpha = if (isSelected) {
                                 if (isDark) 0.24f else 0.18f
@@ -5168,7 +5252,7 @@ fun ClimbingSafetyCard(
                             )
                         }
                         Text(
-                            text = "ضریب ${PersianDateHelper.formatToPersianDigits(report.riskScore)} از ۱۰۰",
+                            text = "ضریب ${PersianDateHelper.formatToPersianDigits(displayRiskScore)} از ۱۰۰",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Black,
                             color = glowColor
@@ -5183,26 +5267,29 @@ fun ClimbingSafetyCard(
                             .padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        val activeSegments = when (report.status) {
-                            com.example.ui.util.SafetyStatus.GREEN -> {
-                                val score = report.riskScore.coerceIn(0, 29)
+                        val activeSegments = when (effectiveRiskLevel) {
+                            RiskLevel.SAFE -> {
+                                val score = displayRiskScore.coerceIn(0, 29)
                                 (1 + (score.toFloat() / 29f * 2f)).toInt().coerceIn(1, 3)
                             }
-                            com.example.ui.util.SafetyStatus.YELLOW -> {
-                                val score = (report.riskScore - 30).coerceIn(0, 29)
+                            RiskLevel.CAUTION -> {
+                                val score = (displayRiskScore - 30).coerceIn(0, 29)
                                 (4 + (score.toFloat() / 29f * 2f)).toInt().coerceIn(4, 6)
                             }
-                            com.example.ui.util.SafetyStatus.RED -> {
-                                val score = (report.riskScore - 60).coerceIn(0, 40)
+                            RiskLevel.DANGER -> {
+                                val score = (displayRiskScore - 60).coerceIn(0, 40)
                                 (7 + (score.toFloat() / 40f * 3f)).toInt().coerceIn(7, 10)
                             }
                         }
+                        val safeSegmentColor = RiskPalette.tint(RiskLevel.SAFE, isDark)
+                        val cautionSegmentColor = RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                        val dangerSegmentColor = RiskPalette.tint(RiskLevel.DANGER, isDark)
                         for (i in 0 until 10) {
                             val isActive = i < activeSegments
                             val baseColor = when {
-                                i < 3 -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                i < 6 -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                                else -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
+                                i < 3 -> safeSegmentColor
+                                i < 6 -> cautionSegmentColor
+                                else -> dangerSegmentColor
                             }
                             val segmentColor = if (isActive) baseColor else baseColor.copy(alpha = if (isDark) 0.12f else 0.18f)
                             val segmentBg = if (isActive) segmentColor else Color.Transparent
@@ -5232,7 +5319,7 @@ fun ClimbingSafetyCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = report.riskCategory,
+                            text = displayRiskCategory,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Black,
                             color = glowColor
@@ -5291,11 +5378,12 @@ fun ClimbingSafetyCard(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     rowPair.forEach { (name, riskVal, displayVal) ->
-                                        val factorColor = when {
-                                            riskVal >= 60 -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                                            riskVal >= 30 -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                                            else -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
+                                        val factorLevel = when {
+                                            riskVal >= 60 -> RiskLevel.DANGER
+                                            riskVal >= 30 -> RiskLevel.CAUTION
+                                            else -> RiskLevel.SAFE
                                         }
+                                        val factorColor = RiskPalette.tint(factorLevel, isDark)
                                         Column(
                                             modifier = Modifier.weight(1f)
                                         ) {
@@ -5347,7 +5435,7 @@ fun ClimbingSafetyCard(
                 Spacer(modifier = Modifier.height(14.dp))
                 
                 Text(
-                    text = report.description,
+                    text = displayDescription,
                     fontSize = 12.5.sp,
                     lineHeight = 21.sp,
                     color = scTextColor,
@@ -5374,10 +5462,10 @@ fun ClimbingSafetyCard(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = when (report.status) {
-                                com.example.ui.util.SafetyStatus.GREEN -> "وضعیت کلی صعود: شرایط کاملاً ایمن و مناسب"
-                                com.example.ui.util.SafetyStatus.YELLOW -> "وضعیت کلی صعود: نیازمند احتیاط کامل و تجهیزات فنی"
-                                com.example.ui.util.SafetyStatus.RED -> "وضعیت کلی صعود: شرایط بحرانی صعود اکیداً ممنوع!"
+                            text = when (effectiveRiskLevel) {
+                                RiskLevel.SAFE -> "وضعیت کلی صعود: شرایط کاملاً ایمن و مناسب"
+                                RiskLevel.CAUTION -> "وضعیت کلی صعود: نیازمند احتیاط کامل و تجهیزات فنی"
+                                RiskLevel.DANGER -> "وضعیت کلی صعود: شرایط بحرانی صعود اکیداً ممنوع!"
                             },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Black,
@@ -5512,7 +5600,7 @@ fun ClimbingSafetyCard(
                                         Icon(
                                             imageVector = Icons.Default.Bolt,
                                             contentDescription = null,
-                                            tint = if (report.minutelyLightningTrend.contains("افزایش")) Color(0xFFFF5252) else scCyanAccent,
+                                            tint = if (report.minutelyLightningTrend.contains("افزایش")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scCyanAccent,
                                             modifier = Modifier.size(12.dp)
                                         )
                                         Text(
@@ -5531,7 +5619,7 @@ fun ClimbingSafetyCard(
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        color = if (report.minutelyLightningTrend.contains("افزایش")) Color(0xFFFF5252) else scTextColor
+                                        color = if (report.minutelyLightningTrend.contains("افزایش")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scTextColor
                                     )
                                 }
                             }
@@ -5606,7 +5694,7 @@ fun ClimbingSafetyCard(
                                         Icon(
                                             imageVector = Icons.Default.Air,
                                             contentDescription = null,
-                                            tint = if (report.minutelyInstantaneousPeakWind.contains("🚨") || report.minutelyInstantaneousPeakWind.contains("تندباد")) Color(0xFFFF5252) else scSubTextColor,
+                                            tint = if (report.minutelyInstantaneousPeakWind.contains("🚨") || report.minutelyInstantaneousPeakWind.contains("تندباد")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scSubTextColor,
                                             modifier = Modifier.size(12.dp)
                                         )
                                         Text(
@@ -5625,7 +5713,7 @@ fun ClimbingSafetyCard(
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        color = if (report.minutelyInstantaneousPeakWind.contains("🚨") || report.minutelyInstantaneousPeakWind.contains("تندباد")) Color(0xFFFF5252) else scTextColor
+                                        color = if (report.minutelyInstantaneousPeakWind.contains("🚨") || report.minutelyInstantaneousPeakWind.contains("تندباد")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scTextColor
                                     )
                                 }
                             }
@@ -5719,13 +5807,14 @@ fun ClimbingSafetyCard(
 
                         // Explicit Interpolation Alert Badge for Non-Radar (e.g. Iran) regions
                         if (!MountaineeringHelper.isMinutely15NativeHighResolution(mountain.latitude, mountain.longitude)) {
+                            val infoTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
                             Spacer(modifier = Modifier.height(8.dp))
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isDark) Color(0xFF451A03).copy(alpha = 0.35f) else Color(0xFFFEF3C7))
-                                    .border(1.dp, if (isDark) Color(0xFFF59E0B).copy(alpha = 0.4f) else Color(0xFFD97706).copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                    .background(infoTone.container)
+                                    .border(1.dp, infoTone.border, RoundedCornerShape(10.dp))
                                     .padding(horizontal = 10.dp, vertical = 7.dp)
                             ) {
                                 Row(
@@ -5735,14 +5824,14 @@ fun ClimbingSafetyCard(
                                     Icon(
                                         imageVector = Icons.Default.Info,
                                         contentDescription = "Interpolation Info",
-                                        tint = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309),
+                                        tint = infoTone.tint,
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(
                                         text = "داده‌های ۱۵ دقیقه‌ای این منطقه به دلیل عدم پوشش راداری مستقیم، با الگوریتم درون‌یابی Monotone Spline از مدل ساعتی Open-Meteo تولید شده‌اند.",
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (isDark) Color(0xFFFDE68A) else Color(0xFF92400E),
+                                        color = infoTone.tint,
                                         lineHeight = 13.sp
                                     )
                                 }
@@ -5782,12 +5871,12 @@ fun ClimbingSafetyCard(
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
-                                val rColor = when (report.immediateRiskLevel) {
-                                    "بسیار بالا" -> Color(0xFFFF5252)
-                                    "بالا" -> Color(0xFFFFA726)
-                                    "متوسط" -> Color(0xFFFFD54F)
-                                    else -> Color(0xFF00FF87)
+                                val immediateLevel = when (report.immediateRiskLevel) {
+                                    "بسیار بالا", "بالا" -> RiskLevel.DANGER
+                                    "متوسط" -> RiskLevel.CAUTION
+                                    else -> RiskLevel.SAFE
                                 }
+                                val rColor = RiskPalette.tint(immediateLevel, isDark)
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = rColor.copy(alpha = 0.12f),
@@ -5809,19 +5898,19 @@ fun ClimbingSafetyCard(
                         val minutelyRiskInfo = when (report.immediateRiskLevel) {
                             "بسیار بالا" -> Pair(
                                 "🚨 هشدار جانی رعدوبرق و افت ناگهانی دما در ۱۵ دقیقه آینده! صعود را فوراً متوقف کرده و به سرعت به سمت جان‌پناه یا ترازهای ارتفاعی پایین‌تر فرار کنید.",
-                                Color(0xFFFF5252)
+                                RiskPalette.tint(RiskLevel.DANGER, isDark)
                             )
                             "بالا" -> Pair(
                                 "⚠️ شرایط جوی به شدت ناپایدار است! احتمال رعدوبرق و رگبار شدید در ۱۵ دقیقه آینده بسیار بالا است. صعود را موقتاً تعلیق کرده و در پناهگاهی ایمن مستقر شوید.",
-                                Color(0xFFFFA726)
+                                RiskPalette.tint(RiskLevel.DANGER, isDark)
                             )
                             "متوسط" -> Pair(
                                 "⚡ ناپایداری‌های خفیف جوی گزارش شده است. هوشیار باشید، پوشش ضدآب خود را بپوشید و بر تحرکات ابرهای بالا دست نظارت دقیق داشته باشید.",
-                                Color(0xFFFFD54F)
+                                RiskPalette.tint(RiskLevel.CAUTION, isDark)
                             )
                             else -> Pair(
                                 "✅ شرایط جوی صعود برای ۱۵ دقیقه آینده کاملاً پایدار، مساعد و ایمن ارزیابی شده است. صعود خوشی داشته باشید!",
-                                Color(0xFF00FF87)
+                                RiskPalette.tint(RiskLevel.SAFE, isDark)
                             )
                         }
                         
@@ -5847,7 +5936,7 @@ fun ClimbingSafetyCard(
                             Text(
                                 text = warning,
                                 fontSize = 8.5.sp,
-                                color = if (isDark) Color(0xFFFFA726).copy(alpha = 0.8f) else Color(0xFFD97706),
+                                color = RiskPalette.tint(RiskLevel.CAUTION, isDark).copy(alpha = 0.9f),
                                 fontWeight = FontWeight.Medium,
                                 lineHeight = 12.sp
                             )
@@ -5877,7 +5966,7 @@ fun ClimbingSafetyCard(
                             Icon(
                                 imageVector = Icons.Default.NotificationImportant,
                                 contentDescription = "Alerts Summary",
-                                tint = if (redAlertItems.isNotEmpty()) (if (isDark) Color(0xFFFF5252) else Color(0xFFDC2626)) else (if (isDark) Color(0xFFFFB74D) else Color(0xFFD97706)),
+                                tint = if (redAlertItems.isNotEmpty()) RiskPalette.tint(RiskLevel.DANGER, isDark) else RiskPalette.tint(RiskLevel.CAUTION, isDark),
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
@@ -5888,39 +5977,40 @@ fun ClimbingSafetyCard(
                             )
                         }
                         if (redAlertItems.isEmpty() && yellowAlertItems.isEmpty()) {
+                            val safeTone = RiskPalette.tone(RiskLevel.SAFE, isDark)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isDark) Color(0xFF00FF87).copy(alpha = 0.1f) else Color(0xFF15803D).copy(alpha = 0.08f))
-                                    .border(1.dp, if (isDark) Color(0xFF00FF87).copy(alpha = 0.3f) else Color(0xFF15803D).copy(alpha = 0.3f), RoundedCornerShape(12.dp))
+                                    .background(safeTone.container)
+                                    .border(1.dp, safeTone.border, RoundedCornerShape(12.dp))
                                     .padding(12.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.CheckCircle,
                                     contentDescription = "Safe",
-                                    tint = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D),
+                                    tint = safeTone.tint,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Text(
                                     text = "در این بازه زمانی، مخاطره خاصی برای صعود پیش‌بینی نشده و شرایط جوی نسبتاً پایدار است.",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D),
+                                    color = safeTone.tint,
                                     lineHeight = 16.sp
                                 )
                             }
                         } else {
                             (redAlertItems + yellowAlertItems).forEach { alert ->
                                 val maxR = alert.maxRiskIndex
-                                val alertTextColor = when {
-                                    maxR >= 75 -> if (isDark) Color(0xFFFF3366) else Color(0xFF991B1B)
-                                    maxR >= 60 -> if (isDark) Color(0xFFFF5252) else Color(0xFFDC2626)
-                                    maxR >= 45 -> if (isDark) Color(0xFFFF9800) else Color(0xFFD97706)
-                                    else -> if (isDark) Color(0xFFFFB74D) else Color(0xFFCA8A04)
+                                val alertLevel = if (alert.status == com.example.ui.util.SafetyStatus.RED || maxR >= 60) {
+                                    RiskLevel.DANGER
+                                } else {
+                                    RiskLevel.CAUTION
                                 }
+                                val alertTextColor = RiskPalette.tint(alertLevel, isDark)
 
                                 val badgeBg = alertTextColor.copy(alpha = if (isDark) 0.12f else 0.08f)
                                 val badgeBorder = alertTextColor.copy(alpha = if (isDark) 0.45f else 0.35f)
@@ -6056,12 +6146,13 @@ fun ClimbingSafetyCard(
 
                                         // Multi-Hazard Synergy Banner
                                         if (alert.isMultiHazardSynergy) {
+                                            val synergyTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(8.dp))
-                                                    .background(if (isDark) Color(0xFF451A03).copy(alpha = 0.45f) else Color(0xFFFEF3C7))
-                                                    .border(0.8.dp, if (isDark) Color(0xFFF59E0B).copy(alpha = 0.5f) else Color(0xFFD97706).copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                                    .background(synergyTone.container)
+                                                    .border(0.8.dp, synergyTone.border, RoundedCornerShape(8.dp))
                                                     .padding(horizontal = 8.dp, vertical = 6.dp)
                                             ) {
                                                 Row(
@@ -6076,7 +6167,7 @@ fun ClimbingSafetyCard(
                                                         text = "اثر هم‌افزایی مخاطرات: ترکیب هم‌زمان چند عامل خطر (باد، سرما، رطوبت/دید) خطر هیپوترمی و سقوط را مضاعف می‌کند.",
                                                         fontSize = 9.5.sp,
                                                         fontWeight = FontWeight.Bold,
-                                                        color = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309),
+                                                        color = synergyTone.tint,
                                                         lineHeight = 14.5.sp,
                                                         modifier = Modifier.weight(1f)
                                                     )
@@ -6191,12 +6282,12 @@ fun ClimbingSafetyCard(
                             val wbVal = report.wetBulb
                             val (wbLabel, wbColor) = when {
                                 wbVal == null -> "نامشخص" to scTextColor.copy(alpha = 0.5f)
-                                // دمای مرطوب زیر صفر = یخزدگی/ورگلاس — هشدار (کهربایی)، نه رنگ خنثی
-                                wbVal < 0.0 -> "خطر انجماد" to (if (isDark) Color(0xFFFFB300) else Color(0xFFB45309))
-                                wbVal <= 15.0 -> "ایده‌آل صعود" to (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
-                                wbVal <= 22.0 -> "مطبوع" to (if (isDark) Color(0xFFAEEA00) else Color(0xFF4D7C0F))
-                                wbVal <= 28.0 -> "استرس گرمایی" to (if (isDark) Color(0xFFFFA726) else Color(0xFFC2410C))
-                                else -> "خطر گرمازدگی" to (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C))
+                                // دمای مرطوب زیر صفر = یخزدگی/ورگلاس — هشدار، نه رنگ خنثی
+                                wbVal < 0.0 -> "خطر انجماد" to RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                wbVal <= 15.0 -> "ایده‌آل صعود" to RiskPalette.tint(RiskLevel.SAFE, isDark)
+                                wbVal <= 22.0 -> "مطبوع" to RiskPalette.tint(RiskLevel.SAFE, isDark)
+                                wbVal <= 28.0 -> "استرس گرمایی" to RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                else -> "خطر گرمازدگی" to RiskPalette.tint(RiskLevel.DANGER, isDark)
                             }
                             Box(
                                 modifier = Modifier
@@ -6236,10 +6327,10 @@ fun ClimbingSafetyCard(
                             val hVal = report.humidex
                             val (hLabel, hColor) = when {
                                 hVal == null -> "نامشخص" to scTextColor.copy(alpha = 0.5f)
-                                hVal < 0.0 -> "سرد / هیپوترمی" to (if (isDark) Color(0xFF80D8FF) else Color(0xFF0284C7))
-                                hVal <= 25.0 -> "مطبوع و ایمن" to (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
-                                hVal <= 35.0 -> "گرمای خفیف" to (if (isDark) Color(0xFFFFA726) else Color(0xFFC2410C))
-                                else -> "خطر گرمازدگی" to (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C))
+                                hVal < 0.0 -> "سرد / هیپوترمی" to RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                hVal <= 25.0 -> "مطبوع و ایمن" to RiskPalette.tint(RiskLevel.SAFE, isDark)
+                                hVal <= 35.0 -> "گرمای خفیف" to RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                else -> "خطر گرمازدگی" to RiskPalette.tint(RiskLevel.DANGER, isDark)
                             }
                             Box(
                                 modifier = Modifier
@@ -6278,11 +6369,11 @@ fun ClimbingSafetyCard(
                             // زمان سرمازدگی
                             val fbMins = report.frostbiteTimeMinutes
                             val (fbText, fbSubText, fbColor) = when {
-                                fbMins == null -> Triple("ایمن / نامحدود", "پوشش نرمال", if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
-                                fbMins <= 5 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "🚨 انجماد آنی", if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C))
-                                fbMins <= 15 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "⚠️ انجماد سریع", if (isDark) Color(0xFFFF7043) else Color(0xFFC2410C))
-                                fbMins <= 30 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "⚠️ خطر انجماد", if (isDark) Color(0xFFFFA726) else Color(0xFFD97706))
-                                else -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "هشدار سوزباد", if (isDark) Color(0xFFFFD54F) else Color(0xFFA16207))
+                                fbMins == null -> Triple("ایمن / نامحدود", "پوشش نرمال", RiskPalette.tint(RiskLevel.SAFE, isDark))
+                                fbMins <= 5 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "🚨 انجماد آنی", RiskPalette.tint(RiskLevel.DANGER, isDark))
+                                fbMins <= 15 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "⚠️ انجماد سریع", RiskPalette.tint(RiskLevel.DANGER, isDark))
+                                fbMins <= 30 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "⚠️ خطر انجماد", RiskPalette.tint(RiskLevel.CAUTION, isDark))
+                                else -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "هشدار سوزباد", RiskPalette.tint(RiskLevel.CAUTION, isDark))
                             }
                             Box(
                                 modifier = Modifier
@@ -6317,10 +6408,9 @@ fun ClimbingSafetyCard(
 
                         // کادر استراتژی فرار از طوفان و پروتکل‌های تاکتیکی نجات جان
                         val escapeColor = when (report.escapeAction) {
-                            "DESCEND_IMMEDIATELY" -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                            "HOLD_POSITION" -> if (isDark) Color(0xFFFFA726) else Color(0xFFC2410C)
-                            "CAUTION" -> if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309)
-                            else -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
+                            "DESCEND_IMMEDIATELY", "HOLD_POSITION" -> RiskPalette.tint(RiskLevel.DANGER, isDark)
+                            "CAUTION" -> RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                            else -> RiskPalette.tint(RiskLevel.SAFE, isDark)
                         }
 
                         val actionTagText = when (report.escapeAction) {
@@ -6556,11 +6646,10 @@ fun ClimbingSafetyCard(
                     // Render Active Environmental Hazards (If any detected for Pro Users)
                     if (isPremium && report.environmentalHazards.isNotEmpty()) {
                         val hasActualHazards = report.environmentalHazards.any { !it.startsWith("✅") }
-                        val sectionAccentColor = if (hasActualHazards) {
-                            if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                        } else {
-                            if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                        }
+                        val sectionAccentColor = RiskPalette.tint(
+                            if (hasActualHazards) RiskLevel.DANGER else RiskLevel.SAFE,
+                            isDark
+                        )
 
                         Spacer(modifier = Modifier.height(18.dp))
                         HorizontalDivider(color = scDividerColor, thickness = 1.dp)
@@ -6591,13 +6680,14 @@ fun ClimbingSafetyCard(
                             }
 
                             // 🎯 نشانگر ضریب اطمینان مدلسازی محیطی
+                            val confidenceTone = RiskPalette.tone(RiskLevel.SAFE, isDark)
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (isDark) Color(0xFF00E676).copy(alpha = 0.12f) else Color(0xFF15803D).copy(alpha = 0.12f))
+                                    .background(confidenceTone.container)
                                     .border(
                                         1.dp,
-                                        if (isDark) Color(0xFF00E676).copy(alpha = 0.25f) else Color(0xFF15803D).copy(alpha = 0.25f),
+                                        confidenceTone.border,
                                         RoundedCornerShape(6.dp)
                                     )
                                     .padding(horizontal = 6.dp, vertical = 2.5.dp)
@@ -6606,7 +6696,7 @@ fun ClimbingSafetyCard(
                                     text = "🎯 اطمینان مدل: ${PersianDateHelper.formatToPersianDigits(report.environmentalConfidencePercent)}٪",
                                     fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDark) Color(0xFF00E676) else Color(0xFF15803D),
+                                    color = confidenceTone.tint,
                                     textAlign = TextAlign.Right
                                 )
                             }
@@ -6632,24 +6722,16 @@ fun ClimbingSafetyCard(
                                 val isCritical = hazard.startsWith("🚨") || hazard.startsWith("⚡")
                                 val isWarning = hazard.startsWith("⚠️") || hazard.startsWith("🧊") || hazard.startsWith("🥶") || hazard.startsWith("🌧") || hazard.startsWith("❄") || hazard.startsWith("🏔") || hazard.startsWith("🌡")
 
-                                val boxBg = when {
-                                    isPositive -> if (isDark) Color(0xFF00FF87).copy(alpha = 0.05f) else Color(0xFF15803D).copy(alpha = 0.06f)
-                                    isCritical -> if (isDark) Color(0xFFFF5252).copy(alpha = 0.08f) else Color(0xFFDC2626).copy(alpha = 0.07f)
-                                    isWarning -> if (isDark) Color(0xFFFFB74D).copy(alpha = 0.08f) else Color(0xFFD97706).copy(alpha = 0.07f)
-                                    else -> if (isDark) Color(0xFFFF5252).copy(alpha = 0.04f) else Color.White.copy(alpha = 0.5f)
+                                val hazardLevel = when {
+                                    isPositive -> RiskLevel.SAFE
+                                    isCritical -> RiskLevel.DANGER
+                                    isWarning -> RiskLevel.CAUTION
+                                    else -> RiskLevel.DANGER
                                 }
-                                val boxBorder = when {
-                                    isPositive -> if (isDark) Color(0xFF00FF87).copy(alpha = 0.2f) else Color(0xFF15803D).copy(alpha = 0.25f)
-                                    isCritical -> if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFDC2626).copy(alpha = 0.3f)
-                                    isWarning -> if (isDark) Color(0xFFFFB74D).copy(alpha = 0.25f) else Color(0xFFD97706).copy(alpha = 0.3f)
-                                    else -> if (isDark) Color(0xFFFF5252).copy(alpha = 0.12f) else Color(0xFFFF5252).copy(alpha = 0.25f)
-                                }
-                                val itemTint = when {
-                                    isPositive -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                    isCritical -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                                    isWarning -> if (isDark) Color(0xFFFFB74D) else Color(0xFFD97706)
-                                    else -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                                }
+                                val hazardTone = RiskPalette.tone(hazardLevel, isDark)
+                                val boxBg = hazardTone.container
+                                val boxBorder = hazardTone.border
+                                val itemTint = hazardTone.tint
 
                                 Row(
                                     modifier = Modifier
@@ -6812,8 +6894,8 @@ fun ClimbingSafetyCard(
                                     else -> Icons.Default.CheckCircle
                                 }
                                 val itemTint = when {
-                                    isCriticalEscape -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                                    isCautionAction -> if (isDark) Color(0xFFFFB300) else Color(0xFFD97706)
+                                    isCriticalEscape -> RiskPalette.tint(RiskLevel.DANGER, isDark)
+                                    isCautionAction -> RiskPalette.tint(RiskLevel.CAUTION, isDark)
                                     else -> scCyanAccent
                                 }
 
@@ -11005,12 +11087,127 @@ data class CompiledHourlyItem(
     val suddenChangeWarning: String? = null
 )
 
+data class HourlyRiskLevels(
+    val wind: RiskLevel,
+    val gust: RiskLevel,
+    val temperature: RiskLevel,
+    val apparent: RiskLevel,
+    val precipitation: RiskLevel,
+    val snowfall: RiskLevel,
+    val visibility: RiskLevel?,
+    val humidity: RiskLevel,
+    val freezing: RiskLevel?,
+    val uv: RiskLevel,
+    val cape: RiskLevel,
+    val thunder: RiskLevel,
+    val pressure: RiskLevel?
+) {
+    /** Worst condition within this hour; unknown metrics are ignored. */
+    val overall: RiskLevel
+        get() = RiskAggregation.worstOf(
+            wind, gust, temperature, apparent, precipitation, snowfall,
+            visibility, humidity, freezing, uv, cape, thunder, pressure
+        ) ?: RiskLevel.SAFE
+}
+
+/**
+ * Evaluates every hourly metric through [RiskPolicy] so hourly cards and the
+ * analyst cockpit can never drift from the shared thresholds.
+ */
+internal fun evaluateHourlyRisks(
+    tempC: Double,
+    apparentC: Double,
+    windSpeedKmh: Double,
+    windGustKmh: Double,
+    altitudeM: Int,
+    humidityPct: Double,
+    precipitationMm: Double,
+    precipProbabilityPct: Int,
+    snowfallCm: Double,
+    visibilityMeters: Double?,
+    cloudCoverPct: Double?,
+    freezingLevelM: Double?,
+    uvIndex: Double,
+    isNight: Boolean,
+    capeJKg: Double,
+    weatherCode: Int,
+    pressureHpa: Double
+): HourlyRiskLevels {
+    val vis = visibilityMeters?.takeIf { it.isFinite() && it >= 0.0 }
+    val cloud = cloudCoverPct?.takeIf { it.isFinite() && it >= 0.0 }
+    val freezing = freezingLevelM?.takeIf { it.isFinite() && it >= 0.0 }
+    val precipMm = if (precipitationMm.isFinite()) precipitationMm.coerceAtLeast(0.0) else 0.0
+    val snowCm = if (snowfallCm.isFinite()) snowfallCm.coerceAtLeast(0.0) else 0.0
+
+    // Mirrors the composite engine: when snowfall is not reported but
+    // precipitation falls below freezing, most of it is fresh snow.
+    val effectiveSnowfallCm = when {
+        snowCm > 0.0 -> snowCm
+        tempC <= 0.5 && precipMm > 0.0 -> precipMm * 0.8
+        else -> 0.0
+    }
+    val isFreezingRain = weatherCode in setOf(56, 57, 66, 67) ||
+        (tempC in -2.5..1.8 && precipMm > 0.1 && effectiveSnowfallCm < 0.2)
+
+    return HourlyRiskLevels(
+        wind = RiskPolicy.wind(windSpeedKmh, windGustKmh, altitudeM),
+        gust = RiskPolicy.windGust(windGustKmh, altitudeM),
+        temperature = RiskPolicy.temperature(tempC, apparentC),
+        apparent = RiskPolicy.apparent(apparentC),
+        precipitation = RiskPolicy.precipitation(
+            probabilityPct = precipProbabilityPct,
+            amountMm = precipMm,
+            isFreezingRain = isFreezingRain,
+            period = RiskPolicy.Period.HOURLY,
+            humidityPct = humidityPct
+        ),
+        snowfall = RiskPolicy.snowfall(effectiveSnowfallCm, RiskPolicy.Period.HOURLY),
+        visibility = RiskPolicy.visibility(vis, cloud),
+        humidity = RiskPolicy.humidity(humidityPct, vis, cloud),
+        freezing = RiskPolicy.freezingLevel(freezing, altitudeM),
+        uv = RiskPolicy.uv(uvIndex, isNight = isNight),
+        cape = RiskPolicy.cape(capeJKg),
+        thunder = RiskPolicy.thunder(weatherCode),
+        pressure = RiskPolicy.pressureAtAltitude(pressureHpa.takeIf { it.isFinite() && it > 0.0 }, altitudeM)
+    )
+}
+
+private fun hourlyRiskLabelsAt(levels: HourlyRiskLevels, level: RiskLevel): String {
+    val labels = mutableListOf<String>()
+    if (levels.wind == level || levels.gust == level) labels.add("باد/تندباد")
+    if (levels.temperature == level || levels.apparent == level) labels.add("دما/سوزباد")
+    if (levels.precipitation == level) labels.add("بارش")
+    if (levels.snowfall == level) labels.add("برف تازه")
+    if (levels.visibility == level) labels.add("دید/ابر")
+    if (levels.humidity == level) labels.add("رطوبت/مه")
+    if (levels.freezing == level) labels.add("تراز انجماد")
+    if (levels.uv == level) labels.add("UV")
+    if (levels.cape == level) labels.add("CAPE")
+    if (levels.thunder == level) labels.add("رعدوبرق")
+    if (levels.pressure == level) labels.add("افت فشار")
+    return labels.joinToString("، ")
+}
+
+private fun hourlyRiskLabel(level: RiskLevel): String = when (level) {
+    RiskLevel.DANGER -> "بحرانی"
+    RiskLevel.CAUTION -> "نیازمند احتیاط"
+    RiskLevel.SAFE -> "ایمن"
+}
+
+private fun safetyStatusOf(level: RiskLevel): com.example.ui.util.SafetyStatus = when (level) {
+    RiskLevel.DANGER -> com.example.ui.util.SafetyStatus.RED
+    RiskLevel.CAUTION -> com.example.ui.util.SafetyStatus.YELLOW
+    RiskLevel.SAFE -> com.example.ui.util.SafetyStatus.GREEN
+}
+
 data class HourlySafetyReport(
     val status: String,
     val advice: String,
     val color: Color,
     val message: String,
-    val statusEnum: com.example.ui.util.SafetyStatus
+    val statusEnum: com.example.ui.util.SafetyStatus,
+    val riskLevel: RiskLevel,
+    val risks: HourlyRiskLevels
 )
 
 data class MetricStatus(
@@ -11020,29 +11217,35 @@ data class MetricStatus(
 )
 
 fun getMetricStatus(
-    level: String,
+    level: RiskLevel?,
     isDark: Boolean
 ): MetricStatus {
-    return when (level) {
-        "CRITICAL" -> {
-            val tint = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-            val bg = if (isDark) Color(0xFF261012) else Color(0xFFFFEBEE)
-            val borderColor = if (isDark) Color(0xFFFF5252).copy(alpha = 0.35f) else Color(0xFFB91C1C).copy(alpha = 0.5f)
-            MetricStatus(bg = bg, border = BorderStroke(1.5.dp, borderColor), tint = tint)
-        }
-        "WARNING" -> {
-            val tint = if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309)
-            val bg = if (isDark) Color(0xFF241F0A) else Color(0xFFFFFDE7)
-            val borderColor = if (isDark) Color(0xFFFFD54F).copy(alpha = 0.35f) else Color(0xFFB45309).copy(alpha = 0.45f)
-            MetricStatus(bg = bg, border = BorderStroke(1.2.dp, borderColor), tint = tint)
-        }
-        else -> { // "SAFE" / "NORMAL"
-            val tint = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-            val bg = if (isDark) Color(0xFF0C1A12) else Color(0xFFE8F5E9)
-            val borderColor = if (isDark) Color(0xFF00FF87).copy(alpha = 0.15f) else Color(0xFF15803D).copy(alpha = 0.25f)
-            MetricStatus(bg = bg, border = BorderStroke(1.dp, borderColor), tint = tint)
-        }
+    val tone = RiskPalette.tone(level, isDark)
+    val borderWidth = when (level) {
+        RiskLevel.DANGER -> 1.5.dp
+        RiskLevel.CAUTION -> 1.2.dp
+        else -> 1.dp
     }
+    return MetricStatus(
+        bg = tone.container,
+        border = BorderStroke(borderWidth, tone.border),
+        tint = tone.tint
+    )
+}
+
+/**
+ * Compatibility adapter for legacy string-based callers (daily detail is
+ * migrated in a later phase); colors still come exclusively from [RiskPalette].
+ */
+fun getMetricStatus(
+    level: String,
+    isDark: Boolean
+): MetricStatus = getMetricStatus(legacyMetricLevel(level), isDark)
+
+private fun legacyMetricLevel(level: String): RiskLevel = when (level) {
+    "CRITICAL" -> RiskLevel.DANGER
+    "WARNING" -> RiskLevel.CAUTION
+    else -> RiskLevel.SAFE
 }
 
 fun getHourlySafetyReport(
@@ -11059,6 +11262,26 @@ fun getHourlySafetyReport(
     val adjPressure = item.pressureVal
     val dewPointVal = com.example.ui.util.MountaineeringHelper.calculateDewPoint(item.tempVal, item.relativeHumidityVal.toDouble())
     val snowfallVal = hourly.snowfall?.getOrNull(item.index) ?: 0.0
+    val capeVal = hourly.cape?.getOrNull(item.index) ?: 0.0
+    val hourlyRisks = evaluateHourlyRisks(
+        tempC = item.tempVal,
+        apparentC = item.apparentTempVal,
+        windSpeedKmh = item.windSpeedVal,
+        windGustKmh = item.windGustsVal,
+        altitudeM = altitude,
+        humidityPct = item.relativeHumidityVal.toDouble(),
+        precipitationMm = item.precipitationMm,
+        precipProbabilityPct = item.prob,
+        snowfallCm = snowfallVal,
+        visibilityMeters = item.visibilityMeters.takeIf { it >= 0.0 },
+        cloudCoverPct = item.cloudCoverVal.takeIf { it >= 0 }?.toDouble(),
+        freezingLevelM = item.freezingLevelMeters.takeIf { it >= 0.0 },
+        uvIndex = item.uvIndexVal,
+        isNight = item.isDay == 0,
+        capeJKg = capeVal,
+        weatherCode = item.weatherCode,
+        pressureHpa = adjPressure
+    )
     
     val simulatedCurrent = com.example.data.remote.CurrentWeather(
         time = item.id,
@@ -11104,32 +11327,38 @@ fun getHourlySafetyReport(
         longitude = mountain.longitude
     )
 
-    val reportColor = when (report.status) {
-        com.example.ui.util.SafetyStatus.RED -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-        com.example.ui.util.SafetyStatus.YELLOW -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-        com.example.ui.util.SafetyStatus.GREEN -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
+    val engineLevel = RiskAggregation.of(report.status)
+    val finalLevel = RiskAggregation.combine(report.status, listOf(hourlyRisks.overall))
+    val reportColor = RiskPalette.tint(finalLevel, isDark)
+
+    val statusStr = when (finalLevel) {
+        RiskLevel.DANGER -> "بحرانی و پرخطر"
+        RiskLevel.CAUTION -> "نیازمند احتیاط شدید"
+        RiskLevel.SAFE -> "ایمن و مساعد"
     }
 
-    val statusStr = when (report.status) {
-        com.example.ui.util.SafetyStatus.RED -> "بحرانی و پرخطر"
-        com.example.ui.util.SafetyStatus.YELLOW -> "نیازمند احتیاط شدید"
-        else -> "ایمن و مساعد"
+    val adviceStr = when (finalLevel) {
+        RiskLevel.DANGER -> "کنسلی صعود و فرود فوری"
+        RiskLevel.CAUTION -> "صعود فنی با تجهیزات کامل"
+        RiskLevel.SAFE -> "پنجره طلایی صعود باز است"
     }
 
-    val adviceStr = when (report.status) {
-        com.example.ui.util.SafetyStatus.RED -> "کنسلی صعود و فرود فوری"
-        com.example.ui.util.SafetyStatus.YELLOW -> "صعود فنی با تجهیزات کامل"
-        else -> "پنجره طلایی صعود باز است"
+    val centralWorse = finalLevel.severity > engineLevel.severity
+    val centralReason = if (centralWorse) hourlyRiskLabelsAt(hourlyRisks, finalLevel) else ""
+    val messageStr = if (centralWorse && centralReason.isNotEmpty()) {
+        "تحلیل مرکزی: $centralReason در سطح ${hourlyRiskLabel(finalLevel)} قرار دارد.\n${report.description}"
+    } else {
+        report.description
     }
-
-    val messageStr = report.description
 
     return HourlySafetyReport(
         status = statusStr,
         advice = adviceStr,
         color = reportColor,
         message = messageStr,
-        statusEnum = report.status
+        statusEnum = safetyStatusOf(finalLevel),
+        riskLevel = finalLevel,
+        risks = hourlyRisks
     )
 }
 
@@ -11969,30 +12198,21 @@ fun HourlyForecastSection(
                 val cardDimAlpha = if (isLocked) 0.55f else if (isPastHour) 0.5f else 1.0f
 
                 // خانه‌های قفل‌شده: رنگ خنثی بدون رنگ‌بندی ایمنی (مطابق «رادار زمانی»)
-                val cardThemeBgColor = remember(isSelected, isLocked, safetyReport.color, isDark) {
-                    if (isLocked) {
-                        if (isDark) Color(0xFF475569).copy(alpha = 0.10f) else Color(0xFF94A3B8).copy(alpha = 0.10f)
-                    } else if (isSelected) {
-                        safetyReport.color.copy(alpha = if (isDark) 0.16f else 0.24f)
-                    } else {
-                        safetyReport.color.copy(alpha = if (isDark) 0.04f else 0.06f)
-                    }
+                val reportTone = RiskPalette.tone(
+                    if (isLocked) null else safetyReport.riskLevel,
+                    isDark
+                )
+                val cardThemeBgColor = if (isLocked) {
+                    reportTone.track
+                } else if (isSelected) {
+                    reportTone.track
+                } else {
+                    reportTone.container
                 }
 
                 // Safe, high-contrast text and border selectors
-                val themeAccentColor = if (isLocked) {
-                    if (isDark) Color(0xFF475569) else Color(0xFF94A3B8)
-                } else safetyReport.color
-
-                val cardThemeBorderColor = remember(isSelected, isLocked, themeAccentColor, isDark) {
-                    if (isLocked) {
-                        if (isDark) Color(0xFF475569).copy(alpha = 0.35f) else Color(0xFF94A3B8).copy(alpha = 0.45f)
-                    } else if (isSelected) {
-                        themeAccentColor
-                    } else {
-                        themeAccentColor.copy(alpha = if (isDark) 0.25f else 0.38f)
-                    }
-                }
+                val themeAccentColor = reportTone.tint
+                val cardThemeBorderColor = if (isSelected) reportTone.tint else reportTone.border
 
                 val borderStroke = BorderStroke(if (isSelected) 2.dp else 1.dp, cardThemeBorderColor)
 
@@ -12094,14 +12314,14 @@ fun HourlyForecastSection(
                             item.suddenChangeWarning?.let { warning ->
                                 HourlyAlertBadge(
                                     icon = Icons.Default.Bolt,
-                                    tint = if (isDark) Color(0xFFFFB74D) else Color(0xFFC2410C),
+                                    tint = RiskPalette.tint(RiskLevel.CAUTION, isDark),
                                     contentDescription = warning
                                 )
                             }
                             item.frostbiteWarning?.let { warning ->
                                 HourlyAlertBadge(
                                     icon = Icons.Default.AcUnit,
-                                    tint = if (isDark) Color(0xFF81D4FA) else Color(0xFF0277BD),
+                                    tint = RiskPalette.tint(RiskLevel.DANGER, isDark),
                                     contentDescription = warning
                                 )
                             }
@@ -12320,10 +12540,11 @@ fun HourlyForecastSection(
 
                     if (item.frostbiteWarning != null) {
                         Spacer(modifier = Modifier.height(10.dp))
+                        val frostbiteTone = RiskPalette.tone(RiskLevel.DANGER, isDark)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFB91C1C).copy(alpha = 0.12f),
-                            border = BorderStroke(1.dp, Color(0xFFB91C1C).copy(alpha = 0.40f)),
+                            color = frostbiteTone.container,
+                            border = BorderStroke(1.dp, frostbiteTone.border),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -12333,7 +12554,7 @@ fun HourlyForecastSection(
                                 Icon(
                                     imageVector = Icons.Default.AcUnit,
                                     contentDescription = null,
-                                    tint = Color(0xFFFF5252),
+                                    tint = frostbiteTone.tint,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -12341,7 +12562,7 @@ fun HourlyForecastSection(
                                     text = item.frostbiteWarning,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDark) Color(0xFFFF8A80) else Color(0xFFB91C1C)
+                                    color = frostbiteTone.tint
                                 )
                             }
                         }
@@ -12349,10 +12570,11 @@ fun HourlyForecastSection(
 
                     if (item.suddenChangeWarning != null) {
                         Spacer(modifier = Modifier.height(8.dp))
+                        val suddenTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFE65100).copy(alpha = 0.12f),
-                            border = BorderStroke(1.dp, Color(0xFFE65100).copy(alpha = 0.40f)),
+                            color = suddenTone.container,
+                            border = BorderStroke(1.dp, suddenTone.border),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -12362,7 +12584,7 @@ fun HourlyForecastSection(
                                 Icon(
                                     imageVector = Icons.Default.Bolt,
                                     contentDescription = null,
-                                    tint = Color(0xFFFF9800),
+                                    tint = suddenTone.tint,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -12370,7 +12592,7 @@ fun HourlyForecastSection(
                                     text = item.suddenChangeWarning,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDark) Color(0xFFFFB74D) else Color(0xFFE65100)
+                                    color = suddenTone.tint
                                 )
                             }
                         }
@@ -12387,8 +12609,7 @@ fun HourlyForecastSection(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Temp Card (Apparent Temperature / Wind Chill)
-                        val apparentLimit = if (item.apparentTempVal < -20.0) "CRITICAL" else if (item.apparentTempVal < -10.0) "WARNING" else "SAFE"
-                        val apparentStatus = getMetricStatus(apparentLimit, isDark)
+                        val apparentStatus = getMetricStatus(report.risks.apparent, isDark)
                         Card(
                             modifier = Modifier
                                 .weight(1f)
@@ -12437,8 +12658,7 @@ fun HourlyForecastSection(
                         }
 
                         // Wind Wind Gusts card
-                        val windLimit = MountaineeringHelper.getWindLimit(item.windSpeedVal, item.windGustsVal, altitude)
-                        val windStatus = getMetricStatus(windLimit, isDark)
+                        val windStatus = getMetricStatus(report.risks.wind, isDark)
                         Card(
                             modifier = Modifier
                                 .weight(1f)
@@ -12500,12 +12720,7 @@ fun HourlyForecastSection(
                         // اسکیل §31: دادهی غایب (visibility=-1) ≠ دادهی خطرناک؛
                         // بدون دادهی دید، فقط پوشش ابر ملاک رنگ‌بندی است.
                         val hasVisData = item.visibilityMeters >= 0.0
-                        val cloudsLimit = when {
-                            item.cloudCoverVal > 85 || (hasVisData && item.visibilityMeters < 1500.0) -> "CRITICAL"
-                            item.cloudCoverVal > 50 || (hasVisData && item.visibilityMeters < 4000.0) -> "WARNING"
-                            else -> "SAFE"
-                        }
-                        val cloudsStatus = getMetricStatus(cloudsLimit, isDark)
+                        val cloudsStatus = getMetricStatus(report.risks.visibility, isDark)
                         val cloudsText = if (item.cloudCoverVal < 0) "نامشخص" else "${item.cloudCoverPersian}٪"
                         val visibilityText = if (hasVisData) "${item.visibilityPersian} ک‌م" else "نامشخص"
                         Card(
@@ -12558,14 +12773,7 @@ fun HourlyForecastSection(
                         }
 
                         // Freezing Level
-                        val freezingLimit = if (item.freezingLevelMeters < 0.0) {
-                            "SAFE"
-                        } else if (altitude > item.freezingLevelMeters) {
-                            if ((altitude - item.freezingLevelMeters) > 2000) "CRITICAL" else "WARNING"
-                        } else {
-                            "SAFE"
-                        }
-                        val freezingStatus = getMetricStatus(freezingLimit, isDark)
+                        val freezingStatus = getMetricStatus(report.risks.freezing, isDark)
                         Card(
                             modifier = Modifier
                                 .weight(1f)
@@ -12623,9 +12831,14 @@ fun HourlyForecastSection(
                             .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Precipitation Card
-                        val precipitationLimit = if (item.precipitationMm > 5.0 || item.prob > 80 || (item.precipitationMm > 2.0 && item.relativeHumidityVal > 95)) "CRITICAL" else if (item.precipitationMm > 1.0 || item.prob > 40 || item.relativeHumidityVal > 85) "WARNING" else "SAFE"
-                        val precipitationStatus = getMetricStatus(precipitationLimit, isDark)
+                        // Precipitation Card (rain/snow + humidity/fog)
+                        val precipitationStatus = getMetricStatus(
+                            RiskAggregation.worstOf(
+                                report.risks.precipitation,
+                                report.risks.humidity
+                            ) ?: RiskLevel.SAFE,
+                            isDark
+                        )
                         val isSnowPrecip = WeatherCodeHelper.isSnowOrIcePrecipitation(item.weatherCode, item.tempVal)
                         Card(
                             modifier = Modifier
@@ -12688,8 +12901,7 @@ fun HourlyForecastSection(
                         }
 
                         // UV index
-                        val uvLimit = if (item.uvIndexVal >= 8.0) "CRITICAL" else if (item.uvIndexVal >= 3.0) "WARNING" else "SAFE"
-                        val uvStatus = getMetricStatus(uvLimit, isDark)
+                        val uvStatus = getMetricStatus(report.risks.uv, isDark)
                         Card(
                             modifier = Modifier
                                 .weight(1f)
@@ -12747,9 +12959,8 @@ fun HourlyForecastSection(
                             .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Wind Direction Card
-                        val windDirLimit = if (item.windSpeedVal > 60.0 || item.windGustsVal > 80.0) "CRITICAL" else if (item.windSpeedVal > 35.0 || item.windGustsVal > 50.0) "WARNING" else "SAFE"
-                        val windDirStatus = getMetricStatus(windDirLimit, isDark)
+                        // Wind Direction Card (risk from altitude-aware wind/gust)
+                        val windDirStatus = getMetricStatus(report.risks.wind, isDark)
                         Card(
                             modifier = Modifier
                                 .weight(1f)
@@ -12798,9 +13009,7 @@ fun HourlyForecastSection(
                         }
 
                         // Air Pressure Card
-                        val stdPress = 1013.25 * Math.pow(1.0 - 0.0000225577 * altitude, 5.25588)
-                        val pressLimit = if (item.pressureVal < stdPress - 20.0) "CRITICAL" else if (item.pressureVal < stdPress - 10.0) "WARNING" else "SAFE"
-                        val pressStatus = getMetricStatus(pressLimit, isDark)
+                        val pressStatus = getMetricStatus(report.risks.pressure, isDark)
                         Card(
                             modifier = Modifier
                                 .weight(1f)

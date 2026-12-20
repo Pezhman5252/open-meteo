@@ -173,6 +173,13 @@ object RiskPolicy {
     fun heat(airC: Double, apparentC: Double): RiskLevel =
         mostSevere(heatAir(airC), heatApparent(apparentC))
 
+    /**
+     * Apparent (feels-like) temperature risk covering both wind-chill cold and
+     * heat-index heat, independent of the actual air temperature.
+     */
+    fun apparent(apparentC: Double): RiskLevel =
+        mostSevere(coldApparent(apparentC), heatApparent(apparentC))
+
     /** Air + apparent (wind-chill) temperature risk, covering both cold and heat. */
     fun temperature(airC: Double, apparentC: Double): RiskLevel =
         mostSevere(cold(airC, apparentC), heat(airC, apparentC))
