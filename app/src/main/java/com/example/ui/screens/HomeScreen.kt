@@ -74,6 +74,13 @@ import com.example.ui.util.MountaineeringHelper
 import com.example.ui.util.SafetyStatus
 import com.example.ui.util.PersianDateHelper
 import com.example.ui.util.WeatherCodeHelper
+import com.example.ui.risk.RiskAggregation
+import com.example.ui.risk.RiskAssessment
+import com.example.ui.risk.RiskLevel
+import com.example.ui.risk.RiskMetric
+import com.example.ui.risk.RiskPalette
+import com.example.ui.risk.RiskPolicy
+import com.example.ui.risk.RiskReason
 import com.example.ui.weather.WeatherUiState
 import com.example.ui.weather.WeatherViewModel
 import com.example.ui.theme.*
@@ -2110,6 +2117,79 @@ fun DayGoldenSummary(
 
 internal enum class HeroAlertLevel { SAFE, CAUTION, DANGER }
 
+internal fun RiskLevel.toHeroAlertLevel(): HeroAlertLevel = when (this) {
+    RiskLevel.SAFE -> HeroAlertLevel.SAFE
+    RiskLevel.CAUTION -> HeroAlertLevel.CAUTION
+    RiskLevel.DANGER -> HeroAlertLevel.DANGER
+}
+
+/**
+ * Per-metric risk breakdown behind the hero safety banner.
+ *
+ * Every threshold comes from the central [RiskPolicy] and the overall level is
+ * produced by [RiskAggregation], so the hero banner can never disagree with the
+ * gauges, hourly cards or daily cards for the same altitude.
+ */
+internal data class HeroAlertAssessment(
+    val wind: RiskLevel,
+    val gusts: RiskLevel,
+    val cold: RiskLevel,
+    val heat: RiskLevel,
+    val oxygen: RiskLevel,
+    val precipitation: RiskLevel?,
+    val thunder: RiskLevel
+) {
+    val windLevel: RiskLevel
+        get() = RiskAggregation.worstOf(wind, gusts) ?: RiskLevel.SAFE
+    val thermalLevel: RiskLevel
+        get() = RiskAggregation.worstOf(cold, heat) ?: RiskLevel.SAFE
+
+    val reasons: List<RiskReason> = buildList {
+        add(RiskReason(RiskMetric.WIND, if (wind.severity >= gusts.severity) wind else gusts))
+        add(RiskReason(RiskMetric.TEMPERATURE, if (cold.severity >= heat.severity) cold else heat))
+        add(RiskReason(RiskMetric.OXYGEN, oxygen))
+        precipitation?.let { add(RiskReason(RiskMetric.PRECIPITATION, it)) }
+        add(RiskReason(RiskMetric.THUNDER, thunder))
+    }
+
+    val assessment: RiskAssessment = RiskAggregation.assess(reasons)
+
+    val riskLevel: RiskLevel get() = assessment.level
+    val level: HeroAlertLevel get() = riskLevel.toHeroAlertLevel()
+}
+
+/**
+ * Evaluates the hero alert from the raw altitude-adjusted conditions using the
+ * centralized risk policy. Kept pure so it can be unit-tested without Compose.
+ */
+internal fun evaluateHeroAlert(
+    windSpeed: Double,
+    windGusts: Double,
+    apparentTemp: Double,
+    airTemp: Double,
+    oxygenPct: Double,
+    precipitationProbability: Int?,
+    weatherCode: Int,
+    altitudeM: Int
+): HeroAlertAssessment {
+    val wind = RiskPolicy.windSpeed(windSpeed, altitudeM)
+    val gusts = RiskPolicy.windGust(windGusts, altitudeM)
+    val cold = RiskPolicy.cold(airTemp, apparentTemp)
+    val heat = RiskPolicy.heat(airTemp, apparentTemp)
+    val oxygen = RiskPolicy.oxygen(oxygenPct)
+    val precipitation = precipitationProbability?.let { RiskPolicy.precipitation(it, 0.0) }
+    val thunder = RiskPolicy.thunder(weatherCode)
+    return HeroAlertAssessment(
+        wind = wind,
+        gusts = gusts,
+        cold = cold,
+        heat = heat,
+        oxygen = oxygen,
+        precipitation = precipitation,
+        thunder = thunder
+    )
+}
+
 /**
  * Resolves a single, always-visible hero status from the current altitude-adjusted
  * conditions. Keeping the status space permanent prevents layout jumps while the
@@ -2122,34 +2202,18 @@ internal fun resolveHeroAlertLevel(
     airTemp: Double,
     oxygenPct: Double,
     precipitationProbability: Int? = null,
-    weatherCode: Int = 0
-): HeroAlertLevel {
-    if (
-        windSpeed >= 38.0 ||
-        windGusts >= 55.0 ||
-        apparentTemp <= -15.0 ||
-        airTemp <= -20.0 ||
-        airTemp >= 35.0 ||
-        apparentTemp >= 40.0 ||
-        oxygenPct < 60.0 ||
-        weatherCode >= 95
-    ) {
-        return HeroAlertLevel.DANGER
-    }
-    if (
-        windSpeed >= 25.0 ||
-        windGusts >= 40.0 ||
-        apparentTemp <= -5.0 ||
-        airTemp <= -5.0 ||
-        airTemp >= 30.0 ||
-        apparentTemp >= 33.0 ||
-        oxygenPct < 75.0 ||
-        (precipitationProbability != null && precipitationProbability >= 60)
-    ) {
-        return HeroAlertLevel.CAUTION
-    }
-    return HeroAlertLevel.SAFE
-}
+    weatherCode: Int = 0,
+    altitudeM: Int
+): HeroAlertLevel = evaluateHeroAlert(
+    windSpeed = windSpeed,
+    windGusts = windGusts,
+    apparentTemp = apparentTemp,
+    airTemp = airTemp,
+    oxygenPct = oxygenPct,
+    precipitationProbability = precipitationProbability,
+    weatherCode = weatherCode,
+    altitudeM = altitudeM
+).level
 
 private fun compactHeroWeatherLabel(code: Int, isDay: Int?): String = when (code) {
     0 -> if (isDay == 0) "آسمان صاف" else "آفتابی"
@@ -2458,17 +2522,30 @@ fun MountainHeroCard(
     }
 
     // 5. Dynamic always-visible safety status (never collapses when altitude changes).
-    val heroAlertLevel = resolveHeroAlertLevel(
-        windSpeed = activeWind,
-        windGusts = activeGusts,
-        apparentTemp = activeApparent,
-        airTemp = activeTemp,
-        oxygenPct = activeOxygenPct,
-        precipitationProbability = precipitationOutlook.probability.takeIf {
-            precipitationOutlook.probabilityAvailable
-        },
-        weatherCode = current?.weatherCode ?: 0
-    )
+    val heroAlert = remember(
+        activeWind,
+        activeGusts,
+        activeApparent,
+        activeTemp,
+        activeOxygenPct,
+        precipitationOutlook,
+        current?.weatherCode,
+        activeAltitude
+    ) {
+        evaluateHeroAlert(
+            windSpeed = activeWind,
+            windGusts = activeGusts,
+            apparentTemp = activeApparent,
+            airTemp = activeTemp,
+            oxygenPct = activeOxygenPct,
+            precipitationProbability = precipitationOutlook.probability.takeIf {
+                precipitationOutlook.probabilityAvailable
+            },
+            weatherCode = current?.weatherCode ?: 0,
+            altitudeM = activeAltitude
+        )
+    }
+    val heroAlertLevel = heroAlert.level
 
     // Dynamic Freezing Level Assessment
     val freezingSummary = remember(freezingLevelHeight, mountain.altitude) {
@@ -2873,30 +2950,20 @@ fun MountainHeroCard(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 // Weather Snapshot Panel — calm, minimal, and scannable at a glance.
-                val tempColor = when {
-                    activeTemp <= 0.0 -> if (isDark) Color(0xFF63E6F0) else Color(0xFF0E7490)
-                    activeTemp < 20.0 -> if (isDark) Color(0xFF6EE7B7) else Color(0xFF15803D)
-                    else -> if (isDark) Color(0xFFFCD34D) else Color(0xFFB45309)
-                }
-                val dangerColor = if (isDark) Color(0xFFFF6B6B) else Color(0xFFB91C1C)
-                val cautionColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
-                val safeColor = if (isDark) Color(0xFF34D399) else Color(0xFF15803D)
+                val tempLevel = RiskAggregation.worstOf(
+                    RiskPolicy.coldAir(activeTemp),
+                    RiskPolicy.heatAir(activeTemp)
+                ) ?: RiskLevel.SAFE
+                val tempColor = RiskPalette.tint(tempLevel, isDark)
                 val panelShape = RoundedCornerShape(24.dp)
-                val alertColor = when (heroAlertLevel) {
-                    HeroAlertLevel.DANGER -> dangerColor
-                    HeroAlertLevel.CAUTION -> cautionColor
-                    HeroAlertLevel.SAFE -> safeColor
-                }
+                val alertTone = RiskPalette.tone(heroAlert.riskLevel, isDark)
+                val alertColor = alertTone.tint
                 val alertIcon = when (heroAlertLevel) {
                     HeroAlertLevel.DANGER -> Icons.Default.Warning
                     HeroAlertLevel.CAUTION -> Icons.Default.Info
                     HeroAlertLevel.SAFE -> Icons.Default.CheckCircle
                 }
-                val panelBorderColor = when (heroAlertLevel) {
-                    HeroAlertLevel.DANGER -> alertColor.copy(alpha = 0.42f)
-                    HeroAlertLevel.CAUTION -> alertColor.copy(alpha = 0.30f)
-                    HeroAlertLevel.SAFE -> getAccentColor().copy(alpha = if (isDark) 0.16f else 0.22f)
-                }
+                val panelBorderColor = alertTone.border
                 val panelBackground = Brush.verticalGradient(
                     colors = if (isDark) {
                         listOf(Color(0xFF111A28), Color(0xFF0A0F18))
@@ -2923,27 +2990,27 @@ fun MountainHeroCard(
                     String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(activeTemp))
                 )
                 val airAlertSign = if (activeTemp < -0.05) "−" else ""
-                val currentAlertWeatherCode = current?.weatherCode ?: 0
                 val genericAlertSummary =
                     "ارتفاع $pAltAlert متر  •  باد $pWindAlert ک‌م/س  •  دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C"
 
-                val hasWindDanger = activeWind >= 38.0
-                val hasGustDanger = activeGusts >= 55.0
-                val hasColdDanger = activeTemp <= -20.0 || activeApparent <= -15.0
-                val hasHeatDanger = activeTemp >= 35.0 || activeApparent >= 40.0
-                val hasOxygenDanger = activeOxygenPct < 60.0
-                val hasThunderDanger = currentAlertWeatherCode >= 95
+                // All cause flags come from the central risk evaluation so the copy below can
+                // never drift from the actual hero alert level.
+                val hasWindDanger = heroAlert.wind == RiskLevel.DANGER
+                val hasGustDanger = heroAlert.gusts == RiskLevel.DANGER
+                val hasColdDanger = heroAlert.cold == RiskLevel.DANGER
+                val hasHeatDanger = heroAlert.heat == RiskLevel.DANGER
+                val hasOxygenDanger = heroAlert.oxygen == RiskLevel.DANGER
+                val hasPrecipDanger = heroAlert.precipitation == RiskLevel.DANGER
+                val hasThunderDanger = heroAlert.thunder == RiskLevel.DANGER
                 val dangerCauseCount = listOf(
-                    hasWindDanger, hasGustDanger, hasColdDanger,
-                    hasHeatDanger, hasOxygenDanger, hasThunderDanger
+                    hasWindDanger, hasGustDanger, hasColdDanger, hasHeatDanger,
+                    hasOxygenDanger, hasPrecipDanger, hasThunderDanger
                 ).count { it }
 
-                val hasWindCaution = activeWind >= 25.0 || activeGusts >= 40.0
-                val hasThermalCaution = activeTemp <= -5.0 || activeApparent <= -5.0 ||
-                    activeTemp >= 30.0 || activeApparent >= 33.0
-                val hasOxygenCaution = activeOxygenPct < 75.0
-                val hasPrecipCaution = precipitationOutlook.probabilityAvailable &&
-                    precipitationOutlook.probability >= 60
+                val hasWindCaution = heroAlert.windLevel == RiskLevel.CAUTION
+                val hasThermalCaution = heroAlert.thermalLevel == RiskLevel.CAUTION
+                val hasOxygenCaution = heroAlert.oxygen == RiskLevel.CAUTION
+                val hasPrecipCaution = heroAlert.precipitation == RiskLevel.CAUTION
                 val cautionCauseCount = listOf(
                     hasWindCaution, hasThermalCaution, hasOxygenCaution, hasPrecipCaution
                 ).count { it }
@@ -2955,7 +3022,8 @@ fun MountainHeroCard(
                         hasColdDanger -> "هشدار سرمای شدید"
                         hasHeatDanger -> "هشدار گرمای شدید"
                         hasOxygenDanger -> "هشدار کمبود اکسیژن"
-                        else -> "هشدار رعدوبرق"
+                        hasThunderDanger -> "هشدار رعدوبرق"
+                        else -> "هشدار بارش شدید"
                     }
                     HeroAlertLevel.CAUTION -> when {
                         cautionCauseCount > 1 -> "شرایط نیازمند احتیاط"
@@ -2967,20 +3035,40 @@ fun MountainHeroCard(
                     HeroAlertLevel.SAFE -> "شرایط جوی مساعد"
                 }
 
+                val hasColdApparentDanger = RiskPolicy.coldApparent(activeApparent) == RiskLevel.DANGER
+                val hasHeatApparentDanger = RiskPolicy.heatApparent(activeApparent) == RiskLevel.DANGER
+                val hasColdApparentCaution = RiskPolicy.coldApparent(activeApparent) == RiskLevel.CAUTION
+                val hasHeatApparentCaution = RiskPolicy.heatApparent(activeApparent) == RiskLevel.CAUTION
+
                 val dangerRiskParts = buildList {
-                    if (hasColdDanger) add("دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C")
-                    if (hasHeatDanger) add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                    if (hasColdDanger) {
+                        if (hasColdApparentDanger) add("دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C")
+                        else add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                    }
+                    if (hasHeatDanger) {
+                        if (hasHeatApparentDanger) add("دمای محسوس \u200E$appAlertSign$pAppAlertFormatted°C")
+                        else add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                    }
                     if (hasWindDanger) add("باد $pWindAlert ک‌م/س")
                     if (hasGustDanger) add("تندباد $pGustAlert ک‌م/س")
                     if (hasOxygenDanger) add("اکسیژن $pOxyAlert٪")
                     if (hasThunderDanger) add("رعدوبرق")
+                    if (hasPrecipDanger) add("احتمال بارش $pPrecipAlert٪")
                 }
                 val cautionRiskParts = buildList {
                     if (hasWindCaution) {
-                        if (activeWind >= 25.0) add("باد $pWindAlert ک‌م/س")
+                        if (heroAlert.wind == RiskLevel.CAUTION) add("باد $pWindAlert ک‌م/س")
                         else add("تندباد $pGustAlert ک‌م/س")
                     }
-                    if (hasThermalCaution) add("دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C")
+                    if (hasThermalCaution) {
+                        if (heroAlert.heat == RiskLevel.CAUTION && heroAlert.cold == RiskLevel.SAFE) {
+                            if (hasHeatApparentCaution) add("دمای محسوس \u200E$appAlertSign$pAppAlertFormatted°C")
+                            else add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                        } else {
+                            if (hasColdApparentCaution) add("دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C")
+                            else add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                        }
+                    }
                     if (hasOxygenCaution) add("اکسیژن $pOxyAlert٪")
                     if (hasPrecipCaution) add("احتمال بارش $pPrecipAlert٪")
                 }
@@ -3011,24 +3099,10 @@ fun MountainHeroCard(
                             .fillMaxWidth()
                             .heightIn(min = 52.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(
-                                alertColor.copy(
-                                    alpha = when (heroAlertLevel) {
-                                        HeroAlertLevel.DANGER -> 0.12f
-                                        HeroAlertLevel.CAUTION -> 0.10f
-                                        HeroAlertLevel.SAFE -> 0.07f
-                                    }
-                                )
-                            )
+                            .background(alertTone.container)
                             .border(
                                 1.dp,
-                                alertColor.copy(
-                                    alpha = when (heroAlertLevel) {
-                                        HeroAlertLevel.DANGER -> 0.32f
-                                        HeroAlertLevel.CAUTION -> 0.28f
-                                        HeroAlertLevel.SAFE -> 0.20f
-                                    }
-                                ),
+                                alertTone.border,
                                 RoundedCornerShape(14.dp)
                             )
                             .padding(horizontal = 11.dp),
@@ -3130,11 +3204,11 @@ fun MountainHeroCard(
                             // Feels-like (wind chill / heat) stays visually attached to the actual temperature.
                             if (kotlin.math.abs(feelsDiff) >= 0.5) {
                                 val isColder = feelsDiff < 0.0
-                                val feelColor = if (isColder) {
-                                    if (isDark) Color(0xFF7DD3FC) else Color(0xFF0369A1)
-                                } else {
-                                    if (isDark) Color(0xFFFDBA74) else Color(0xFFC2410C)
-                                }
+                                val feelLevel = RiskAggregation.worstOf(
+                                    RiskPolicy.coldApparent(activeApparent),
+                                    RiskPolicy.heatApparent(activeApparent)
+                                ) ?: RiskLevel.SAFE
+                                val feelColor = RiskPalette.tint(feelLevel, isDark)
                                 val pFeelFormatted = PersianDateHelper.formatToPersianDigits(
                                     String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(activeApparent))
                                 )
@@ -3324,13 +3398,9 @@ fun MountainHeroCard(
                     val pWind = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeWind))
                     val pGusts = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeGusts))
                     val pOxy = PersianDateHelper.formatToPersianDigits(activeOxygenPct.toInt())
-                    val windTileColor = if (activeWind > 35.0) dangerColor else getAccentColor()
-                    val gustTileColor = if (activeGusts > 45.0) dangerColor else getAccentColor()
-                    val oxyTileColor = when {
-                        activeOxygenPct < 60.0 -> if (isDark) Color(0xFFFF6B6B) else Color(0xFFC53030)
-                        activeOxygenPct < 75.0 -> if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
-                        else -> if (isDark) Color(0xFF34D399) else Color(0xFF15803D)
-                    }
+                    val windTileColor = RiskPalette.tint(heroAlert.wind, isDark)
+                    val gustTileColor = RiskPalette.tint(heroAlert.gusts, isDark)
+                    val oxyTileColor = RiskPalette.tint(heroAlert.oxygen, isDark)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3721,14 +3791,11 @@ fun MountainHeroCard(
                             }
                         }
 
-                        val stepSafetyColor = remember(stepSafety, isDark) {
-                            when (stepSafety?.status) {
-                                SafetyStatus.RED -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                                SafetyStatus.YELLOW -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                                SafetyStatus.GREEN -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                null -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                            }
-                        }
+                        val stepSafetyTone = RiskPalette.tone(
+                            stepSafety?.status?.let { RiskAggregation.of(it) },
+                            isDark
+                        )
+                        val stepSafetyColor = stepSafetyTone.tint
 
                         val isStepLocked = !isPremium && !isSummit
                         val premiumGoldColor = if (isDark) Color(0xFFFFD700) else Color(0xFF9A6A00)
@@ -3800,9 +3867,9 @@ fun MountainHeroCard(
                         }
 
                         val stepCardBorder = if (isSelected) {
-                            BorderStroke(1.8.dp, stepSafetyColor)
+                            BorderStroke(1.8.dp, stepSafetyTone.tint)
                         } else {
-                            BorderStroke(1.dp, stepSafetyColor.copy(alpha = if (isDark) 0.24f else 0.30f))
+                            BorderStroke(1.dp, stepSafetyTone.border)
                         }
 
                         val stepCardBg = if (isSelected) {
@@ -3835,16 +3902,12 @@ fun MountainHeroCard(
                         }
 
                         val formattedWindStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", estWindAtStep))
-                        val windColor = if (estWindAtStep > 35.0) {
-                            if (isDark) Color(0xFFFF8A80) else Color(0xFFB91C1C)
-                        } else {
-                            getTextColor(0.68f)
-                        }
-                        val oxyColor = when {
-                            oxygenPct < 60 -> if (isDark) Color(0xFFFF8A80) else Color(0xFFC53030)
-                            oxygenPct < 75 -> if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
-                            else -> if (isDark) Color(0xFF00E676) else Color(0xFF2E7D32)
-                        }
+                        val windColor = RiskPalette.tint(
+                            RiskPolicy.windSpeed(estWindAtStep, step),
+                            isDark
+                        )
+                        val oxygenLevel = RiskPolicy.oxygen(oxygenPct)
+                        val oxyColor = RiskPalette.tint(oxygenLevel, isDark)
                         val oxygenText = "${PersianDateHelper.formatToPersianDigits(oxygenPct.toInt())}٪"
 
                         Card(
@@ -3935,12 +3998,17 @@ fun MountainHeroCard(
                                 val formattedAbsTempStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absTempStep))
                                 val tempStepSign = if (tempAtStep < -0.05) "−" else if (tempAtStep > 0.05) "+" else ""
                                 val formattedTemp = "\u200E$tempStepSign$formattedAbsTempStep°C"
+                                val stepTempLevel = RiskAggregation.worstOf(
+                                    RiskPolicy.coldAir(tempAtStep),
+                                    RiskPolicy.heatAir(tempAtStep)
+                                ) ?: RiskLevel.SAFE
+                                val stepTempColor = RiskPalette.tint(stepTempLevel, isDark)
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
                                         text = formattedTemp,
                                         fontSize = 17.sp,
                                         fontWeight = FontWeight.Black,
-                                        color = if (isStepFrozen) frozenColor else (if (isDark) Color(0xEE00FF87) else Color(0xFF007A3E)),
+                                        color = stepTempColor,
                                         maxLines = 1
                                     )
                                     if (isStepFrozen) {
