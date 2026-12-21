@@ -25,22 +25,23 @@ data class RiskTone(
  * The only place in the app where risk colors are defined.
  *
  * Dark-theme tints are vivid neon tones tuned for the near-black backgrounds;
- * light-theme tints are deep tones that stay readable on white surfaces.
- * Every tint is validated for WCAG AA contrast against its theme's surface.
+ * light-theme tints are deep tones that stay readable on white surfaces and
+ * light backgrounds. Every tint is validated for WCAG AA contrast against the
+ * theme's surface/background and against its own tinted container.
  */
 object RiskPalette {
 
     private val SafeDark = Color(0xFF00FF87)
-    private val SafeLight = Color(0xFF15803D)
+    private val SafeLight = Color(0xFF166534)
 
     private val CautionDark = Color(0xFFFFD54F)
-    private val CautionLight = Color(0xFFB45309)
+    private val CautionLight = Color(0xFF92400E)
 
     private val DangerDark = Color(0xFFFF5252)
     private val DangerLight = Color(0xFFB91C1C)
 
     private val NeutralDark = Color(0xFF94A3B8)
-    private val NeutralLight = Color(0xFF64748B)
+    private val NeutralLight = Color(0xFF475569)
 
     private const val DARK_CONTAINER_ALPHA = 0.10f
     private const val DARK_BORDER_ALPHA = 0.32f

@@ -766,16 +766,17 @@ fun HomeScreen(
                                                                 color = textColor
                                                             )
                                                             if (isSelected) {
+                                                                val activeTone = RiskPalette.tone(RiskLevel.SAFE, isDark)
                                                                 Surface(
                                                                     shape = RoundedCornerShape(100),
-                                                                    color = Color(0xFF00FF87).copy(alpha = 0.1f),
-                                                                    border = BorderStroke(0.6.dp, Color(0xFF00FF87).copy(alpha = 0.25f))
+                                                                    color = activeTone.container,
+                                                                    border = BorderStroke(0.6.dp, activeTone.border)
                                                                 ) {
                                                                     Text(
                                                                         text = "رادار فعال",
                                                                         fontSize = 8.sp,
                                                                         fontWeight = FontWeight.Black,
-                                                                        color = Color(0xFF00FF87),
+                                                                        color = activeTone.tint,
                                                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                                     )
                                                                 }
@@ -11252,9 +11253,7 @@ private fun safetyStatusOf(level: RiskLevel): com.example.ui.util.SafetyStatus =
 data class HourlySafetyReport(
     val status: String,
     val advice: String,
-    val color: Color,
     val message: String,
-    val statusEnum: com.example.ui.util.SafetyStatus,
     val riskLevel: RiskLevel,
     val risks: HourlyRiskLevels
 )
@@ -11286,7 +11285,6 @@ fun getHourlySafetyReport(
     item: CompiledHourlyItem, 
     hourly: com.example.data.remote.HourlyData, 
     altitude: Int, 
-    isDark: Boolean,
     mountain: com.example.data.local.MountainEntity,
     offsetHours: Double,
     minutely15: com.example.data.remote.Minutely15Data? = null,
@@ -11363,7 +11361,6 @@ fun getHourlySafetyReport(
 
     val engineLevel = RiskAggregation.of(report.status)
     val finalLevel = RiskAggregation.combine(report.status, listOf(hourlyRisks.overall))
-    val reportColor = RiskPalette.tint(finalLevel, isDark)
 
     val statusStr = when (finalLevel) {
         RiskLevel.DANGER -> "بحرانی و پرخطر"
@@ -11388,9 +11385,7 @@ fun getHourlySafetyReport(
     return HourlySafetyReport(
         status = statusStr,
         advice = adviceStr,
-        color = reportColor,
         message = messageStr,
-        statusEnum = safetyStatusOf(finalLevel),
         riskLevel = finalLevel,
         risks = hourlyRisks
     )
@@ -12242,7 +12237,7 @@ fun HourlyForecastSection(
                 // امروز و ساعات +۶ به بعد قفل. پرو: کل روز جاری باز.
                 val isLocked = !isPremium && currentHourIdx >= 0 &&
                     (item.index < currentHourIdx || (item.index - currentHourIdx) >= 6)
-                val safetyReport = remember(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily) { getHourlySafetyReport(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily = daily) }
+                val safetyReport = remember(item, hourly, altitude, mountain, peakOffsetHours, daily) { getHourlySafetyReport(item, hourly, altitude, mountain, peakOffsetHours, daily = daily) }
                 val isCurrent = item.index == currentHourIdx
                 // ساعت‌های گذشته‌ی امروز: خُفه (dim) تا از ساعات «الان» و «باقی‌مانده»
                 // متمایز شوند. قفل (۶ ساعت رایگان) حالت خودش را می‌سازد و
@@ -12472,12 +12467,12 @@ fun HourlyForecastSection(
         // Advanced Tactical Analyst Cockpit Panel
         // برای ساعات قفل‌شده (کاربر رایگان) کابین تحلیل نمایش داده نمیشود
         currentSelectedHour?.takeIf { isPremium || (it.index - currentHourIdx) < 6 }?.let { item ->
-            val report = remember(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily) {
-                getHourlySafetyReport(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily = daily)
+            val report = remember(item, hourly, altitude, mountain, peakOffsetHours, daily) {
+                getHourlySafetyReport(item, hourly, altitude, mountain, peakOffsetHours, daily = daily)
             }
             
             // Soft high-contrast theme colours suited matching light/dark theme perfectly
-            val cockpitThemeColor = report.color
+            val cockpitThemeColor = RiskPalette.tint(report.riskLevel, isDark)
             
             val cockpitBg = remember(cockpitThemeColor, isDark) {
                 if (isDark) {
