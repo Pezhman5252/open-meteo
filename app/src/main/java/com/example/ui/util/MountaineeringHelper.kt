@@ -38,7 +38,7 @@ data class SafetyReport(
     val capeJKg: Double = 0.0,
     val minutelyLightningTrend: String = "بدون تغییر",
     val minutelyPrecipitationIntensity: String = "بدون بارش",
-    val immediateRiskLevel: String = "عادی",
+    val immediateRiskLevel: String = "نامشخص",
     val minutelySourceWarning: String? = null,
     val minutelyConfidencePercent: Int = 92,
     val minutelyConfidenceLabel: String = "۹۲٪ (پایش مستقیم رادار و ماهواره)",
@@ -2425,7 +2425,11 @@ object MountaineeringHelper {
                 return SafetyReportMinutelyRisk(
                     lightningTrend = "نامشخص",
                     precipitationIntensity = "نامشخص",
-                    immediateRiskLevel = if (overallStatus == SafetyStatus.RED) "بسیار بالا" else if (overallStatus == SafetyStatus.YELLOW) "متوسط" else "عادی",
+                    immediateRiskLevel = when (overallStatus) {
+                        SafetyStatus.RED -> "بسیار بالا"
+                        SafetyStatus.YELLOW -> "متوسط"
+                        SafetyStatus.GREEN -> "نامشخص"
+                    },
                     sourceWarning = "داده‌های کوتاه‌مدت در دسترس نیست.",
                     confidencePercent = 60,
                     confidenceLabel = "۶۰٪ (تخمین کلی)",

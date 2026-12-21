@@ -4281,6 +4281,17 @@ internal fun resolveHourlyAlertLevel(
     RiskLevel.CAUTION
 }
 
+/**
+ * Maps the short-term engine label to the shared risk vocabulary. Unknown or
+ * empty labels stay neutral (`null`) instead of being treated as safe.
+ */
+internal fun resolveImmediateRiskLevel(label: String): RiskLevel? = when (label.trim()) {
+    "بسیار بالا", "بالا" -> RiskLevel.DANGER
+    "متوسط" -> RiskLevel.CAUTION
+    "عادی" -> RiskLevel.SAFE
+    else -> null
+}
+
 private fun formatAlertTimeRange(startTimeString: String, endTimeString: String, baseTimeString: String): String {
     val startParts = startTimeString.split("T")
     val endParts = endTimeString.split("T")
@@ -5870,11 +5881,7 @@ fun ClimbingSafetyCard(
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
-                                val immediateLevel = when (report.immediateRiskLevel) {
-                                    "بسیار بالا", "بالا" -> RiskLevel.DANGER
-                                    "متوسط" -> RiskLevel.CAUTION
-                                    else -> RiskLevel.SAFE
-                                }
+                                val immediateLevel = resolveImmediateRiskLevel(report.immediateRiskLevel)
                                 val rColor = RiskPalette.tint(immediateLevel, isDark)
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
@@ -5882,7 +5889,7 @@ fun ClimbingSafetyCard(
                                     border = BorderStroke(1.dp, rColor.copy(alpha = 0.35f))
                                 ) {
                                     Text(
-                                        text = report.immediateRiskLevel,
+                                        text = report.immediateRiskLevel.ifBlank { "نامشخص" },
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Black,
                                         color = rColor,
@@ -5894,7 +5901,7 @@ fun ClimbingSafetyCard(
 
                         // Dynamic immediate life-saving recommendation alert box
                         Spacer(modifier = Modifier.height(10.dp))
-                        val minutelyRiskInfo = when (report.immediateRiskLevel) {
+                        val minutelyRiskInfo = when (report.immediateRiskLevel.trim()) {
                             "بسیار بالا" -> Pair(
                                 "🚨 هشدار جانی رعدوبرق و افت ناگهانی دما در ۱۵ دقیقه آینده! صعود را فوراً متوقف کرده و به سرعت به سمت جان‌پناه یا ترازهای ارتفاعی پایین‌تر فرار کنید.",
                                 RiskPalette.tint(RiskLevel.DANGER, isDark)
@@ -5907,9 +5914,13 @@ fun ClimbingSafetyCard(
                                 "⚡ ناپایداری‌های خفیف جوی گزارش شده است. هوشیار باشید، پوشش ضدآب خود را بپوشید و بر تحرکات ابرهای بالا دست نظارت دقیق داشته باشید.",
                                 RiskPalette.tint(RiskLevel.CAUTION, isDark)
                             )
-                            else -> Pair(
+                            "عادی" -> Pair(
                                 "✅ شرایط جوی صعود برای ۱۵ دقیقه آینده کاملاً پایدار، مساعد و ایمن ارزیابی شده است. صعود خوشی داشته باشید!",
                                 RiskPalette.tint(RiskLevel.SAFE, isDark)
+                            )
+                            else -> Pair(
+                                "❔ داده‌های کوتاه‌مدت ۱۵ دقیقه‌ای در دسترس نیست؛ سطح ریسک لحظه‌ای نامشخص است. پیش از ادامه، شرایط میدانی و هشدارهای جوی را بررسی کنید.",
+                                RiskPalette.tint(null, isDark)
                             )
                         }
                         
@@ -6405,7 +6416,8 @@ fun ClimbingSafetyCard(
                         val escapeColor = when (report.escapeAction) {
                             "DESCEND_IMMEDIATELY", "HOLD_POSITION" -> RiskPalette.tint(RiskLevel.DANGER, isDark)
                             "CAUTION" -> RiskPalette.tint(RiskLevel.CAUTION, isDark)
-                            else -> RiskPalette.tint(RiskLevel.SAFE, isDark)
+                            "CONTINUE" -> RiskPalette.tint(RiskLevel.SAFE, isDark)
+                            else -> RiskPalette.tint(null, isDark)
                         }
 
                         val actionTagText = when (report.escapeAction) {
@@ -8027,7 +8039,7 @@ fun PressureStormChart(
         MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
     }
 
-    val points = remember(hourly, currentHourIdx, altitude, mountain) {
+    val points = remember(hourly, currentHourIdx, altitude, mountain, current) {
         if (hourly?.time == null || currentHourIdx < 0) emptyList()
         else {
             val list = mutableListOf<HourlyPressureStormPoint>()
@@ -9172,7 +9184,7 @@ fun MountaineeringStatsSection(
         if (sunTimesUTC != null) RiskLevel.SAFE else RiskLevel.CAUTION
     val calculationPrecisionColor = RiskPalette.tint(calculationPrecisionLevel, isDark)
 
-    val isCurrentlyDaylight = remember(sunTimesUTC, currentHourUTC) {
+    val isCurrentlyDaylight = remember(sunTimesUTC, currentHourUTC, peakOffsetHours) {
         if (sunTimesUTC != null) {
             if (sunTimesUTC.isAlwaysAbove) {
                 true
@@ -9481,7 +9493,7 @@ fun MountaineeringStatsSection(
         )
     }
 
-    val moonDetails = remember(mountain, altitude, todayNoonUTC, statsTick) {
+    val moonDetails = remember(mountain, altitude, todayNoonUTC, statsTick, peakOffsetHours, isCurrentlyDaylight) {
         try {
             val isTodaySelected = try {
                 val nowUTC = java.util.Date()
@@ -12884,7 +12896,7 @@ fun HourlyForecastSection(
                             RiskAggregation.worstOf(
                                 report.risks.precipitation,
                                 report.risks.humidity
-                            ) ?: RiskLevel.SAFE,
+                            ),
                             isDark
                         )
                         val isSnowPrecip = WeatherCodeHelper.isSnowOrIcePrecipitation(item.weatherCode, item.tempVal)
@@ -13929,8 +13941,8 @@ data class DailyDetailStats(
     val alpineDeadlineTime: String = "—",
     val alpineConservative: Boolean = false,
     val descentUrgent: Boolean = false,
-    val alpineRiskLevel: RiskLevel = RiskLevel.SAFE,
-    val descentRiskLevel: RiskLevel = RiskLevel.SAFE
+    val alpineRiskLevel: RiskLevel = RiskLevel.DANGER,
+    val descentRiskLevel: RiskLevel = RiskLevel.DANGER
 )
 
 @Composable
@@ -13942,7 +13954,7 @@ fun DailyDetailExpandablePanel(
     apiUtcOffsetSeconds: Int? = null,
     item: CompiledDailyItem
 ) {
-    val stats = remember(daily, index, altitude, mountain, item) {
+    val stats = remember(daily, index, altitude, mountain, item, apiUtcOffsetSeconds) {
         val rawWindMax = daily.windSpeed10mMax?.getOrNull(index) ?: 0.0
         val windDirDegVal = daily.windDirection10mDominant?.getOrNull(index) ?: 0.0
         val windDirStrVal = MountaineeringHelper.getWindDirectionPersian(windDirDegVal)
@@ -14122,8 +14134,8 @@ fun DailyDetailExpandablePanel(
             alpineDeadlineTimeVal = "—"
             alpineConservativeVal = false
             descentUrgentVal = false
-            alpineRiskLevelVal = RiskLevel.SAFE
-            descentRiskLevelVal = RiskLevel.SAFE
+            alpineRiskLevelVal = RiskLevel.DANGER
+            descentRiskLevelVal = RiskLevel.DANGER
         }
 
         var moonNameVal = ""
@@ -14400,7 +14412,15 @@ fun DailyDetailExpandablePanel(
                     icon = Icons.Default.Umbrella,
                     title = "ارتفاع بارش مایع (باران)",
                     value = "$precipPersian میلی‌متر",
-                    subtitle = if (isFreezingRain) "هشدار بحرانی: باران یخ‌زده و لایه یخی" else if (rainLevel == RiskLevel.DANGER) "ریسک بالای گل‌ولای و سیلاب" else if (rainLevel == RiskLevel.CAUTION) "بارش قابل توجه و لغزندگی مسیر" else "بارش مایع موثر ثبت نشده",
+                    subtitle = if (isFreezingRain) {
+                        "هشدار بحرانی: باران یخ‌زده و لایه یخی"
+                    } else {
+                        when (rainLevel) {
+                            RiskLevel.DANGER -> "ریسک بالای گل‌ولای و سیلاب"
+                            RiskLevel.CAUTION -> "بارش قابل توجه و لغزندگی مسیر"
+                            RiskLevel.SAFE -> "بارش مایع موثر ثبت نشده"
+                        }
+                    },
                     tint = rainStatus.tint,
                     statusBg = rainStatus.bg,
                     statusBorder = rainStatus.border
@@ -14445,7 +14465,11 @@ fun DailyDetailExpandablePanel(
                     icon = Icons.Default.AcUnit,
                     title = "انباشت برف تازه قله",
                     value = "$snowPersian سانتی‌متر",
-                    subtitle = if (snowLevel == RiskLevel.DANGER) "ریسک بالای سقوط بهمن" else if (snowLevel == RiskLevel.CAUTION) "نشست برف و کندی حرکت" else "شرایط نرمال پوشش برف مسیر",
+                    subtitle = when (snowLevel) {
+                        RiskLevel.DANGER -> "ریسک بالای سقوط بهمن"
+                        RiskLevel.CAUTION -> "نشست برف و کندی حرکت"
+                        RiskLevel.SAFE -> "شرایط نرمال پوشش برف مسیر"
+                    },
                     tint = snowStatus.tint,
                     statusBg = snowStatus.bg,
                     statusBorder = snowStatus.border
@@ -14508,6 +14532,17 @@ fun DailyDetailExpandablePanel(
             )
 
             // 3. Alpine Start & Turnaround Windows (Dynamic Warning/Safety Adaptive Style)
+            val hasAlpineWindow = stats.alpineStartTime != "—" &&
+                stats.alpineStartEndTime != "—" &&
+                stats.alpineDeadlineTime != "—"
+            val alpineWindowTone = RiskPalette.tone(
+                if (hasAlpineWindow) {
+                    RiskAggregation.worstOf(stats.alpineRiskLevel, stats.descentRiskLevel)
+                } else {
+                    null
+                },
+                isDark
+            )
             AlpineWindowPanel(
                 startTime = stats.alpineStartTime,
                 endTime = stats.alpineStartEndTime,
@@ -14516,9 +14551,9 @@ fun DailyDetailExpandablePanel(
                 isDescentUrgent = stats.descentUrgent,
                 conservativeLevel = stats.alpineRiskLevel,
                 urgentLevel = stats.descentRiskLevel,
-                tint = safetyTone.tint,
-                bg = safetyTone.container,
-                border = BorderStroke(1.2.dp, safetyTone.border),
+                tint = alpineWindowTone.tint,
+                bg = alpineWindowTone.container,
+                border = BorderStroke(1.2.dp, alpineWindowTone.border),
                 isDark = isDark
             )
         }

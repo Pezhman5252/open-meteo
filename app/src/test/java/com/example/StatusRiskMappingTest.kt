@@ -2,6 +2,7 @@ package com.example
 
 import com.example.ui.risk.RiskLevel
 import com.example.ui.screens.resolveHourlyAlertLevel
+import com.example.ui.screens.resolveImmediateRiskLevel
 import com.example.ui.screens.ticketStatusRiskLevel
 import com.example.ui.util.SafetyStatus
 import org.junit.Assert.assertEquals
@@ -34,5 +35,17 @@ class StatusRiskMappingTest {
         assertNull(ticketStatusRiskLevel("open"))
         assertNull(ticketStatusRiskLevel(null))
         assertNull(ticketStatusRiskLevel("unknown"))
+    }
+
+    @Test
+    fun immediateRiskMappingKeepsUnknownNeutral() {
+        assertEquals(RiskLevel.DANGER, resolveImmediateRiskLevel("بسیار بالا"))
+        assertEquals(RiskLevel.DANGER, resolveImmediateRiskLevel("بالا"))
+        assertEquals(RiskLevel.CAUTION, resolveImmediateRiskLevel("متوسط"))
+        assertEquals(RiskLevel.SAFE, resolveImmediateRiskLevel("عادی"))
+        // Missing/unrecognized labels must never resolve to green.
+        assertNull(resolveImmediateRiskLevel("نامشخص"))
+        assertNull(resolveImmediateRiskLevel(""))
+        assertNull(resolveImmediateRiskLevel("unknown"))
     }
 }
