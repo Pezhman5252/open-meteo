@@ -8964,7 +8964,7 @@ data class MoonStats(
     val isInSky: Boolean,
     val stateText: String,
     val intensity: String,
-    val intensityColor: Color,
+    val intensityLevel: RiskLevel?,
     val isValid: Boolean = true,
     val ageDays: Double = 0.0,
     val effectiveIlluminationPercent: Double = 0.0,
@@ -8974,14 +8974,14 @@ data class MoonStats(
 data class DaylightReport(
     val status: String,
     val message: String,
-    val color: Color,
+    val riskLevel: RiskLevel,
     val isDaylight: Boolean
 )
 
 data class AlpineWindowReport(
     val status: String,
     val message: String,
-    val color: Color,
+    val riskLevel: RiskLevel,
     val icon: androidx.compose.ui.graphics.vector.ImageVector,
     val currentProgress: Float,
     val totalDurationText: String,
@@ -9165,7 +9165,9 @@ fun MountaineeringStatsSection(
     }
     
     val calculationPrecisionText = if (sunTimesUTC != null) "دقیق (NOAA)" else "تخمینی (خطا)"
-    val calculationPrecisionColor = if (sunTimesUTC != null) Color(0xFF00FF87) else Color(0xFFFFD54F)
+    val calculationPrecisionLevel =
+        if (sunTimesUTC != null) RiskLevel.SAFE else RiskLevel.CAUTION
+    val calculationPrecisionColor = RiskPalette.tint(calculationPrecisionLevel, isDark)
 
     val isCurrentlyDaylight = remember(sunTimesUTC, currentHourUTC) {
         if (sunTimesUTC != null) {
@@ -9275,12 +9277,12 @@ fun MountaineeringStatsSection(
         }
     }
 
-    val daylightReport = remember(sunTimesUTC, currentHourUTC, isCurrentlyDaylight, isDark) {
+    val daylightReport = remember(sunTimesUTC, currentHourUTC, isCurrentlyDaylight) {
         if (sunTimesUTC == null) {
             return@remember DaylightReport(
                 status = "خطا در پایش",
                 message = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                riskLevel = RiskPolicy.daylight(isAvailable = false),
                 isDaylight = false
             )
         }
@@ -9289,7 +9291,7 @@ fun MountaineeringStatsSection(
             return@remember DaylightReport(
                 status = "روز قطبی مداوم",
                 message = "خورشید در این تاریخ ۲۴ ساعته بالای افق است. روشنایی دائم برقرار است.",
-                color = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D),
+                riskLevel = RiskPolicy.daylight(isAvailable = true, isPolarDay = true),
                 isDaylight = true
             )
         }
@@ -9297,7 +9299,7 @@ fun MountaineeringStatsSection(
             return@remember DaylightReport(
                 status = "شب قطبی مداوم",
                 message = "خورشید در این تاریخ طلوع نمی‌کند. تاریکی دائم برقرار است.",
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                riskLevel = RiskPolicy.daylight(isAvailable = true, isPolarNight = true),
                 isDaylight = false
             )
         }
@@ -9328,11 +9330,11 @@ fun MountaineeringStatsSection(
             DaylightReport(
                 status = "روشنایی روز برقرار است",
                 message = "$timeStr تا غروب آفتاب و تاریک شدن جبهه صعود باقی مانده است.\n$advice",
-                color = if (remainingHours < 3.0) {
-                    if (isDark) Color(0xFFFF9100) else Color(0xFFC2410C)
-                } else {
-                    if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                },
+                riskLevel = RiskPolicy.daylight(
+                    isAvailable = true,
+                    isCurrentlyDaylight = true,
+                    remainingDaylightHours = remainingHours
+                ),
                 isDaylight = true
             )
         } else {
@@ -9351,7 +9353,7 @@ fun MountaineeringStatsSection(
             DaylightReport(
                 status = nightStatus,
                 message = "آفتاب غروب کرده و تاریکی شب حاکم است. $timeStr تا شروع روشنایی روز و جلای جبهه صعود باقی مانده است.",
-                color = if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309),
+                riskLevel = RiskPolicy.daylight(isAvailable = true, isCurrentlyDaylight = false),
                 isDaylight = false
             )
         }
@@ -9369,13 +9371,13 @@ fun MountaineeringStatsSection(
     val isWeatherHazardInAlpine = currentWindSpeed >= 38.0 || currentWindGusts >= 55.0 ||
         currentTemp <= -20.0 || isConvectiveHazard
 
-    val alpineReport = remember(sunTimesUTC, currentHourUTC, isDark, isWeatherHazardInAlpine, currentWindSpeed, currentTemp, current.weatherCode, currentCape) {
+    val alpineReport = remember(sunTimesUTC, currentHourUTC, isWeatherHazardInAlpine, currentWindSpeed, currentTemp, current.weatherCode, currentCape) {
         if (sunTimesUTC == null || sunTimesUTC.isAlwaysBelow || sunTimesUTC.isAlwaysAbove) {
             val errMsg = if (sunTimesUTC == null) "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید." else "محاسبات فنی به علت موقعیت قطبی در دسترس نیست."
             return@remember AlpineWindowReport(
                 status = "خطا در پایش بازه آلپاین",
                 message = errMsg,
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                riskLevel = RiskPolicy.alpineWindow(isAvailable = false),
                 icon = Icons.Default.Info,
                 currentProgress = 0.0f,
                 totalDurationText = "--",
@@ -9411,9 +9413,8 @@ fun MountaineeringStatsSection(
         
         var status: String
         var message: String
-        var color: Color
+        val distToStart = if (currentHourUTC < alpineStartUTC) alpineStartUTC - currentHourUTC else (alpineStartUTC + 24.0) - currentHourUTC
         val icon = if (!isInside) {
-            val distToStart = if (currentHourUTC < alpineStartUTC) alpineStartUTC - currentHourUTC else (alpineStartUTC + 24.0) - currentHourUTC
             if (distToStart < 12.0) Icons.Default.Timer else Icons.Default.Warning
         } else if (isWeatherHazardInAlpine) {
             Icons.Default.Warning
@@ -9438,14 +9439,11 @@ fun MountaineeringStatsSection(
                 }
                 status = "پنجره نوری فعال اما مخاطره‌آمیز (طوفان/باد)"
                 message = "⚠️ عدم تطابق شرایط جوی با پنجره آلپاین: اگرچه از نظر زمان نوری داخل پنجره ایمن هستید، اما به دلیل $hazardCause، صعود پرخطر است. صعود پیشنهاد نمی‌شود!"
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
             } else {
                 status = "داخل پنجره طلایی (ایمن)"
                 message = "$timeP تا پایان پنجره طلایی و مهلت فرود ایمن باقی‌مانده است. بهترین و ایمن‌ترین بازه نوری اتمسفر جهت دستیابی به قله و بازگشت متعادل برقرار می‌باشد."
-                color = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
             }
         } else {
-            val distToStart = if (currentHourUTC < alpineStartUTC) alpineStartUTC - currentHourUTC else (alpineStartUTC + 24.0) - currentHourUTC
             if (distToStart < 12.0) {
                 val rh = distToStart.toInt()
                 val rm = Math.round((distToStart - rh) * 60.0).toInt() % 60
@@ -9453,7 +9451,6 @@ fun MountaineeringStatsSection(
                 
                 status = "قبل از پنجره طلایی"
                 message = "بازه صعود آلپاین هنوز شروع نشده است. $timeP تا آغاز پنجره طلایی آلپاین باقی مانده است. زمان باقی‌مانده را صرف آمادگی تجهیزات فنی، مسیریابی نهایی و هیدراتاسیون کنید."
-                color = if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309)
             } else {
                 val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - alpineEndUTC
                 val rh = distFromEnd.toInt()
@@ -9462,14 +9459,18 @@ fun MountaineeringStatsSection(
                 
                 status = "خروج اضطراری (بازه تاریک)"
                 message = "هشدار جدی ایمنی: $timeP از زمان نهایی دوربرگردان آلپاین سپری شده است! جبهه قله رو به سرما، صعود شبانه دشوار، بادهای شدید جبهه‌ای و تاریکی اتمسفر می‌رود. همین حالا ارتفاع کم کنید."
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
             }
         }
         
         AlpineWindowReport(
             status = status,
             message = message,
-            color = color,
+            riskLevel = RiskPolicy.alpineWindow(
+                isAvailable = true,
+                isInside = isInside,
+                hasWeatherHazard = isWeatherHazardInAlpine,
+                hoursUntilStart = distToStart
+            ),
             icon = icon,
             currentProgress = progress,
             totalDurationText = totalAlpineDurationPersian,
@@ -9574,14 +9575,19 @@ fun MountaineeringStatsSection(
                 0.0
             }
 
-            val (intensityLabel, intensityColor) = when {
-                !isMoonInSky -> Pair("فاقد بازتاب (ماه زیر خط افق کوهستان است)", Color(0xFF9E9E9E))
-                isCurrentlyDaylight -> Pair("غیرقابل رویت (نور خورشید مانع بازتاب موثر مهتاب است)", Color(0xFF9E9E9E))
-                effectiveIlluminationPercent >= 80.0 -> Pair("شدت بسیار قوی - روشنایی کامل جبهه‌ای جهت صعودهای گرید شبانه", Color(0xFF00FF87))
-                effectiveIlluminationPercent >= 45.0 -> Pair("شدت متوسط - سایه‌اندازی مناسب یال‌ها و تسهیل ملموس هدگیری", Color(0xFFFFD54F))
-                effectiveIlluminationPercent >= 15.0 -> Pair("شدت ضعیف - نفوذ نوری کم، استفاده مداوم سیستم روشنایی الزامیست", Color(0xFFFF9100))
-                else -> Pair("شدت ناچیز و تاریک - جبهه بدون بازتاب فعال اتمسفری، صعود در ظلمت کامل", Color(0xFFFF5252))
+            val intensityLabel = when {
+                !isMoonInSky -> "فاقد بازتاب (ماه زیر خط افق کوهستان است)"
+                isCurrentlyDaylight -> "غیرقابل رویت (نور خورشید مانع بازتاب موثر مهتاب است)"
+                effectiveIlluminationPercent >= 80.0 -> "شدت بسیار قوی - روشنایی کامل جبهه‌ای جهت صعودهای گرید شبانه"
+                effectiveIlluminationPercent >= 45.0 -> "شدت متوسط - سایه‌اندازی مناسب یال‌ها و تسهیل ملموس هدگیری"
+                effectiveIlluminationPercent >= 15.0 -> "شدت ضعیف - نفوذ نوری کم، استفاده مداوم سیستم روشنایی الزامیست"
+                else -> "شدت ناچیز و تاریک - جبهه بدون بازتاب فعال اتمسفری، صعود در ظلمت کامل"
             }
+            val intensityLevel = RiskPolicy.moonlight(
+                effectiveIlluminationPercent = effectiveIlluminationPercent,
+                isMoonInSky = isMoonInSky,
+                isCurrentlyDaylight = isCurrentlyDaylight
+            )
             
             val stateText = if (isMoonInSky) "بله، بالای افق جبهه مستقر است" else "خیر، در حال حاضر زیر افق کوهستان است"
             
@@ -9594,7 +9600,7 @@ fun MountaineeringStatsSection(
                 isInSky = isMoonInSky,
                 stateText = stateText,
                 intensity = intensityLabel,
-                intensityColor = intensityColor,
+                intensityLevel = intensityLevel,
                 isValid = true,
                 ageDays = details.ageDays,
                 effectiveIlluminationPercent = effectiveIlluminationPercent,
@@ -9610,7 +9616,7 @@ fun MountaineeringStatsSection(
                 isInSky = false,
                 stateText = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
                 intensity = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
-                intensityColor = Color(0xFFFF5252),
+                intensityLevel = RiskLevel.DANGER,
                 isValid = false,
                 ageDays = 0.0,
                 effectiveIlluminationPercent = 0.0,
@@ -9619,22 +9625,8 @@ fun MountaineeringStatsSection(
         }
     }
 
-    val isDaylightSafe = daylightReport.color == Color(0xFF00FF87) || daylightReport.color == Color(0xFF15803D)
-    val daylightCardBg = if (isDaylightSafe) {
-        if (isDark) Color(0xFF09140E) else Color(0xFFE8F5E9)
-    } else {
-        if (isDark) Color(0xFF1E0A0C) else Color(0xFFFFEBEE)
-    }
-    val daylightCardBorderColor = if (isDaylightSafe) {
-        if (isDark) Color(0xFF00FF87).copy(alpha = 0.25f) else Color(0xFF15803D).copy(alpha = 0.4f)
-    } else {
-        if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFB91C1C).copy(alpha = 0.4f)
-    }
-    val daylightCardTitleColor = if (isDaylightSafe) {
-        if (isDark) Color(0xFFE2FFE9) else Color(0xFF15803D)
-    } else {
-        if (isDark) Color(0xFFFFE2E2) else Color(0xFFB91C1C)
-    }
+    val daylightTone = RiskPalette.tone(daylightReport.riskLevel, isDark)
+    val daylightColor = daylightTone.tint
 
     androidx.compose.runtime.CompositionLocalProvider(
         androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Rtl
@@ -9645,9 +9637,9 @@ fun MountaineeringStatsSection(
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
                 shape = RoundedCornerShape(24.dp),
-                border = BorderStroke(1.dp, daylightCardBorderColor),
+                border = BorderStroke(1.dp, daylightTone.border),
                 colors = CardDefaults.cardColors(
-                    containerColor = daylightCardBg
+                    containerColor = daylightTone.container
                 )
             ) {
         Column(
@@ -9687,14 +9679,14 @@ fun MountaineeringStatsSection(
                         modifier = Modifier
                             .size(12.dp)
                             .clip(RoundedCornerShape(100))
-                            .background(daylightReport.color)
+                            .background(daylightColor)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "پایش نور روز و محاسبات نجومی صعود",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = daylightCardTitleColor,
+                        color = daylightTone.tint,
                         letterSpacing = 0.5.sp
                     )
                 }
@@ -9709,14 +9701,14 @@ fun MountaineeringStatsSection(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(100),
-                        color = daylightReport.color.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, daylightReport.color.copy(alpha = 0.35f))
+                        color = daylightTone.container,
+                        border = BorderStroke(1.dp, daylightTone.border)
                     ) {
                         Text(
                             text = "وضعیت: ${daylightReport.status}",
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Black,
-                            color = daylightReport.color,
+                            color = daylightColor,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
@@ -10042,7 +10034,7 @@ fun MountaineeringStatsSection(
                             .padding(top = 5.dp)
                             .size(6.dp)
                             .clip(RoundedCornerShape(100))
-                            .background(daylightReport.color)
+                            .background(daylightColor)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
@@ -10050,7 +10042,7 @@ fun MountaineeringStatsSection(
                             text = "وضعیت نور زنده اتمسفر (${daylightReport.status}):",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            color = daylightReport.color,
+                            color = daylightColor,
                             lineHeight = 15.sp
                         )
                         Spacer(modifier = Modifier.height(4.dp))
@@ -10070,31 +10062,8 @@ fun MountaineeringStatsSection(
     Spacer(modifier = Modifier.height(16.dp))
 
     // Stands alone: Card #2: "دیسپچ نجومی ماه و صعود شبانه قله"
-    val isMoonSafe = moonDetails.isInSky && moonDetails.effectiveIlluminationPercent >= 15.0
-
-    val moonCardBg = if (isCurrentlyDaylight) {
-        if (isDark) Color(0xFF0F172A).copy(alpha = 0.5f) else Color(0xFFF1F5F9)
-    } else if (isMoonSafe) {
-        if (isDark) Color(0xFF09140E) else Color(0xFFE8F5E9)
-    } else {
-        if (isDark) Color(0xFF1E0A0C) else Color(0xFFFFEBEE)
-    }
-    
-    val moonCardBorderColor = if (isCurrentlyDaylight) {
-        if (isDark) Color(0xFF334155).copy(alpha = 0.5f) else Color(0xFFCBD5E1)
-    } else if (isMoonSafe) {
-        if (isDark) Color(0xFF00FF87).copy(alpha = 0.25f) else Color(0xFF15803D).copy(alpha = 0.4f)
-    } else {
-        if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFB91C1C).copy(alpha = 0.4f)
-    }
-    
-    val moonCardTitleColor = if (isCurrentlyDaylight) {
-        if (isDark) Color(0xFFCBD5E1) else Color(0xFF475569)
-    } else if (isMoonSafe) {
-        if (isDark) Color(0xFFE2FFE9) else Color(0xFF15803D)
-    } else {
-        if (isDark) Color(0xFFFFE2E2) else Color(0xFFB91C1C)
-    }
+    val moonTone = RiskPalette.tone(moonDetails.intensityLevel, isDark)
+    val moonStatusColor = moonTone.tint
 
     val moonStatusText = if (isCurrentlyDaylight) {
         "وضعیت: روز فعال (روشنایی خورشید)"
@@ -10103,52 +10072,24 @@ fun MountaineeringStatsSection(
     } else {
         "وضعیت: ماه زیر افق (تاریکی مطلق/توجه)"
     }
-    val moonStatusColor = if (isCurrentlyDaylight) {
-        if (isDark) Color(0xFF64748B) else Color(0xFF94A3B8)
-    } else if (moonDetails.isInSky) {
-        if (moonDetails.effectiveIlluminationPercent >= 45.0) {
-            if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-        } else {
-            if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309)
-        }
-    } else {
-        if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-    }
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp),
         shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(1.dp, moonCardBorderColor),
+        border = BorderStroke(1.dp, moonTone.border),
         colors = CardDefaults.cardColors(
-            containerColor = moonCardBg
+            containerColor = moonTone.container
         )
     ) {
-        val finalIntensityColor = remember(moonDetails.intensityColor, isDark) {
-            if (isDark) {
-                moonDetails.intensityColor
-            } else {
-                when (moonDetails.intensityColor) {
-                    Color(0xFF00FF87) -> Color(0xFF15803D)
-                    Color(0xFFFFD54F) -> Color(0xFFB45309)
-                    Color(0xFFFF9100) -> Color(0xFFC2410C)
-                    Color(0xFFFF5252) -> Color(0xFFB91C1C)
-                    Color(0xFF9E9E9E) -> Color(0xFF4B5563)
-                    else -> moonDetails.intensityColor
-                }
-            }
+        val horizonLevel: RiskLevel? = when {
+            isCurrentlyDaylight -> null
+            moonDetails.isInSky -> RiskLevel.SAFE
+            else -> RiskLevel.DANGER
         }
-
-        val horizonColor = remember(moonDetails.isInSky, isCurrentlyDaylight, isDark) {
-            if (isCurrentlyDaylight) {
-                if (isDark) Color(0xFF9E9E9E) else Color(0xFF616161)
-            } else if (moonDetails.isInSky) {
-                if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-            } else {
-                if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-            }
-        }
+        val horizonTone = RiskPalette.tone(horizonLevel, isDark)
+        val horizonColor = horizonTone.tint
 
         val horizonMessage = remember(moonDetails.isInSky, isCurrentlyDaylight) {
             if (isCurrentlyDaylight) {
@@ -10179,7 +10120,7 @@ fun MountaineeringStatsSection(
                         text = "دیسپچ نجومی ماه و صعود شبانه قله",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = moonCardTitleColor,
+                        color = moonTone.tint,
                         letterSpacing = 0.5.sp
                     )
                 }
@@ -10194,8 +10135,8 @@ fun MountaineeringStatsSection(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(100),
-                        color = moonStatusColor.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, moonStatusColor.copy(alpha = 0.35f))
+                        color = moonTone.container,
+                        border = BorderStroke(1.dp, moonTone.border)
                     ) {
                         Text(
                             text = moonStatusText,
@@ -10207,7 +10148,9 @@ fun MountaineeringStatsSection(
                     }
 
                     val moonPrecisionText = if (moonDetails.isValid) "دقیق (Meeus)" else "تخمینی (خطا)"
-                    val moonPrecisionColor = if (moonDetails.isValid) Color(0xFF00FF87) else Color(0xFFFFD54F)
+                    val moonPrecisionLevel =
+                        if (moonDetails.isValid) RiskLevel.SAFE else RiskLevel.CAUTION
+                    val moonPrecisionColor = RiskPalette.tint(moonPrecisionLevel, isDark)
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -10489,8 +10432,8 @@ fun MountaineeringStatsSection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(horizonColor.copy(alpha = 0.06f))
-                    .border(1.dp, horizonColor.copy(alpha = 0.15f), RoundedCornerShape(12.dp))
+                    .background(horizonTone.container)
+                    .border(1.dp, horizonTone.border, RoundedCornerShape(12.dp))
                     .padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -10514,26 +10457,6 @@ fun MountaineeringStatsSection(
             Spacer(modifier = Modifier.height(12.dp))
 
             // Unified Smart Astronomical & Technical Climbing Dispatch Box
-            val advisoryBoxColor = remember(moonDetails.isInSky, isCurrentlyDaylight, finalIntensityColor) {
-                if (isCurrentlyDaylight) Color(0xFF9E9E9E) else if (moonDetails.isInSky) finalIntensityColor else Color(0xFFFF5252)
-            }
-            
-            val advisoryThemeColor = remember(advisoryBoxColor, isDark) {
-                if (isDark) {
-                    advisoryBoxColor
-                } else {
-                    // Safe high-contrast colors suited perfectly for light mode
-                    when (advisoryBoxColor) {
-                        Color(0xFF00FF87) -> Color(0xFF15803D)
-                        Color(0xFFFFD54F) -> Color(0xFF9E5C00)
-                        Color(0xFFFF9100) -> Color(0xFFC2410C)
-                        Color(0xFFFF5252), Color(0xFFB91C1C) -> Color(0xFFB91C1C)
-                        Color(0xFF9E9E9E) -> Color(0xFF374151)
-                        else -> advisoryBoxColor
-                    }
-                }
-            }
-
             val advisoryMessage = remember(moonDetails.isInSky, moonDetails.illuminationPercent, moonDetails.effectiveIlluminationPercent, isCurrentlyDaylight, moonDetails.moonrise, currentTemp, altitude) {
                 val effectiveIllumFormatted = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.effectiveIlluminationPercent))
                 val rawIllumFormatted = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.illuminationPercent))
@@ -10560,8 +10483,8 @@ fun MountaineeringStatsSection(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(advisoryThemeColor.copy(alpha = 0.05f), RoundedCornerShape(14.dp))
-                    .border(1.dp, advisoryThemeColor.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                    .background(moonTone.container, RoundedCornerShape(14.dp))
+                    .border(1.dp, moonTone.border, RoundedCornerShape(14.dp))
                     .padding(14.dp)
             ) {
                 Row(
@@ -10573,7 +10496,7 @@ fun MountaineeringStatsSection(
                             .padding(top = 5.dp)
                             .size(7.dp)
                             .clip(RoundedCornerShape(100))
-                            .background(advisoryThemeColor)
+                            .background(moonTone.tint)
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
@@ -10581,7 +10504,7 @@ fun MountaineeringStatsSection(
                             text = "راهنمای سناریوی صعود و دیسپچ نوری شبانه:",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = advisoryThemeColor
+                            color = moonTone.tint
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -10600,22 +10523,11 @@ fun MountaineeringStatsSection(
     Spacer(modifier = Modifier.height(16.dp))
 
     // Alpine Golden Safe Climbing Window Callout & Professional Mountaineering Dispatch
-    val isInside = alpineReport.isInside
-    val alpineCardBg = if (isInside) {
-        if (isDark) Color(0xFF09140E) else Color(0xFFE8F5E9)
-    } else {
-        if (isDark) Color(0xFF1E0A0C) else Color(0xFFFFEBEE)
-    }
-    val alpineCardBorderColor = if (isInside) {
-        if (isDark) Color(0xFF00FF87).copy(alpha = 0.25f) else Color(0xFF15803D).copy(alpha = 0.4f)
-    } else {
-        if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFB91C1C).copy(alpha = 0.4f)
-    }
-    val alpineTitleColor = if (isInside) {
-        if (isDark) Color(0xFFE2FFE9) else Color(0xFF15803D)
-    } else {
-        if (isDark) Color(0xFFFFE2E2) else Color(0xFFB91C1C)
-    }
+    val alpineTone = RiskPalette.tone(alpineReport.riskLevel, isDark)
+    val alpineColor = alpineTone.tint
+    val alpineSafeColor = RiskPalette.tint(RiskLevel.SAFE, isDark)
+    val alpineCautionColor = RiskPalette.tint(RiskLevel.CAUTION, isDark)
+    val alpineDangerColor = RiskPalette.tint(RiskLevel.DANGER, isDark)
     
     val textPrimary = if (isDark) Color.White else Color(0xFF1B2A1E)
     val textSecondary = if (isDark) Color.White.copy(alpha = 0.4f) else Color(0xFF4E6352)
@@ -10628,9 +10540,9 @@ fun MountaineeringStatsSection(
             .fillMaxWidth()
             .padding(vertical = 4.dp),
         shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(1.dp, alpineCardBorderColor),
+        border = BorderStroke(1.dp, alpineTone.border),
         colors = CardDefaults.cardColors(
-            containerColor = alpineCardBg
+            containerColor = alpineTone.container
         )
     ) {
         Column(
@@ -10644,7 +10556,7 @@ fun MountaineeringStatsSection(
                     Icon(
                         imageVector = Icons.Default.CheckCircle,
                         contentDescription = "Safe Window Icon",
-                        tint = alpineReport.color,
+                        tint = alpineColor,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
@@ -10652,7 +10564,7 @@ fun MountaineeringStatsSection(
                         text = "پنجره طلایی صعود ایمن (بازه آلپاین)",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = alpineTitleColor,
+                        color = alpineTone.tint,
                         letterSpacing = 0.5.sp
                     )
                 }
@@ -10662,14 +10574,14 @@ fun MountaineeringStatsSection(
                 // Status Badge sitting securely on its own line
                 Surface(
                     shape = RoundedCornerShape(100),
-                    color = alpineReport.color.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, alpineReport.color.copy(alpha = 0.35f))
+                    color = alpineTone.container,
+                    border = BorderStroke(1.dp, alpineTone.border)
                 ) {
                     Text(
                         text = "وضعیت: ${alpineReport.status}",
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Black,
-                        color = alpineReport.color,
+                        color = alpineColor,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
@@ -10737,7 +10649,7 @@ fun MountaineeringStatsSection(
                 Card(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(16.dp),
-                    border = getCardBorderStroke(Color(0xFFFF5252)),
+                    border = getCardBorderStroke(alpineDangerColor),
                     colors = CardDefaults.cardColors(
                         containerColor = if (isDark) Color.Black.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.55f)
                     )
@@ -10753,13 +10665,13 @@ fun MountaineeringStatsSection(
                             modifier = Modifier
                                 .size(32.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(if (isDark) Color(0xFFFF5252).copy(alpha = 0.12f) else Color(0xFFFF5252).copy(alpha = 0.25f)),
+                                .background(alpineDangerColor.copy(alpha = if (isDark) 0.12f else 0.18f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Warning,
                                 contentDescription = "Turnaround limit",
-                                tint = Color(0xFFFF5252),
+                                tint = alpineDangerColor,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -10768,7 +10680,7 @@ fun MountaineeringStatsSection(
                                 text = "سررسید فرود",
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isDark) Color(0xFFFF5252).copy(alpha = 0.7f) else Color(0xFFB91C1C),
+                                color = alpineDangerColor.copy(alpha = if (isDark) 0.7f else 1f),
                                 maxLines = 1
                             )
                             Spacer(modifier = Modifier.height(2.dp))
@@ -10776,7 +10688,7 @@ fun MountaineeringStatsSection(
                                 text = alpineEndPersian,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Black,
-                                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                                color = alpineDangerColor,
                                 maxLines = 1
                             )
                         }
@@ -10805,7 +10717,7 @@ fun MountaineeringStatsSection(
                     Icon(
                         imageVector = Icons.Default.Timer,
                         contentDescription = null,
-                        tint = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D),
+                        tint = alpineSafeColor,
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
@@ -10820,7 +10732,7 @@ fun MountaineeringStatsSection(
                         text = alpineReport.totalDurationText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Black,
-                        color = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
+                        color = alpineSafeColor
                     )
                 }
             }
@@ -10850,7 +10762,7 @@ fun MountaineeringStatsSection(
                         text = if (alpineReport.currentProgress >= 1.0f) "پنجره سپری شده" else if (alpineReport.currentProgress <= 0.0f) "پنجره پیش‌رو" else "\u200E${PersianDateHelper.formatToPersianDigits((alpineReport.currentProgress * 100).toInt())}% طی شده",
                         fontSize = 9.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        color = alpineReport.color
+                        color = alpineColor
                     )
                 }
 
@@ -10879,13 +10791,13 @@ fun MountaineeringStatsSection(
                             val hourVal = i * 0.1
                             val color = when {
                                 isHourInInterval(hourVal, alpineStartLocal, alpineEndLocal) -> {
-                                    Color(0xFF10B981) // Emerald Green - Alpine Safe Window
+                                    alpineSafeColor // Alpine Safe Window
                                 }
                                 isHourInInterval(hourVal, alpineEndLocal, (sunsetLocal + 1.0) % 24.0) -> {
-                                    Color(0xFFEF4444) // Crimson Red - Critical Danger (after turnaround)
+                                    alpineDangerColor // Critical Danger (after turnaround)
                                 }
                                 isHourInInterval(hourVal, (alpineStartLocal - 1.5 + 24.0) % 24.0, alpineStartLocal) -> {
-                                    Color(0xFFF59E0B) // Amber - Pre-Alpine Prep
+                                    alpineCautionColor // Pre-Alpine Prep
                                 }
                                 else -> {
                                     if (isDark) Color(0xFF1E293B) else Color(0xFF94A3B8) // Deep Night / Rest
@@ -10920,14 +10832,14 @@ fun MountaineeringStatsSection(
                                 .size(16.dp)
                                 .clip(RoundedCornerShape(100))
                                 .background(Color.White)
-                                .border(3.5.dp, Color(0xFF10B981), RoundedCornerShape(100)),
+                                .border(3.5.dp, getAccentColor(), RoundedCornerShape(100)),
                             contentAlignment = Alignment.Center
                         ) {
                             Box(
                                 modifier = Modifier
                                     .size(4.dp)
                                     .clip(RoundedCornerShape(100))
-                                    .background(Color(0xFF10B981))
+                                    .background(getAccentColor())
                             )
                         }
                         if (ratio < 0.999f) {
@@ -10952,13 +10864,13 @@ fun MountaineeringStatsSection(
                     Text(
                         text = "آغاز بازه: $alpineStartPersian",
                         fontSize = 8.5.sp,
-                        color = Color(0xFF10B981),
+                        color = alpineSafeColor,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = "سررسید فرود: $alpineEndPersian",
                         fontSize = 8.5.sp,
-                        color = Color(0xFFEF4444),
+                        color = alpineDangerColor,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -10976,15 +10888,15 @@ fun MountaineeringStatsSection(
                         Text("استراحت/شب", fontSize = 7.5.sp, color = textSecondary, fontWeight = FontWeight.Bold)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(Color(0xFFF59E0B)))
+                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(alpineCautionColor))
                         Text("آماده‌سازی", fontSize = 7.5.sp, color = textSecondary, fontWeight = FontWeight.Bold)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(Color(0xFF10B981)))
+                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(alpineSafeColor))
                         Text("پنجره آلپاین (صعود ایمن)", fontSize = 7.5.sp, color = textSecondary, fontWeight = FontWeight.Bold)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(Color(0xFFEF4444)))
+                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(alpineDangerColor))
                         Text("خطر/فرود اضطراری", fontSize = 7.5.sp, color = textSecondary, fontWeight = FontWeight.Bold)
                     }
                 }
@@ -10996,8 +10908,8 @@ fun MountaineeringStatsSection(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(alpineReport.color.copy(alpha = if (isDark) 0.05f else 0.1f), RoundedCornerShape(12.dp))
-                    .border(1.dp, alpineReport.color.copy(alpha = if (isDark) 0.16f else 0.35f), RoundedCornerShape(12.dp))
+                    .background(alpineTone.container, RoundedCornerShape(12.dp))
+                    .border(1.dp, alpineTone.border, RoundedCornerShape(12.dp))
                     .padding(12.dp)
             ) {
                 Row(
@@ -11007,7 +10919,7 @@ fun MountaineeringStatsSection(
                     Icon(
                         imageVector = alpineReport.icon,
                         contentDescription = null,
-                        tint = alpineReport.color,
+                        tint = alpineColor,
                         modifier = Modifier
                             .padding(top = 1.dp)
                             .size(16.dp)
@@ -11018,7 +10930,7 @@ fun MountaineeringStatsSection(
                             text = "سیستم توصیه ایمنی آلپاین (تلفیق زنده):",
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = alpineReport.color
+                            color = alpineColor
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(

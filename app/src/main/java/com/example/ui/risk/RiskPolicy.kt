@@ -111,6 +111,14 @@ object RiskPolicy {
     private const val GOLDEN_WINDOW_SAFE_HOURS = 8
     private const val GOLDEN_WINDOW_CAUTION_HOURS = 4
 
+    // ---------- Daylight / alpine dispatch ----------
+    private const val DAYLIGHT_CAUTION_REMAINING_HOURS = 3.0
+    private const val ALPINE_PRE_WINDOW_CAUTION_HOURS = 12.0
+
+    // ---------- Moonlight navigation ----------
+    private const val MOONLIGHT_SAFE_PCT = 45.0
+    private const val MOONLIGHT_CAUTION_PCT = 15.0
+
     /**
      * Combined wind risk from sustained speed and gusts at the climb altitude.
      * Bands:
@@ -393,6 +401,72 @@ object RiskPolicy {
     fun goldenWindow(safeHours: Int): RiskLevel = when {
         safeHours >= GOLDEN_WINDOW_SAFE_HOURS -> RiskLevel.SAFE
         safeHours >= GOLDEN_WINDOW_CAUTION_HOURS -> RiskLevel.CAUTION
+        else -> RiskLevel.DANGER
+    }
+
+    /**
+     * Daylight monitoring status:
+     * - unavailable astronomical calculation -> [RiskLevel.DANGER] (error state)
+     * - polar day -> [RiskLevel.SAFE]
+     * - polar night -> [RiskLevel.DANGER]
+     * - daylight with less than 3 hours remaining -> [RiskLevel.CAUTION]
+     * - daylight with 3+ hours remaining -> [RiskLevel.SAFE]
+     * - darkness while waiting for sunrise -> [RiskLevel.CAUTION]
+     */
+    fun daylight(
+        isAvailable: Boolean,
+        isPolarDay: Boolean = false,
+        isPolarNight: Boolean = false,
+        isCurrentlyDaylight: Boolean = false,
+        remainingDaylightHours: Double = 0.0
+    ): RiskLevel = when {
+        !isAvailable -> RiskLevel.DANGER
+        isPolarDay -> RiskLevel.SAFE
+        isPolarNight -> RiskLevel.DANGER
+        isCurrentlyDaylight ->
+            if (remainingDaylightHours < DAYLIGHT_CAUTION_REMAINING_HOURS) RiskLevel.CAUTION else RiskLevel.SAFE
+        else -> RiskLevel.CAUTION
+    }
+
+    /**
+     * Alpine golden-window status for the current moment:
+     * - unavailable / polar calculation -> [RiskLevel.DANGER] (error state)
+     * - inside the window with hazardous weather -> [RiskLevel.DANGER]
+     * - inside the window in safe weather -> [RiskLevel.SAFE]
+     * - before the window start within 12 hours -> [RiskLevel.CAUTION]
+     * - otherwise (after the turnaround deadline) -> [RiskLevel.DANGER]
+     */
+    fun alpineWindow(
+        isAvailable: Boolean,
+        isInside: Boolean = false,
+        hasWeatherHazard: Boolean = false,
+        hoursUntilStart: Double = 0.0
+    ): RiskLevel = when {
+        !isAvailable -> RiskLevel.DANGER
+        isInside -> if (hasWeatherHazard) RiskLevel.DANGER else RiskLevel.SAFE
+        hoursUntilStart < ALPINE_PRE_WINDOW_CAUTION_HOURS -> RiskLevel.CAUTION
+        else -> RiskLevel.DANGER
+    }
+
+    /**
+     * Nighttime lunar illumination risk for climbing navigation.
+     * Daylight (`isCurrentlyDaylight = true`) is not applicable and maps to
+     * `null` (neutral). Invalid / non-finite data maps to [RiskLevel.DANGER].
+     * At night: moon below the horizon is [RiskLevel.DANGER]; effective summit
+     * illumination >= 45% is [RiskLevel.SAFE] (favorable), >= 15% requires a
+     * headlamp ([RiskLevel.CAUTION]), and below 15% is [RiskLevel.DANGER].
+     */
+    fun moonlight(
+        effectiveIlluminationPercent: Double,
+        isMoonInSky: Boolean,
+        isCurrentlyDaylight: Boolean,
+        isValid: Boolean = true
+    ): RiskLevel? = when {
+        isCurrentlyDaylight -> null
+        !isValid || !effectiveIlluminationPercent.isFinite() -> RiskLevel.DANGER
+        !isMoonInSky -> RiskLevel.DANGER
+        effectiveIlluminationPercent >= MOONLIGHT_SAFE_PCT -> RiskLevel.SAFE
+        effectiveIlluminationPercent >= MOONLIGHT_CAUTION_PCT -> RiskLevel.CAUTION
         else -> RiskLevel.DANGER
     }
 
