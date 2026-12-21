@@ -100,12 +100,6 @@ fun getAccentColor(): Color {
 }
 
 @Composable
-fun getGreenAccentColor(): Color {
-    val isDark = MaterialTheme.colorScheme.background.isDark
-    return if (isDark) Color(0xFF00FF87) else Color(0xFF2E7D32)
-}
-
-@Composable
 fun getPrecipitationAccentColor(active: Boolean): Color {
     val isDark = MaterialTheme.colorScheme.background.isDark
     return when {
@@ -4270,6 +4264,22 @@ data class HourlySafetyAlert(
     val primaryIcon: androidx.compose.ui.graphics.vector.ImageVector
 )
 
+/**
+ * Alert blocks are either red or yellow; a block is red when the engine flagged
+ * it red or when its displayed hazard index reaches the central danger band.
+ */
+internal fun resolveHourlyAlertLevel(
+    status: com.example.ui.util.SafetyStatus,
+    maxRiskIndex: Int
+): RiskLevel = if (
+    status == com.example.ui.util.SafetyStatus.RED ||
+    RiskPolicy.hazardIndex(maxRiskIndex) == RiskLevel.DANGER
+) {
+    RiskLevel.DANGER
+} else {
+    RiskLevel.CAUTION
+}
+
 private fun formatAlertTimeRange(startTimeString: String, endTimeString: String, baseTimeString: String): String {
     val startParts = startTimeString.split("T")
     val endParts = endTimeString.split("T")
@@ -5370,11 +5380,7 @@ fun ClimbingSafetyCard(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     rowPair.forEach { (name, riskVal, displayVal) ->
-                                        val factorLevel = when {
-                                            riskVal >= 60 -> RiskLevel.DANGER
-                                            riskVal >= 30 -> RiskLevel.CAUTION
-                                            else -> RiskLevel.SAFE
-                                        }
+                                        val factorLevel = RiskPolicy.hazardIndex(riskVal)
                                         val factorColor = RiskPalette.tint(factorLevel, isDark)
                                         Column(
                                             modifier = Modifier.weight(1f)
@@ -5997,11 +6003,7 @@ fun ClimbingSafetyCard(
                         } else {
                             (redAlertItems + yellowAlertItems).forEach { alert ->
                                 val maxR = alert.maxRiskIndex
-                                val alertLevel = if (alert.status == com.example.ui.util.SafetyStatus.RED || maxR >= 60) {
-                                    RiskLevel.DANGER
-                                } else {
-                                    RiskLevel.CAUTION
-                                }
+                                val alertLevel = resolveHourlyAlertLevel(alert.status, maxR)
                                 val alertTextColor = RiskPalette.tint(alertLevel, isDark)
 
                                 val badgeBg = alertTextColor.copy(alpha = if (isDark) 0.12f else 0.08f)
@@ -7391,7 +7393,7 @@ fun CurrentWeatherSection(
                         modifier = Modifier
                             .size(8.dp)
                             .clip(RoundedCornerShape(100))
-                            .background(getGreenAccentColor())
+                            .background(RiskPalette.tint(RiskLevel.SAFE, isDark))
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
@@ -15173,89 +15175,5 @@ private fun AltitudeMetricItem(
             color = tint,
             maxLines = 1
         )
-    }
-}
-
-@Composable
-fun RiskIndicator(
-    label: String,
-    value: Int,
-    maxValue: Int,
-    color: Color,
-    displayValue: String? = null,
-    isLocked: Boolean = false,
-    onClick: (() -> Unit)? = null
-) {
-    val isDark = MaterialTheme.colorScheme.background.isDark
-    val isUnspecified = value < 0
-    val baseColor = if (isDark) {
-        color
-    } else {
-        when (color) {
-            Color(0xFF00FF87) -> Color(0xFF059669) // Dark Emerald Green for light background
-            Color(0xFFFFA726) -> Color(0xFFD97706) // Deep Amber Orange for light background
-            Color(0xFFFF5252) -> Color(0xFFDC2626) // Deep Red for light background
-            else -> color
-        }
-    }
-    val displayColor = if (isLocked) (if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)) else if (isUnspecified) (if (isDark) Color(0xFFFFA726) else Color(0xFFD97706)) else baseColor
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(30.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f))
-            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Text(
-            text = label,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.Bold,
-            color = getTextColor(0.7f)
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        Box(
-            modifier = Modifier.height(20.dp),
-            contentAlignment = Alignment.CenterEnd
-        ) {
-            if (isLocked) {
-                Icon(
-                    imageVector = Icons.Default.Lock,
-                    contentDescription = "Locked",
-                    tint = displayColor,
-                    modifier = Modifier.size(15.dp)
-                )
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(30.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(100))
-                            .background(if (isDark) Color.White.copy(alpha = 0.1f) else Color.Black.copy(alpha = 0.08f))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(if (isUnspecified) 1.0f else (value / maxValue.toFloat()).coerceIn(0f, 1f))
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(100))
-                                .background(displayColor)
-                        )
-                    }
-                    Text(
-                        text = if (isUnspecified) "نامشخص" else (displayValue ?: PersianDateHelper.formatToPersianDigits("$value٪")),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Black,
-                        color = displayColor
-                    )
-                }
-            }
-        }
     }
 }

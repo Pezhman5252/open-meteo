@@ -33,6 +33,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
+import com.example.ui.risk.RiskLevel
+import com.example.ui.risk.RiskPalette
 import com.example.ui.theme.Vazirmatn
 import com.example.ui.theme.isDark
 import com.example.ui.util.BazaarBillingManager
@@ -773,7 +775,7 @@ private fun CompactFeatureRow(
         Icon(
             imageVector = Icons.Default.CheckCircle,
             contentDescription = null,
-            tint = Color(0xFF10B981),
+            tint = RiskPalette.tint(RiskLevel.SAFE, isDark),
             modifier = Modifier.size(14.dp)
         )
     }

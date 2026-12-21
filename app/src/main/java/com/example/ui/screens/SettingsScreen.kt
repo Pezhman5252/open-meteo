@@ -37,6 +37,8 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import com.example.BuildConfig
+import com.example.ui.risk.RiskLevel
+import com.example.ui.risk.RiskPalette
 import com.example.ui.theme.Vazirmatn
 import com.example.ui.theme.isDark
 import com.example.ui.util.PersianDateHelper
@@ -61,6 +63,13 @@ data class FeatureItem(
     val icon: androidx.compose.ui.graphics.vector.ImageVector,
     val color: androidx.compose.ui.graphics.Color
 )
+
+/** Maps support-ticket workflow statuses to shared risk levels; open/unknown keeps the brand color. */
+internal fun ticketStatusRiskLevel(status: String?): RiskLevel? = when (status) {
+    "resolved" -> RiskLevel.SAFE
+    "in_progress" -> RiskLevel.CAUTION
+    else -> null
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -151,7 +160,10 @@ fun SettingsScreen(
     val goldTextColor = if (isDarkTheme) Color.White else MaterialTheme.colorScheme.onSurface
     val goldTextMuted = if (isDarkTheme) Color.White.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
     val goldTextUltraMuted = if (isDarkTheme) Color.White.copy(alpha = 0.4f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-    val activeGreen = if (isDarkTheme) Color(0xFF00FFE0) else Color(0xFF00897B)
+    val safeTone = RiskPalette.tone(RiskLevel.SAFE, isDarkTheme)
+    val cautionTone = RiskPalette.tone(RiskLevel.CAUTION, isDarkTheme)
+    val dangerTone = RiskPalette.tone(RiskLevel.DANGER, isDarkTheme)
+    val activeGreen = safeTone.tint
     val cancelBtnBg = if (isDarkTheme) Color.White.copy(alpha = 0.08f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
     val cancelBtnContent = if (isDarkTheme) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
     val borderAlpha = if (isDarkTheme) 0.15f else 0.25f
@@ -219,11 +231,11 @@ fun SettingsScreen(
                             .testTag("premium_membership_card"),
                         shape = RoundedCornerShape(24.dp),
                         colors = CardDefaults.cardColors(
-                            containerColor = if (isDarkTheme) Color(0xFF0C1A14) else Color(0xFFE8F5E9)
+                            containerColor = safeTone.container
                         ),
                         border = BorderStroke(
                             1.5.dp,
-                            if (isDarkTheme) Color(0xFF00C853).copy(alpha = 0.5f) else Color(0xFF4CAF50)
+                            safeTone.border
                         )
                     ) {
                         Column(
@@ -243,13 +255,13 @@ fun SettingsScreen(
                                         modifier = Modifier
                                             .size(36.dp)
                                             .clip(RoundedCornerShape(10.dp))
-                                            .background(Color(0xFF4CAF50).copy(alpha = 0.15f)),
+                                            .background(safeTone.tint.copy(alpha = 0.15f)),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.CheckCircle,
                                             contentDescription = "اشتراک فعال",
-                                            tint = Color(0xFF4CAF50),
+                                            tint = safeTone.tint,
                                             modifier = Modifier.size(20.dp)
                                         )
                                     }
@@ -263,7 +275,7 @@ fun SettingsScreen(
                                         Text(
                                             text = "کد کوهنوردی شما فعال است",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (isDarkTheme) Color(0xFF00E676) else Color(0xFF2E7D32),
+                                            color = safeTone.tint,
                                             fontWeight = FontWeight.Bold
                                         )
                                     }
@@ -272,14 +284,14 @@ fun SettingsScreen(
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(Color(0xFF4CAF50).copy(alpha = 0.15f))
+                                        .background(safeTone.tint.copy(alpha = 0.15f))
                                         .padding(horizontal = 8.dp, vertical = 4.dp)
                                 ) {
                                     Text(
                                         text = "پرو 🚀",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF4CAF50)
+                                        color = safeTone.tint
                                     )
                                 }
                             }
@@ -560,11 +572,11 @@ fun SettingsScreen(
                         .testTag("suspended_membership_card"),
                     shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(
-                        containerColor = if (isDarkTheme) Color(0xFF231815) else Color(0xFFFFF3E0)
+                        containerColor = cautionTone.container
                     ),
                     border = BorderStroke(
                         1.5.dp,
-                        if (isDarkTheme) Color(0xFFFF5722).copy(alpha = 0.5f) else Color(0xFFFF5722)
+                        cautionTone.border
                     )
                 ) {
                     Column(
@@ -584,13 +596,13 @@ fun SettingsScreen(
                                     modifier = Modifier
                                         .size(36.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0xFFFF5722).copy(alpha = 0.15f)),
+                                        .background(cautionTone.tint.copy(alpha = 0.15f)),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Warning,
                                         contentDescription = "اشتراک غیرفعال",
-                                        tint = Color(0xFFFF5722),
+                                        tint = cautionTone.tint,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
@@ -604,7 +616,7 @@ fun SettingsScreen(
                                     Text(
                                         text = "نیاز به بررسی وضعیت",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (isDarkTheme) Color(0xFFFFAB91) else Color(0xFFD84315),
+                                        color = cautionTone.tint,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
@@ -613,14 +625,14 @@ fun SettingsScreen(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(Color(0xFFFF5722).copy(alpha = 0.15f))
+                                    .background(cautionTone.tint.copy(alpha = 0.15f))
                                     .padding(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Text(
                                     text = "غیرفعال ⚠️",
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color(0xFFFF5722)
+                                    color = cautionTone.tint
                                 )
                             }
                         }
@@ -663,7 +675,7 @@ fun SettingsScreen(
                                 Text(
                                     text = formatUtcToJalali(subscriptionExpiresAt),
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = if (isDarkTheme) Color(0xFFFFB74D) else Color(0xFFE65100)
+                                    color = cautionTone.tint
                                 )
                             }
                         }
@@ -683,7 +695,7 @@ fun SettingsScreen(
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(24.dp),
                                             strokeWidth = 2.dp,
-                                            color = Color(0xFFFF5722)
+                                            color = cautionTone.tint
                                         )
                                         Spacer(modifier = Modifier.width(10.dp))
                                         Text(
@@ -696,7 +708,7 @@ fun SettingsScreen(
                                 is ActivationUiState.Success -> {
                                     Card(
                                         colors = CardDefaults.cardColors(
-                                            containerColor = if (isDarkTheme) Color(0xFF1B5E20).copy(alpha = 0.2f) else Color(0xFFE8F5E9)
+                                            containerColor = safeTone.container
                                         ),
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier.fillMaxWidth()
@@ -705,7 +717,7 @@ fun SettingsScreen(
                                             Text(
                                                 text = state.message,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = if (isDarkTheme) Color(0xFF81C784) else Color(0xFF2E7D32),
+                                                color = safeTone.tint,
                                                 fontWeight = FontWeight.Bold
                                             )
                                         }
@@ -714,7 +726,7 @@ fun SettingsScreen(
                                 is ActivationUiState.Error -> {
                                     Card(
                                         colors = CardDefaults.cardColors(
-                                            containerColor = if (isDarkTheme) Color(0xFFB71C1C).copy(alpha = 0.2f) else Color(0xFFFFEBEE)
+                                            containerColor = dangerTone.container
                                         ),
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier.fillMaxWidth()
@@ -722,7 +734,7 @@ fun SettingsScreen(
                                         Text(
                                             text = state.message,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (isDarkTheme) Color(0xFFE57373) else Color(0xFFC62828),
+                                            color = dangerTone.tint,
                                             fontWeight = FontWeight.Bold,
                                             modifier = Modifier.padding(12.dp)
                                         )
@@ -741,8 +753,8 @@ fun SettingsScreen(
                                 enabled = activationUiState !is ActivationUiState.Loading,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFFFF5722),
-                                    contentColor = Color.White
+                                    containerColor = cautionTone.tint,
+                                    contentColor = buttonContentColor
                                 ),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -876,7 +888,7 @@ fun SettingsScreen(
                                 is ActivationUiState.Success -> {
                                     Card(
                                         colors = CardDefaults.cardColors(
-                                            containerColor = if (isDarkTheme) Color(0xFF1B5E20).copy(alpha = 0.2f) else Color(0xFFE8F5E9)
+                                            containerColor = safeTone.container
                                         ),
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier.fillMaxWidth()
@@ -885,7 +897,7 @@ fun SettingsScreen(
                                             Text(
                                                 text = state.message,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = if (isDarkTheme) Color(0xFF81C784) else Color(0xFF2E7D32),
+                                                color = safeTone.tint,
                                                 fontWeight = FontWeight.Bold
                                             )
                                             if (state.expiresAt.isNotBlank()) {
@@ -893,7 +905,7 @@ fun SettingsScreen(
                                                 Text(
                                                     text = "تاریخ انقضا: ${formatUtcToJalali(state.expiresAt)}",
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    color = if (isDarkTheme) Color(0xFFFFD54F) else Color(0xFFF57F17),
+                                                    color = cautionTone.tint,
                                                     fontWeight = FontWeight.Bold
                                                 )
                                             }
@@ -903,7 +915,7 @@ fun SettingsScreen(
                                 is ActivationUiState.Error -> {
                                     Card(
                                         colors = CardDefaults.cardColors(
-                                            containerColor = if (isDarkTheme) Color(0xFFB71C1C).copy(alpha = 0.2f) else Color(0xFFFFEBEE)
+                                            containerColor = dangerTone.container
                                         ),
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier.fillMaxWidth()
@@ -911,7 +923,7 @@ fun SettingsScreen(
                                         Text(
                                             text = state.message,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (isDarkTheme) Color(0xFFE57373) else Color(0xFFC62828),
+                                            color = dangerTone.tint,
                                             fontWeight = FontWeight.Bold,
                                             modifier = Modifier.padding(12.dp)
                                         )
@@ -1465,12 +1477,12 @@ fun SettingsScreen(
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(RoundedCornerShape(100))
-                                        .background(Color(0xFF30D158))
+                                        .background(activeGreen)
                                 )
                                 Text(
                                     text = "بروزرسانی خودکار فعال",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF30D158),
+                                    color = activeGreen,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
@@ -1550,10 +1562,10 @@ fun SettingsScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(if (lastAddedCount > 0) (if (isDarkTheme) Color(0xFF1B3324) else Color(0xFFE8F5E9)) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.02f))
+                                    .background(if (lastAddedCount > 0) safeTone.container else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.02f))
                                     .border(
                                         1.dp,
-                                        if (lastAddedCount > 0) (if (isDarkTheme) Color(0xFF2E7D46).copy(alpha = 0.5f) else Color(0xFFC8E6C9)) else MaterialTheme.colorScheme.outline.copy(alpha = 0.05f),
+                                        if (lastAddedCount > 0) safeTone.border else MaterialTheme.colorScheme.outline.copy(alpha = 0.05f),
                                         RoundedCornerShape(12.dp)
                                     )
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -1564,7 +1576,7 @@ fun SettingsScreen(
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(RoundedCornerShape(100))
-                                        .background(if (lastAddedCount > 0) (if (isDarkTheme) Color(0xFF4ADE80) else Color(0xFF30D158)) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+                                        .background(if (lastAddedCount > 0) safeTone.tint else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
@@ -1572,7 +1584,7 @@ fun SettingsScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (lastAddedCount > 0) (if (isDarkTheme) Color(0xFF86EFAC) else Color(0xFF2E7D32)) else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (lastAddedCount > 0) safeTone.tint else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
 
@@ -1649,8 +1661,8 @@ fun SettingsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0xFFE8F5E9))
-                                    .border(1.dp, Color(0xFFC8E6C9), RoundedCornerShape(14.dp))
+                                    .background(safeTone.container)
+                                    .border(1.dp, safeTone.border, RoundedCornerShape(14.dp))
                                     .padding(10.dp)
                             ) {
                                 Row(
@@ -1660,14 +1672,14 @@ fun SettingsScreen(
                                     Icon(
                                         imageVector = Icons.Default.Check,
                                         contentDescription = null,
-                                        tint = Color(0xFF2E7D32),
+                                        tint = safeTone.tint,
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(
                                         text = "اطلس با موفقیت به نسخه ${state.version} بروزرسانی شد.",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF2E7D32)
+                                        color = safeTone.tint
                                     )
                                 }
                             }
@@ -2498,6 +2510,8 @@ private fun SupportTicketDialog(
     val isSuccess = uiState is TicketUiState.Success
     val successTicketId = (uiState as? TicketUiState.Success)?.ticketId ?: ""
     val errorMessage = (uiState as? TicketUiState.Error)?.message
+    val isDark = MaterialTheme.colorScheme.background.isDark
+    val safeTint = RiskPalette.tint(RiskLevel.SAFE, isDark)
 
     // ---- Live field validation (same rules the ViewModel enforces on submit) ----
     // MAX values mirror the worker limits (500 / 50 / 200).
@@ -2523,7 +2537,7 @@ private fun SupportTicketDialog(
                 Icon(
                     imageVector = if (isSuccess) Icons.Default.TaskAlt else Icons.Default.Chat,
                     contentDescription = null,
-                    tint = if (isSuccess) Color(0xFF00C853) else MaterialTheme.colorScheme.primary
+                    tint = if (isSuccess) safeTint else MaterialTheme.colorScheme.primary
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
@@ -2544,7 +2558,7 @@ private fun SupportTicketDialog(
                     Icon(
                         imageVector = Icons.Default.CheckCircle,
                         contentDescription = null,
-                        tint = Color(0xFF00C853),
+                        tint = safeTint,
                         modifier = Modifier.size(56.dp)
                     )
                     Text(
@@ -2718,6 +2732,9 @@ private fun TicketLookupDialog(
     val isLoading = lookupState is TicketLookupUiState.Loading
     val successTicket = (lookupState as? TicketLookupUiState.Success)?.ticket
     val errorMessage = (lookupState as? TicketLookupUiState.Error)?.message
+    val isDark = MaterialTheme.colorScheme.background.isDark
+    val safeTone = RiskPalette.tone(RiskLevel.SAFE, isDark)
+    val cautionTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
 
     AlertDialog(
         onDismissRequest = { if (!isLoading) onDismiss() },
@@ -2778,11 +2795,9 @@ private fun TicketLookupDialog(
                                 "resolved" -> "حل‌شده"
                                 else -> "باز"
                             }
-                            val statusColor = when (successTicket.status) {
-                                "resolved" -> Color(0xFF00C853)
-                                "in_progress" -> Color(0xFFFFB300)
-                                else -> MaterialTheme.colorScheme.primary
-                            }
+                            val statusColor = ticketStatusRiskLevel(successTicket.status)
+                                ?.let { RiskPalette.tint(it, isDark) }
+                                ?: MaterialTheme.colorScheme.primary
                             Surface(
                                 shape = RoundedCornerShape(100),
                                 color = statusColor.copy(alpha = 0.12f)
@@ -2848,7 +2863,7 @@ private fun TicketLookupDialog(
                         if (successTicket.reply.isNullOrBlank()) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = Color(0xFFFFB300).copy(alpha = 0.08f),
+                                color = cautionTone.container,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
@@ -2862,8 +2877,8 @@ private fun TicketLookupDialog(
                         } else {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = Color(0xFF00C853).copy(alpha = 0.08f),
-                                border = BorderStroke(1.dp, Color(0xFF00C853).copy(alpha = 0.25f)),
+                                color = safeTone.container,
+                                border = BorderStroke(1.dp, safeTone.border),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
@@ -2871,7 +2886,7 @@ private fun TicketLookupDialog(
                                         text = "پاسخ پشتیبانی",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF00C853)
+                                        color = safeTone.tint
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(

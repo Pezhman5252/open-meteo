@@ -17,7 +17,6 @@ data class SafetyReport(
     val status: SafetyStatus,
     val title: String,
     val description: String,
-    val colorHex: String,
     val riskScore: Int,
     val riskCategory: String,
     val environmentalHazards: List<String>,
@@ -1967,12 +1966,6 @@ object MountaineeringHelper {
             SafetyStatus.GREEN -> "سرعت جریانات هوایی در دامنه و خط‌الراس ملایم است. ثبات چگالی اکسیژن اتمسفر، تابش بهینه خورشیدی و عدم تمرکز ابرهای بارشی صعودی، پنجره صعود همواری را فراهم آورده است."
         }
 
-        val colorHex = when (finalStatus) {
-            SafetyStatus.RED -> "#FF5252"
-            SafetyStatus.YELLOW -> "#FFA726"
-            SafetyStatus.GREEN -> "#00FF87"
-        }
-
         val riskCategory = when {
             finalRiskScore >= 80 -> "خطر مرگبار / صعود فوق‌بحرانی"
             finalRiskScore >= 65 -> "ریسک بسیار بالا / ممنوعیت شدید"
@@ -2013,7 +2006,6 @@ object MountaineeringHelper {
             status = finalStatus,
             title = title,
             description = description,
-            colorHex = colorHex,
             riskScore = finalRiskScore,
             riskCategory = riskCategory,
             environmentalHazards = environmentalHazards,
