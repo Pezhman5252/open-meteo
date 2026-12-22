@@ -1,7 +1,6 @@
 package com.example.ui.util
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 
 object WeatherCodeHelper {
@@ -10,7 +9,9 @@ object WeatherCodeHelper {
     private val snowOrIceCodes = setOf(56, 57, 66, 67, 71, 73, 75, 77, 85, 86)
 
     // WMO codes that represent liquid rain/showers (may turn to snow when temperature is <= 0°C).
-    private val rainCodes = setOf(51, 53, 55, 61, 63, 65, 80, 81, 82, 95, 96, 99)
+    // Thunderstorms (95/96/99) are deliberately excluded: they keep their storm/hail
+    // glyph even below freezing instead of being relabeled as snow.
+    private val rainCodes = setOf(51, 53, 55, 61, 63, 65, 80, 81, 82)
 
     fun isSnowOrIcePrecipitation(weatherCode: Int?, temperatureC: Double? = null): Boolean {
         val code = weatherCode ?: return false
@@ -27,9 +28,9 @@ object WeatherCodeHelper {
         val temp = temperatureC ?: return weatherCode
         return when {
             temp <= 0.0 -> when (weatherCode) {
-                61, 80 -> 71
-                63, 81 -> 73
-                65, 82 -> 75
+                51, 61, 80 -> 71
+                53, 63, 81 -> 73
+                55, 65, 82 -> 75
                 else -> weatherCode
             }
             temp > 2.0 -> when (weatherCode) {
@@ -43,20 +44,36 @@ object WeatherCodeHelper {
     }
 
     /**
-     * Chooses the precipitation-probability icon: ice/snowflake for snow or freezing
-     * precipitation, water drop for liquid rain. Used anywhere the UI shows the
-     * precipitation probability percentage so rain/snow are visually distinguishable.
+     * Chooses the precipitation-probability icon from the same condition core
+     * as [getIcon]: freezing precipitation uses the mixed rain/snow glyph,
+     * snow uses the snowy glyph (heavy for intense codes), and liquid rain uses
+     * the matching rain glyph. Intensity stays aligned with the WMO code and
+     * day/night has no effect because precipitation glyphs are neutral.
      */
     fun getPrecipitationTypeIcon(
         weatherCode: Int?,
         temperatureC: Double? = null,
         snowOverride: Boolean = false
-    ): ImageVector =
-        if (snowOverride || isSnowOrIcePrecipitation(weatherCode, temperatureC)) {
-            Icons.Default.AcUnit
-        } else {
-            Icons.Default.WaterDrop
+    ): ImageVector {
+        val code = weatherCode
+        // Storm/hail phenomena are never re-labeled as snow, even below freezing.
+        if (code == 95) return WeatherMetricIcons.Thunderstorm
+        if (code == 96 || code == 99) return WeatherMetricIcons.Hail
+
+        val isSnow = snowOverride || isSnowOrIcePrecipitation(weatherCode, temperatureC)
+        if (isSnow) {
+            if (code in setOf(56, 57, 66, 67)) return WeatherMetricIcons.Mix
+            if (code in setOf(55, 65, 75, 82, 86)) {
+                return WeatherMetricIcons.HeavySnow
+            }
+            return WeatherMetricIcons.Snow
         }
+        return when (code) {
+            55, 65, 82 -> WeatherMetricIcons.HeavyRain
+            51, 80 -> WeatherMetricIcons.LightRain
+            else -> WeatherMetricIcons.Rain
+        }
+    }
 
     fun getDescription(code: Int, isDay: Int? = 1): String {
         val isNight = isDay == 0
@@ -96,28 +113,87 @@ object WeatherCodeHelper {
         }
     }
 
-    fun getIcon(code: Int, isDay: Int? = 1): ImageVector {
+    /**
+     * Accent color for a WMO weather condition in the active theme.
+     *
+     * The palette is tied to the weather phenomenon (clear, cloud, fog, rain,
+     * snow/ice, thunderstorm) rather than temperature, so two different
+     * conditions at the same temperature stay visually distinguishable and
+     * match the icon/description shown beside them. Light-theme tones are deep
+     * enough to keep readable contrast on white cards; dark-theme tones are
+     * tuned for the app's near-black surfaces.
+     */
+    fun getConditionAccentColor(code: Int, isDay: Int? = 1, isDark: Boolean): Color {
         val isNight = isDay == 0
         return when (code) {
-            0 -> if (isNight) Icons.Default.NightsStay else Icons.Default.WbSunny
-            1, 2 -> if (isNight) Icons.Default.CloudQueue else Icons.Default.CloudQueue
-            3 -> Icons.Default.Cloud
-            45, 48 -> Icons.Default.Cloud
-            51, 53, 55 -> Icons.Default.WaterDrop // Drizzle
-            56, 57 -> Icons.Default.AcUnit // Freezing drizzle
-            61, 63 -> Icons.Default.WaterDrop
-            65 -> Icons.Default.Thunderstorm // Heavy rain
-            66, 67 -> Icons.Default.AcUnit // Freezing rain
-            71, 73 -> Icons.Default.AcUnit // Snow
-            75 -> Icons.Default.SevereCold // Heavy snow
-            77 -> Icons.Default.AcUnit // Snow grains
-            80, 81, 82 -> Icons.Default.WaterDrop // Showers
-            85, 86 -> Icons.Default.SevereCold // Snow showers
-            // 87, 89 -> Icons.Default.Storm // Hail (Non-standard WMO codes)
-            95 -> Icons.Default.Bolt // Thunderstorm
-            96, 99 -> Icons.Default.Storm // Thunderstorm with hail
-            else -> Icons.Default.Air
+            0 -> if (isNight) {
+                if (isDark) Color(0xFFC4B5FD) else Color(0xFF4338CA)
+            } else {
+                if (isDark) Color(0xFFFFD166) else Color(0xFFB45309)
+            }
+            1, 2 -> if (isNight) {
+                if (isDark) Color(0xFF93C5FD) else Color(0xFF1E40AF)
+            } else {
+                if (isDark) Color(0xFF7DD3FC) else Color(0xFF0369A1)
+            }
+            3 -> if (isDark) Color(0xFFCBD5E1) else Color(0xFF475569)
+            45, 48 -> if (isDark) Color(0xFF9FB0C4) else Color(0xFF475569)
+            56, 57, 66, 67, 71, 73, 75, 77, 85, 86 ->
+                if (isDark) Color(0xFF67E8F9) else Color(0xFF0E7490)
+            51, 53, 55, 61, 63, 65, 80, 81, 82 ->
+                if (isDark) Color(0xFF7FB8FF) else Color(0xFF1D4ED8)
+            95, 96, 99 -> if (isDark) Color(0xFFC084FC) else Color(0xFF6D28D9)
+            else -> if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
         }
+    }
+
+    /**
+     * Day/night-aware weather glyph for every WMO code.
+     *
+     * Clear sky and partly cloudy conditions use dedicated day/night glyphs
+     * (sun vs moon). Cloud, fog, rain, snow, sleet and thunderstorm glyphs are
+     * astronomical-neutral (they contain no sun) so they stay correct at night.
+     */
+    fun getIcon(code: Int, isDay: Int? = 1): ImageVector {
+        val isNight = isDay == 0
+        val iconName = when (code) {
+            // Clear sky
+            0 -> if (isNight) "clear_night" else "clear_day"
+            // Mainly clear / partly cloudy
+            1, 2 -> if (isNight) "partly_cloudy_night" else "partly_cloudy_day"
+            // Overcast
+            3 -> "cloudy"
+            // Fog / freezing fog
+            45, 48 -> "foggy"
+            // Drizzle (light / moderate / dense)
+            51 -> "rainy_light"
+            53 -> "rainy"
+            55 -> "rainy_heavy"
+            // Freezing drizzle
+            56, 57 -> "weather_mix"
+            // Rain (slight / moderate / heavy)
+            61, 63 -> "rainy"
+            65 -> "rainy_heavy"
+            // Freezing rain
+            66, 67 -> "weather_mix"
+            // Snowfall / snow grains
+            71, 73, 77 -> "weather_snowy"
+            75 -> "snowing_heavy"
+            // Rain showers
+            80 -> "rainy_light"
+            81 -> "rainy"
+            82 -> "rainy_heavy"
+            // Snow showers
+            85 -> "weather_snowy"
+            86 -> "snowing_heavy"
+            // Thunderstorm
+            95 -> "thunderstorm"
+            // Thunderstorm with light / heavy hail
+            96, 99 -> "weather_hail"
+            // Unknown / variable conditions
+            else -> "cloudy"
+        }
+        return WeatherIconVectors.get(iconName)
     }
 }
 

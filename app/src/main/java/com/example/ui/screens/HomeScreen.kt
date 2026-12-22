@@ -74,6 +74,7 @@ import com.example.ui.util.MountaineeringHelper
 import com.example.ui.util.SafetyStatus
 import com.example.ui.util.PersianDateHelper
 import com.example.ui.util.WeatherCodeHelper
+import com.example.ui.util.WeatherMetricIcons
 import com.example.ui.risk.RiskAggregation
 import com.example.ui.risk.RiskAssessment
 import com.example.ui.risk.RiskLevel
@@ -100,13 +101,16 @@ fun getAccentColor(): Color {
 }
 
 @Composable
-fun getPrecipitationAccentColor(active: Boolean): Color {
+fun getPrecipitationAccentColor(active: Boolean, isSnow: Boolean = false): Color {
     val isDark = MaterialTheme.colorScheme.background.isDark
-    return when {
-        !active -> getTextColor(0.45f)
-        isDark -> Color(0xFF38BDF8)
-        else -> Color(0xFF0288D1)
-    }
+    if (!active) return getTextColor(0.45f)
+    // Rain and snow use the same phenomenon accents as the condition icon core
+    // so the precipitation summary never disagrees with the sky-condition card.
+    return WeatherCodeHelper.getConditionAccentColor(
+        code = if (isSnow) 71 else 61,
+        isDay = 1,
+        isDark = isDark
+    )
 }
 
 private data class PrecipitationOutlook(
@@ -1230,9 +1234,9 @@ fun HomeScreenContent(
         when {
             adjWetBulb < -1.0 -> {
                 finalWeatherCode = when (finalWeatherCode) {
-                    61, 80 -> 71
-                    63, 81 -> 73
-                    65, 82 -> 75
+                    51, 61, 80 -> 71
+                    53, 63, 81 -> 73
+                    55, 65, 82 -> 75
                     else -> finalWeatherCode
                 }
             }
@@ -3131,14 +3135,8 @@ fun MountainHeroCard(
                     val conditionLabel = remember(weatherCode, weatherIsDay) {
                         compactHeroWeatherLabel(weatherCode, weatherIsDay)
                     }
-                    val conditionTint = when {
-                        WeatherCodeHelper.isSnowOrIcePrecipitation(weatherCode, activeTemp) || weatherCode in 71..77 || weatherCode in 85..86 ->
-                            if (isDark) Color(0xFF7DD3FC) else Color(0xFF0E7490)
-                        weatherCode in 51..67 || weatherCode in 80..82 || weatherCode >= 95 ->
-                            if (isDark) Color(0xFF7FB8FF) else Color(0xFF1D4ED8)
-                        weatherCode == 0 && weatherIsDay != 0 ->
-                            if (isDark) Color(0xFFFFD166) else Color(0xFFB45309)
-                        else -> getAccentColor()
+                    val conditionTint = remember(weatherCode, weatherIsDay, isDark) {
+                        WeatherCodeHelper.getConditionAccentColor(weatherCode, weatherIsDay, isDark)
                     }
 
                     val mainDisplayTemp = activeTemp
@@ -3206,7 +3204,7 @@ fun MountainHeroCard(
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
                                     Icon(
-                                        imageVector = if (isColder) Icons.Default.AcUnit else Icons.Default.Thermostat,
+                                        imageVector = if (isColder) WeatherMetricIcons.WindChill else WeatherMetricIcons.Temperature,
                                         contentDescription = null,
                                         tint = feelColor,
                                         modifier = Modifier.size(14.dp)
@@ -3230,7 +3228,7 @@ fun MountainHeroCard(
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Thermostat,
+                                        imageVector = WeatherMetricIcons.Temperature,
                                         contentDescription = null,
                                         tint = getTextColor(0.45f),
                                         modifier = Modifier.size(14.dp)
@@ -3287,7 +3285,7 @@ fun MountainHeroCard(
                     // 3-hour precipitation summary for the active altitude.
                     val heroPrecipAvailable = precipitationOutlook.probabilityAvailable
                     val heroPrecipActive = heroPrecipAvailable && precipitationOutlook.probability > 0
-                    val heroPrecipColor = getPrecipitationAccentColor(heroPrecipActive)
+                    val heroPrecipColor = getPrecipitationAccentColor(heroPrecipActive, precipitationOutlook.isSnow)
                     val heroPrecipValueColor = if (heroPrecipActive) {
                         heroPrecipColor
                     } else {
@@ -3395,7 +3393,7 @@ fun MountainHeroCard(
                     ) {
                         HeroMetricItem(
                             modifier = Modifier.weight(1f),
-                            icon = Icons.Default.Air,
+                            icon = WeatherMetricIcons.Wind,
                             label = "باد",
                             value = pWind,
                             unit = "ک‌م/س",
@@ -3410,7 +3408,7 @@ fun MountainHeroCard(
                         )
                         HeroMetricItem(
                             modifier = Modifier.weight(1f),
-                            icon = Icons.Default.Thunderstorm,
+                            icon = WeatherMetricIcons.Gust,
                             label = "تندباد",
                             value = pGusts,
                             unit = "ک‌م/س",
@@ -3425,7 +3423,7 @@ fun MountainHeroCard(
                         )
                         HeroMetricItem(
                             modifier = Modifier.weight(1f),
-                            icon = Icons.Default.MonitorHeart,
+                            icon = WeatherMetricIcons.Oxygen,
                             label = "اکسیژن",
                             value = "$pOxy٪",
                             color = oxyTileColor,
@@ -3638,8 +3636,8 @@ fun MountainHeroCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Air,
-                        contentDescription = "Radar Icon",
+                        imageVector = WeatherMetricIcons.Wind,
+                        contentDescription = "رادار باد",
                         tint = getAccentColor(),
                         modifier = Modifier.size(15.dp)
                     )
@@ -3872,10 +3870,10 @@ fun MountainHeroCard(
                         val stepPrecipProbability = stepPrecip?.probability ?: 0
                         val stepPrecipActive = stepPrecipAvailable && stepPrecipProbability > 0
                         val stepPrecipIsSnow = stepPrecip?.isSnow == true
-                        val stepPrecipColor = when {
-                            !stepPrecipActive -> getTextColor(0.55f)
-                            stepPrecipIsSnow -> if (isDark) Color(0xFF81D4FA) else Color(0xFF0277BD)
-                            else -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0288D1)
+                        val stepPrecipColor = if (!stepPrecipActive) {
+                            getTextColor(0.55f)
+                        } else {
+                            getPrecipitationAccentColor(active = true, isSnow = stepPrecipIsSnow)
                         }
                         val stepPrecipIcon = WeatherCodeHelper.getPrecipitationTypeIcon(
                             weatherCode = stepPrecip?.weatherCode,
@@ -4001,7 +3999,7 @@ fun MountainHeroCard(
                                     if (isStepFrozen) {
                                         Spacer(modifier = Modifier.width(3.dp))
                                         Icon(
-                                            imageVector = Icons.Default.AcUnit,
+                                            imageVector = WeatherMetricIcons.Frost,
                                             contentDescription = "زیر صفر",
                                             tint = frozenColor,
                                             modifier = Modifier.size(11.dp)
@@ -4021,7 +4019,7 @@ fun MountainHeroCard(
                                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Thermostat,
+                                        imageVector = WeatherMetricIcons.Temperature,
                                         contentDescription = "دمای احساسی",
                                         tint = getTextColor(0.55f),
                                         modifier = Modifier.size(11.dp)
@@ -4049,7 +4047,7 @@ fun MountainHeroCard(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     AltitudeMetricItem(
-                                        icon = Icons.Default.Air,
+                                        icon = WeatherMetricIcons.Wind,
                                         value = formattedWindStep,
                                         tint = windColor
                                     )
@@ -4455,13 +4453,13 @@ private fun buildHourlyAlerts(
             val capeVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", maxCape))
             hazardItems.add(
                 HazardDetailItem(
-                    icon = androidx.compose.material.icons.Icons.Default.Bolt,
+                    icon = WeatherMetricIcons.Thunderstorm,
                     name = "صاعقه و رعدوبرق",
                     metricText = "ناپایداری $capeVal ژول/کیلوگرم",
                     riskVal = maxLightning
                 )
             )
-            if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.Bolt
+            if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Thunderstorm
         }
 
         // 2. Wind
@@ -4470,13 +4468,13 @@ private fun buildHourlyAlerts(
             val windSpVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", maxWindSp))
             hazardItems.add(
                 HazardDetailItem(
-                    icon = androidx.compose.material.icons.Icons.Default.Air,
+                    icon = WeatherMetricIcons.Wind,
                     name = "طوفان و باد شدید",
                     metricText = "سرعت $windSpVal کیلومتر/ساعت",
                     riskVal = maxWindRisk
                 )
             )
-            if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.Air
+            if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Wind
         }
 
         // 3. Avalanche
@@ -4511,13 +4509,13 @@ private fun buildHourlyAlerts(
             }
             hazardItems.add(
                 HazardDetailItem(
-                    icon = androidx.compose.material.icons.Icons.Default.VisibilityOff,
+                    icon = WeatherMetricIcons.Fog,
                     name = "وایت‌اوت و مه",
                     metricText = "دید $visVal",
                     riskVal = maxWhiteout
                 )
             )
-            if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.VisibilityOff
+            if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Fog
         }
 
         // 5. Frostbite / Severe Cold
@@ -4528,13 +4526,13 @@ private fun buildHourlyAlerts(
             val chillSign = if (minWindChill < 0) "−" else ""
             hazardItems.add(
                 HazardDetailItem(
-                    icon = androidx.compose.material.icons.Icons.Default.AcUnit,
+                    icon = WeatherMetricIcons.WindChill,
                     name = "سوزباد و افت دما",
                     metricText = "سوزباد $chillSign$chillVal درجه",
                     riskVal = maxFrostbite
                 )
             )
-            if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.AcUnit
+            if (primaryIcon == null) primaryIcon = WeatherMetricIcons.WindChill
         }
 
         // Fallbacks
@@ -4726,9 +4724,9 @@ fun ClimbingSafetyCard(
                 if (!isCurrentHour) {
                     if (adjTemp <= 0.0) {
                         finalWeatherCode = when (finalWeatherCode) {
-                            61, 80 -> 71
-                            63, 81 -> 73
-                            65, 82 -> 75
+                            51, 61, 80 -> 71
+                            53, 63, 81 -> 73
+                            55, 65, 82 -> 75
                             else -> finalWeatherCode
                         }
                     } else if (adjTemp > 2.0) {
@@ -4915,6 +4913,28 @@ fun ClimbingSafetyCard(
         report.riskCategory
     }
 
+    // Minutely precipitation phase & intensity, aligned with the condition core.
+    val minutelyPrecipIntensity = report.minutelyPrecipitationIntensity
+    val minutelyPrecipActive = minutelyPrecipIntensity != "نامشخص" &&
+        !minutelyPrecipIntensity.startsWith("بدون بارش")
+    val minutelyPhaseCode = selectedHourRisk?.weatherCode
+    val minutelyPhaseTemp = selectedHourRisk?.temp
+    val minutelyIsSnowPhase = WeatherCodeHelper.isSnowOrIcePrecipitation(minutelyPhaseCode, minutelyPhaseTemp)
+    val minutelyIsMixPhase = minutelyPhaseCode in setOf(56, 57, 66, 67)
+    val minutelyIsHailPhase = minutelyPhaseCode in setOf(96, 99)
+    val minutelyIsThunderPhase = minutelyPhaseCode == 95
+    val minutelyPrecipIcon = when {
+        !minutelyPrecipActive -> WeatherMetricIcons.Cloud
+        minutelyIsThunderPhase -> WeatherMetricIcons.Thunderstorm
+        minutelyPrecipIntensity.contains("یخ") || minutelyIsMixPhase -> WeatherMetricIcons.Mix
+        minutelyPrecipIntensity.contains("تگرگ") || minutelyIsHailPhase -> WeatherMetricIcons.Hail
+        minutelyPrecipIntensity.contains("برف") || minutelyIsSnowPhase ->
+            if (minutelyPrecipIntensity.startsWith("شدید")) WeatherMetricIcons.HeavySnow else WeatherMetricIcons.Snow
+        minutelyPrecipIntensity.startsWith("شدید") -> WeatherMetricIcons.HeavyRain
+        minutelyPrecipIntensity.startsWith("ضعیف") -> WeatherMetricIcons.LightRain
+        else -> WeatherMetricIcons.Rain
+    }
+
     val visibleHoursRisks = remember(upcomingHoursRisks, isPremium) {
         if (isPremium) upcomingHoursRisks else upcomingHoursRisks.take(6)
     }
@@ -5087,12 +5107,10 @@ fun ClimbingSafetyCard(
                             
                             val isSnowPrecip = WeatherCodeHelper.isSnowOrIcePrecipitation(hourRisk.weatherCode, hourRisk.temp)
                             val precipIcon = WeatherCodeHelper.getPrecipitationTypeIcon(hourRisk.weatherCode, hourRisk.temp)
-                            val precipTint = if (isLocked) {
-                                scSubTextColor.copy(alpha = 0.65f)
-                            } else if (hourRisk.precipProb > 0) {
-                                if (isDark) Color(0xFF38BDF8) else Color(0xFF0288D1)
-                            } else {
-                                scSubTextColor.copy(alpha = 0.65f)
+                            val precipTint = when {
+                                isLocked -> scSubTextColor.copy(alpha = 0.65f)
+                                hourRisk.precipProb > 0 -> getPrecipitationAccentColor(active = true, isSnow = isSnowPrecip)
+                                else -> scSubTextColor.copy(alpha = 0.65f)
                             }
 
                             Column(
@@ -5168,7 +5186,7 @@ fun ClimbingSafetyCard(
                                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Air,
+                                        imageVector = WeatherMetricIcons.Wind,
                                         contentDescription = null,
                                         tint = scSubTextColor.copy(alpha = 0.7f),
                                         modifier = Modifier.size(10.dp)
@@ -5253,7 +5271,7 @@ fun ClimbingSafetyCard(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(
-                                imageVector = Icons.Default.Speed,
+                                imageVector = WeatherMetricIcons.Pressure,
                                 contentDescription = null,
                                 tint = scSubTextColor,
                                 modifier = Modifier.size(13.dp)
@@ -5377,12 +5395,12 @@ fun ClimbingSafetyCard(
                         val uvStr = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", report.uvIndexValue))
 
                         val hazardFactors = listOf(
-                            Triple("⚡ رعدوبرق", report.lightningRisk, PersianDateHelper.formatToPersianDigits("${report.lightningRisk}٪")),
-                            Triple("💨 باد و تندباد", report.windRisk, PersianDateHelper.formatToPersianDigits("$windStr (${report.windRisk}٪)")),
-                            Triple("❄️ وایت‌اوت و دید", report.whiteoutRisk, PersianDateHelper.formatToPersianDigits("$visStr (${report.whiteoutRisk}٪)")),
-                            Triple("🥶 سرمازدگی", report.frostbiteRisk, PersianDateHelper.formatToPersianDigits("$chillStr (${report.frostbiteRisk}٪)")),
-                            Triple("🏔️ مخاطره بهمن", report.avalancheRisk, PersianDateHelper.formatToPersianDigits("سطح $avalancheLvl (${report.avalancheRisk}٪)")),
-                            Triple("☀️ فرابنفش", report.uvRisk, PersianDateHelper.formatToPersianDigits("UV $uvStr (${report.uvRisk}٪)"))
+                            HazardDetailItem(WeatherMetricIcons.Thunderstorm, "رعدوبرق", PersianDateHelper.formatToPersianDigits("${report.lightningRisk}٪"), report.lightningRisk),
+                            HazardDetailItem(WeatherMetricIcons.Wind, "باد و تندباد", PersianDateHelper.formatToPersianDigits("$windStr (${report.windRisk}٪)"), report.windRisk),
+                            HazardDetailItem(WeatherMetricIcons.Fog, "وایت‌اوت و دید", PersianDateHelper.formatToPersianDigits("$visStr (${report.whiteoutRisk}٪)"), report.whiteoutRisk),
+                            HazardDetailItem(WeatherMetricIcons.WindChill, "سرمازدگی", PersianDateHelper.formatToPersianDigits("$chillStr (${report.frostbiteRisk}٪)"), report.frostbiteRisk),
+                            HazardDetailItem(Icons.Default.Landscape, "مخاطره بهمن", PersianDateHelper.formatToPersianDigits("سطح $avalancheLvl (${report.avalancheRisk}٪)"), report.avalancheRisk),
+                            HazardDetailItem(WeatherMetricIcons.Sun, "فرابنفش", PersianDateHelper.formatToPersianDigits("UV $uvStr (${report.uvRisk}٪)"), report.uvRisk)
                         )
 
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -5391,8 +5409,8 @@ fun ClimbingSafetyCard(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    rowPair.forEach { (name, riskVal, displayVal) ->
-                                        val factorLevel = RiskPolicy.hazardIndex(riskVal)
+                                    rowPair.forEach { factor ->
+                                        val factorLevel = RiskPolicy.hazardIndex(factor.riskVal)
                                         val factorColor = RiskPalette.tint(factorLevel, isDark)
                                         Column(
                                             modifier = Modifier.weight(1f)
@@ -5402,14 +5420,25 @@ fun ClimbingSafetyCard(
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = factor.icon,
+                                                        contentDescription = null,
+                                                        tint = factorColor,
+                                                        modifier = Modifier.size(10.dp)
+                                                    )
+                                                    Text(
+                                                        text = factor.name,
+                                                        fontSize = 8.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = scTextColor
+                                                    )
+                                                }
                                                 Text(
-                                                    text = name,
-                                                    fontSize = 8.5.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = scTextColor
-                                                )
-                                                Text(
-                                                    text = displayVal,
+                                                    text = factor.metricText,
                                                     fontSize = 8.5.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = factorColor
@@ -5425,7 +5454,7 @@ fun ClimbingSafetyCard(
                                             ) {
                                                 Box(
                                                     modifier = Modifier
-                                                        .fillMaxWidth(fraction = (riskVal / 100f).coerceIn(0f, 1f))
+                                                        .fillMaxWidth(fraction = (factor.riskVal / 100f).coerceIn(0f, 1f))
                                                         .height(4.dp)
                                                         .clip(RoundedCornerShape(2.dp))
                                                         .background(factorColor)
@@ -5509,7 +5538,7 @@ fun ClimbingSafetyCard(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Bolt,
+                                        imageVector = WeatherMetricIcons.Nowcast,
                                         contentDescription = null,
                                         tint = scCyanAccent,
                                         modifier = Modifier.size(14.dp)
@@ -5545,7 +5574,7 @@ fun ClimbingSafetyCard(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Bolt,
+                                        imageVector = WeatherMetricIcons.Nowcast,
                                         contentDescription = null,
                                         tint = scCyanAccent,
                                         modifier = Modifier.size(14.dp)
@@ -5608,7 +5637,7 @@ fun ClimbingSafetyCard(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Bolt,
+                                            imageVector = WeatherMetricIcons.Thunderstorm,
                                             contentDescription = null,
                                             tint = if (report.minutelyLightningTrend.contains("افزایش")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scCyanAccent,
                                             modifier = Modifier.size(12.dp)
@@ -5655,9 +5684,9 @@ fun ClimbingSafetyCard(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Cloud,
+                                            imageVector = minutelyPrecipIcon,
                                             contentDescription = null,
-                                            tint = if (report.minutelyPrecipitationIntensity != "بدون بارش") Color(0xFF00FFE0) else scSubTextColor,
+                                            tint = if (minutelyPrecipActive) Color(0xFF00FFE0) else scSubTextColor,
                                             modifier = Modifier.size(12.dp)
                                         )
                                         Text(
@@ -5676,7 +5705,7 @@ fun ClimbingSafetyCard(
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        color = if (report.minutelyPrecipitationIntensity != "بدون بارش") Color(0xFF00FFE0) else scTextColor
+                                        color = if (minutelyPrecipActive) Color(0xFF00FFE0) else scTextColor
                                     )
                                 }
                             }
@@ -5702,9 +5731,9 @@ fun ClimbingSafetyCard(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Air,
+                                            imageVector = WeatherMetricIcons.Gust,
                                             contentDescription = null,
-                                            tint = if (report.minutelyInstantaneousPeakWind.contains("🚨") || report.minutelyInstantaneousPeakWind.contains("تندباد")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scSubTextColor,
+                                            tint = if (report.minutelyInstantaneousPeakWind.contains("تندباد")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scSubTextColor,
                                             modifier = Modifier.size(12.dp)
                                         )
                                         Text(
@@ -5723,7 +5752,7 @@ fun ClimbingSafetyCard(
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        color = if (report.minutelyInstantaneousPeakWind.contains("🚨") || report.minutelyInstantaneousPeakWind.contains("تندباد")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scTextColor
+                                        color = if (report.minutelyInstantaneousPeakWind.contains("تندباد")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scTextColor
                                     )
                                 }
                             }
@@ -6304,7 +6333,27 @@ fun ClimbingSafetyCard(
                                     .padding(6.dp)
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                                    Text("🌡️ دمای مرطوب", fontSize = 8.sp, color = scTextColor.copy(alpha = 0.75f), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = WeatherMetricIcons.Temperature,
+                                            contentDescription = null,
+                                            tint = scTextColor.copy(alpha = 0.75f),
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = "دمای مرطوب",
+                                            fontSize = 8.sp,
+                                            color = scTextColor.copy(alpha = 0.75f),
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     val wbText = if (report.wetBulb != null) {
                                         val wbAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(report.wetBulb)))
@@ -6347,7 +6396,27 @@ fun ClimbingSafetyCard(
                                     .padding(6.dp)
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                                    Text("🥵 شاخص گرما", fontSize = 8.sp, color = scTextColor.copy(alpha = 0.75f), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = WeatherMetricIcons.Temperature,
+                                            contentDescription = null,
+                                            tint = scTextColor.copy(alpha = 0.75f),
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = "شاخص گرما",
+                                            fontSize = 8.sp,
+                                            color = scTextColor.copy(alpha = 0.75f),
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     val hText = if (report.humidex != null) {
                                         val hAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(report.humidex)))
@@ -6390,7 +6459,27 @@ fun ClimbingSafetyCard(
                                     .padding(6.dp)
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                                    Text("❄️ زمان سرمازدگی", fontSize = 8.sp, color = scTextColor.copy(alpha = 0.75f), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = WeatherMetricIcons.WindChill,
+                                            contentDescription = null,
+                                            tint = scTextColor.copy(alpha = 0.75f),
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = "زمان سرمازدگی",
+                                            fontSize = 8.sp,
+                                            color = scTextColor.copy(alpha = 0.75f),
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = fbText,
@@ -6969,7 +7058,7 @@ fun ClimbingSafetyCard(
                                 textAlign = TextAlign.Center
                             )
                             Text(
-                                text = "با اشتراک پرو، رادار ۲۴ ساعته ریسک صعود کاملاً روشن می‌شود: پایش زنده ۱۵ دقیقه‌ای، ۶ شاخص تخصصی (⚡ رعدوبرق، 💨 باد و تندباد، ❄️ وایت‌اوت، 🥶 سرمازدگی، 🏔️ بهمن و ☀️ فرابنفش)، استراتژی طوفان و پروتکل فرار، و توصیه‌های دقیق بقا برای هر ساعت صعود شما.",
+                                text = "با اشتراک پرو، رادار ۲۴ ساعته ریسک صعود کاملاً روشن می‌شود: پایش زنده ۱۵ دقیقه‌ای، ۶ شاخص تخصصی (رعدوبرق، باد و تندباد، وایت‌اوت، سرمازدگی، بهمن و فرابنفش)، استراتژی طوفان و پروتکل فرار، و توصیه‌های دقیق بقا برای هر ساعت صعود شما.",
                                 fontSize = 10.5.sp,
                                 color = getTextColor(0.7f),
                                 textAlign = TextAlign.Center,
@@ -7268,7 +7357,7 @@ fun CurrentWeatherSection(
         }
 
         val isDayVal = current.isDay ?: 1
-        val isDayTxt = if (isDayVal == 1) "روز ☀️" else "شب 🌙"
+        val isDayTxt = if (isDayVal == 1) "روز" else "شب"
         val isDayCol = if (isDayVal == 1) "#FFD54F" else "#90A4AE"
 
         // Dew Point calculations adjusted dynamically based on active status temperature
@@ -7440,13 +7529,24 @@ fun CurrentWeatherSection(
                         color = isDayBadgeColor.copy(alpha = 0.12f),
                         border = BorderStroke(1.dp, isDayBadgeColor.copy(alpha = 0.35f))
                     ) {
-                        Text(
-                            text = stats.isDayText,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = isDayBadgeColor,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
+                        ) {
+                            Icon(
+                                imageVector = if (stats.isDayText.contains("روز")) WeatherMetricIcons.Sun else WeatherMetricIcons.Moon,
+                                contentDescription = null,
+                                tint = isDayBadgeColor,
+                                modifier = Modifier.size(10.dp)
+                            )
+                            Text(
+                                text = stats.isDayText,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = isDayBadgeColor
+                            )
+                        }
                     }
                     
                     val activeElevPersian = remember(altitude) { com.example.ui.util.PersianDateHelper.formatToPersianDigits(altitude) }
@@ -7468,44 +7568,25 @@ fun CurrentWeatherSection(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Main Primary Meteorological Panel (Temperature + Code Icon/Desc with dynamic alpine themes)
-            val tempVal = current.temperature2m
-            val dynamicGlowBrush = remember(tempVal) {
-                when {
-                    tempVal < 0.0 -> Brush.linearGradient(
-                        colors = listOf(
-                            Color(0xFF00E5FF).copy(alpha = 0.12f),
-                            Color(0xFF2979FF).copy(alpha = 0.02f)
-                        )
-                    )
-                    tempVal <= 15.0 -> Brush.linearGradient(
-                        colors = listOf(
-                            Color(0xFF00E676).copy(alpha = 0.10f),
-                            Color(0xFF00B0FF).copy(alpha = 0.01f)
-                        )
-                    )
-                    else -> Brush.linearGradient(
-                        colors = listOf(
-                            Color(0xFFFF9100).copy(alpha = 0.12f),
-                            Color(0xFFFF3D00).copy(alpha = 0.02f)
-                        )
-                    )
-                }
+            // Main Primary Meteorological Panel (Temperature + Code Icon/Desc with condition-aware alpine theme)
+            // Accent follows the weather phenomenon (clear, rain, snow, fog, storm...)
+            // instead of temperature alone, so the glow/icon/border never misrepresent
+            // the current sky condition.
+            val conditionAccent = remember(current.weatherCode, current.isDay, isDark) {
+                WeatherCodeHelper.getConditionAccentColor(current.weatherCode, current.isDay, isDark)
             }
-            val dynamicBorderColor = remember(tempVal, isDark) {
-                when {
-                    tempVal < 0.0 -> if (isDark) Color(0xFF00E5FF).copy(alpha = 0.22f) else Color(0xFF006064).copy(alpha = 0.35f)
-                    tempVal <= 15.0 -> if (isDark) Color(0xFF00FF87).copy(alpha = 0.18f) else Color(0xFF15803D).copy(alpha = 0.25f)
-                    else -> if (isDark) Color(0xFFFF9100).copy(alpha = 0.22f) else Color(0xFFB45309).copy(alpha = 0.3f)
-                }
+            val dynamicGlowBrush = remember(conditionAccent, isDark) {
+                Brush.linearGradient(
+                    colors = listOf(
+                        conditionAccent.copy(alpha = if (isDark) 0.14f else 0.08f),
+                        conditionAccent.copy(alpha = 0.015f)
+                    )
+                )
             }
-            val dynamicAccentColor = remember(tempVal, isDark) {
-                when {
-                    tempVal < 0.0 -> if (isDark) Color(0xFF00E5FF) else Color(0xFF006064)
-                    tempVal <= 15.0 -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                    else -> if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
-                }
+            val dynamicBorderColor = remember(conditionAccent, isDark) {
+                conditionAccent.copy(alpha = if (isDark) 0.30f else 0.32f)
             }
+            val dynamicAccentColor = conditionAccent
 
             Column(
                 modifier = Modifier
@@ -7529,35 +7610,39 @@ fun CurrentWeatherSection(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "جو حاکم بر ارتفاع جاری (${PersianDateHelper.formatToPersianDigits(altitude)} م)",
+                                text = "شرایط جوی تراز صعود",
                                 fontSize = 10.sp,
-                                color = getTextColor(0.6f),
+                                color = getTextColor(0.62f),
                                 fontWeight = FontWeight.Bold
                             )
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            val mainTempAbs = PersianDateHelper.formatToPersianDigits(if (current.temperature2m % 1.0 == 0.0) {
-                                String.format(java.util.Locale.US, "%.0f", kotlin.math.abs(current.temperature2m))
-                            } else {
-                                String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(current.temperature2m))
-                            })
-                            val mainTempSign = if (current.temperature2m < 0) "-" else ""
-                            Text(
-                                text = "\u200E$mainTempSign$mainTempAbs°",
-                                fontSize = 46.sp,
-                                fontWeight = FontWeight.Black,
-                                color = getTextColor(),
-                                letterSpacing = (-1).sp
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "سلسیوس",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = dynamicAccentColor,
-                                modifier = Modifier.padding(bottom = 6.dp)
-                            )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val mainTempAbs = PersianDateHelper.formatToPersianDigits(if (current.temperature2m % 1.0 == 0.0) {
+                            String.format(java.util.Locale.US, "%.0f", kotlin.math.abs(current.temperature2m))
+                        } else {
+                            String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(current.temperature2m))
+                        })
+                        val mainTempSign = if (current.temperature2m < 0) "−" else ""
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Row(
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "\u200E$mainTempSign$mainTempAbs",
+                                    fontSize = 46.sp,
+                                    fontWeight = FontWeight.Black,
+                                    color = getTextColor(),
+                                    letterSpacing = (-1).sp
+                                )
+                                Text(
+                                    text = "°C",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = dynamicAccentColor,
+                                    modifier = Modifier.padding(bottom = 7.dp)
+                                )
+                            }
                         }
                         
                         Spacer(modifier = Modifier.height(6.dp))
@@ -7567,25 +7652,25 @@ fun CurrentWeatherSection(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .background(if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f), RoundedCornerShape(100))
-                                .border(1.dp, getTextColor(0.06f), RoundedCornerShape(100))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                .border(1.dp, RiskPalette.tint(stats.risks.chill, isDark).copy(alpha = 0.22f), RoundedCornerShape(100))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.SevereCold,
-                                contentDescription = "Severe Cold",
+                                imageVector = WeatherMetricIcons.WindChill,
+                                contentDescription = null,
                                 modifier = Modifier.size(12.dp),
                                 tint = RiskPalette.tint(stats.risks.chill, isDark)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             val chillPillAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(stats.windChill)))
-                            val chillPillSign = if (stats.windChill < 0) "-" else ""
+                            val chillPillSign = if (stats.windChill < 0) "−" else ""
                             Text(
-                                text = "سوزباد: \u200E$chillPillSign$chillPillAbs°C \u200E(${stats.chillStatus})",
-                                fontSize = 9.sp,
+                                text = "سوزباد: \u200E$chillPillSign$chillPillAbs°C",
+                                fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = RiskPalette.tint(stats.risks.chill, isDark),
                                 maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -7607,7 +7692,7 @@ fun CurrentWeatherSection(
                     ) {
                         Icon(
                             imageVector = WeatherCodeHelper.getIcon(current.weatherCode, current.isDay),
-                            contentDescription = "Weather Icon",
+                            contentDescription = WeatherCodeHelper.getDescription(current.weatherCode, current.isDay),
                             modifier = Modifier.size(36.dp),
                             tint = dynamicAccentColor
                         )
@@ -7635,7 +7720,11 @@ fun CurrentWeatherSection(
                         text = "پدیده جوی غالب: ${WeatherCodeHelper.getDescription(current.weatherCode, current.isDay)}",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        color = getTextColor()
+                        color = getTextColor(),
+                        lineHeight = 17.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                 }
 
@@ -7643,7 +7732,7 @@ fun CurrentWeatherSection(
 
                 // نوار افقی احتمال بارش ۳ ساعته (بیشینه بازه جاری تا دو ساعت بعد) با آیکون برف/باران
                 val precipActive = stats.precipProbAvailable && stats.precipProb3h > 0
-                val precipColor = getPrecipitationAccentColor(precipActive)
+                val precipColor = getPrecipitationAccentColor(precipActive, stats.precipIsSnow)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -7660,7 +7749,7 @@ fun CurrentWeatherSection(
                             if (precipActive) precipColor.copy(alpha = 0.32f) else getTextColor(0.07f),
                             RoundedCornerShape(12.dp)
                         )
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -7678,7 +7767,7 @@ fun CurrentWeatherSection(
                         Text(
                             text = when {
                                 !stats.precipProbAvailable -> "احتمال بارش: داده در دسترس نیست"
-                                stats.precipProb3h <= 0 -> "بارش محتمل نیست"
+                                stats.precipProb3h <= 0 -> "بارش ۳ساعته: محتمل نیست"
                                 else -> "احتمال بارش ۳ساعته: ٪${PersianDateHelper.formatToPersianDigits(stats.precipProb3h)} (${if (stats.precipIsSnow) "برف" else "باران"})"
                             },
                             fontSize = 10.5.sp,
@@ -7715,17 +7804,20 @@ fun CurrentWeatherSection(
                     // Diagnostic Column 1
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "افت دما / ارتفاع",
-                            fontSize = 8.5.sp,
+                            text = "رطوبت نسبی",
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.4f)
+                            color = getTextColor(0.55f)
                         )
                         Spacer(modifier = Modifier.height(2.dp))
+                        val humidityFormatted = PersianDateHelper.formatToPersianDigits(
+                            String.format(java.util.Locale.US, "%.0f", stats.humidity)
+                        )
                         Text(
-                            text = "۰.۶۵°C / ۱۰۰ متر",
+                            text = "$humidityFormatted٪",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.85f)
+                            color = RiskPalette.tint(stats.risks.humidity, isDark)
                         )
                     }
 
@@ -7733,9 +7825,9 @@ fun CurrentWeatherSection(
                     Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
                             text = "وضعیت سطح مسیر",
-                            fontSize = 8.5.sp,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.4f)
+                            color = getTextColor(0.55f)
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         // رنگ همسو با خطر: مسیر یخزده = هشدار (کهربایی/قرمز)؛
@@ -7759,9 +7851,9 @@ fun CurrentWeatherSection(
                     Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                         Text(
                             text = "اشباع هوا (مه)",
-                            fontSize = 8.5.sp,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.4f)
+                            color = getTextColor(0.55f)
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         // اشباع هوا (مه): همآستانه با سنجشگر «فاصله اشباع مه» (۱/۳/۱۰)
@@ -7812,7 +7904,7 @@ fun CurrentWeatherSection(
                     Box(modifier = Modifier.weight(1f)) {
                         val windValFormatted = String.format(java.util.Locale.US, "%.0f", stats.windSpeed80m)
                         AtmosphereGridTile(
-                            icon = Icons.Default.Air,
+                            icon = WeatherMetricIcons.Wind,
                             title = "تندباد خط‌الراس",
                             value = "${PersianDateHelper.formatToPersianDigits(windValFormatted)} ک.م/س",
                             hint = "جهت: ${MountaineeringHelper.getWindDirectionPersian(stats.windDirection80m)}",
@@ -7823,7 +7915,7 @@ fun CurrentWeatherSection(
                     Box(modifier = Modifier.weight(1f)) {
                         val pressureFormatted = String.format(java.util.Locale.US, "%.0f", stats.surfacePressure)
                         AtmosphereGridTile(
-                            icon = Icons.Default.Speed,
+                            icon = WeatherMetricIcons.Pressure,
                             title = "فشار و اکسیژن",
                             value = "${PersianDateHelper.formatToPersianDigits(pressureFormatted)} hPa",
                             hint = "غلظت اکسیژن: ${PersianDateHelper.formatToPersianDigits(stats.oxygenRatio)}٪",
@@ -7842,7 +7934,7 @@ fun CurrentWeatherSection(
                         val chillValAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(stats.windChill)))
                         val chillSign = if (stats.windChill < 0) "-" else ""
                         AtmosphereGridTile(
-                            icon = Icons.Default.SevereCold,
+                            icon = WeatherMetricIcons.WindChill,
                             title = "سوزباد (سرمای حسی)",
                             value = "\u200E$chillSign$chillValAbs°C",
                             hint = "برپایه تندباد خط‌الراس",
@@ -7852,7 +7944,7 @@ fun CurrentWeatherSection(
                     }
                     Box(modifier = Modifier.weight(1f)) {
                         AtmosphereGridTile(
-                            icon = Icons.Default.AcUnit,
+                            icon = WeatherMetricIcons.Frost,
                             title = "تراز صفر درجه",
                             value = "${PersianDateHelper.formatToPersianDigits(stats.freezingLevel)} متر",
                             hint = "ارتفاع فرضی مرز ذوب",
@@ -7870,7 +7962,7 @@ fun CurrentWeatherSection(
                     Box(modifier = Modifier.weight(1f)) {
                         val uvFormatted = if (stats.uvIndex <= 0.0) "۰.۰ UVI" else String.format(java.util.Locale.US, "%.1f UVI", stats.uvIndex)
                         AtmosphereGridTile(
-                            icon = Icons.Default.WbSunny,
+                            icon = WeatherMetricIcons.Sun,
                             title = "شاخص فرابنفش (UV)",
                             value = PersianDateHelper.formatToPersianDigits(uvFormatted),
                             hint = stats.uvHint,
@@ -7881,7 +7973,7 @@ fun CurrentWeatherSection(
                     Box(modifier = Modifier.weight(1f)) {
                         val humFormatted = String.format(java.util.Locale.US, "%.0f", stats.humidity)
                         AtmosphereGridTile(
-                            icon = Icons.Default.WaterDrop,
+                            icon = WeatherMetricIcons.Humidity,
                             title = "رطوبت نسبی جو",
                             value = "${PersianDateHelper.formatToPersianDigits(humFormatted)}٪",
                             hint = "تراکم بخار آب پیرامون قله",
@@ -7898,7 +7990,7 @@ fun CurrentWeatherSection(
                 ) {
                     Box(modifier = Modifier.weight(1f)) {
                         AtmosphereGridTile(
-                            icon = Icons.Default.Air,
+                            icon = WeatherMetricIcons.Gust,
                             title = "تندباد لحظه‌ای",
                             value = "${PersianDateHelper.formatToPersianDigits(stats.windGusts.toInt())} ک.م/س",
                             hint = "حداکثر رخداد در خط‌الراس",
@@ -7917,7 +8009,7 @@ fun CurrentWeatherSection(
                             else -> "عمق دید: ${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", stats.visibility))} متر"
                         }
                         AtmosphereGridTile(
-                            icon = Icons.Default.Cloud,
+                            icon = WeatherMetricIcons.Cloud,
                             title = "پوشش ابر و عمق دید",
                             value = if (stats.cloudCover < 0.0) "نامشخص" else "${PersianDateHelper.formatToPersianDigits(stats.cloudCover.toInt())}٪ پوشش",
                             hint = visHintText,
@@ -7936,7 +8028,7 @@ fun CurrentWeatherSection(
                         val dewValAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(stats.dewPoint)))
                         val dewSign = if (stats.dewPoint < 0) "-" else ""
                         AtmosphereGridTile(
-                            icon = Icons.Default.Thermostat,
+                            icon = WeatherMetricIcons.Temperature,
                             title = "نقطه شبنم تراز",
                             value = "\u200E$dewSign$dewValAbs°C",
                             hint = "تراز مایش سردترین نقطه",
@@ -7946,7 +8038,7 @@ fun CurrentWeatherSection(
                     }
                     Box(modifier = Modifier.weight(1f)) {
                         AtmosphereGridTile(
-                            icon = Icons.Default.Bolt,
+                            icon = WeatherMetricIcons.Thunderstorm,
                             title = "پتانسیل صاعقه (CAPE)",
                             value = "${PersianDateHelper.formatToPersianDigits(stats.cape.toInt())} J/kg",
                             hint = "انرژی ناپایداری توفنده جو",
@@ -7964,7 +8056,7 @@ fun CurrentWeatherSection(
                     Box(modifier = Modifier.weight(1f)) {
                         val snowFormatted = if (stats.snowfall % 1.0 == 0.0) String.format(java.util.Locale.US, "%.0f", stats.snowfall) else String.format(java.util.Locale.US, "%.1f", stats.snowfall)
                         AtmosphereGridTile(
-                            icon = Icons.Default.AcUnit,
+                            icon = WeatherMetricIcons.Snowfall,
                             title = "بارش برف تازه",
                             value = "${PersianDateHelper.formatToPersianDigits(snowFormatted)} سانتی‌متر",
                             hint = "بارش برف تازه سطحی تراز",
@@ -7975,7 +8067,7 @@ fun CurrentWeatherSection(
                     Box(modifier = Modifier.weight(1f)) {
                         val spreadFormatted = String.format(java.util.Locale.US, "%.1f", stats.spread)
                         AtmosphereGridTile(
-                            icon = Icons.Default.FilterDrama,
+                            icon = WeatherMetricIcons.Fog,
                             title = "فاصله اشباع مه",
                             value = "${PersianDateHelper.formatToPersianDigits(spreadFormatted)}°C",
                             hint = "اختلاف دما با نقطه شبنم تراز",
@@ -8196,9 +8288,9 @@ fun PressureStormChart(
     val alertColor = alertTone.tint
 
     val headerBadgeText = when (overallRiskLevel) {
-        RiskLevel.DANGER -> "هشدار طوفان (۱۲س) ⚡"
-        RiskLevel.CAUTION -> "احتیاط صعود (۱۲س) 🌩️"
-        RiskLevel.SAFE -> "جو پایدار (۱۲س) ☀️"
+        RiskLevel.DANGER -> "هشدار طوفان (۱۲س)"
+        RiskLevel.CAUTION -> "احتیاط صعود (۱۲س)"
+        RiskLevel.SAFE -> "جو پایدار (۱۲س)"
     }
 
     var selectedIndex by remember { mutableIntStateOf(0) }
@@ -8558,9 +8650,9 @@ fun PressureStormChart(
             val selectedTone = RiskPalette.tone(selectedLevel, isDark)
 
             val stormRiskBadgeText = when (selectedLevel) {
-                RiskLevel.DANGER -> "خطر طوفان ⚡"
-                RiskLevel.CAUTION -> "احتیاط صعود 🌩️"
-                RiskLevel.SAFE -> "شرایط پایدار ☀️"
+                RiskLevel.DANGER -> "خطر طوفان"
+                RiskLevel.CAUTION -> "احتیاط صعود"
+                RiskLevel.SAFE -> "شرایط پایدار"
             }
             val stormRiskBadgeColor = selectedTone.tint
 
@@ -9779,8 +9871,8 @@ fun MountaineeringStatsSection(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.WbSunny,
-                                contentDescription = "Sunrise",
+                                imageVector = WeatherMetricIcons.Sunrise,
+                                contentDescription = "طلوع آفتاب",
                                 tint = if (isDark) Color(0xFFFFB300) else Color(0xFFD97706),
                                 modifier = Modifier.size(18.dp)
                             )
@@ -9829,8 +9921,8 @@ fun MountaineeringStatsSection(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Schedule,
-                                contentDescription = "Sunset",
+                                imageVector = WeatherMetricIcons.Sunset,
+                                contentDescription = "غروب آفتاب",
                                 tint = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
                                 modifier = Modifier.size(18.dp)
                             )
@@ -10125,7 +10217,7 @@ fun MountaineeringStatsSection(
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Default.Brightness3,
+                        imageVector = WeatherMetricIcons.Moon,
                         contentDescription = null,
                         tint = moonStatusColor,
                         modifier = Modifier.size(16.dp)
@@ -10242,7 +10334,7 @@ fun MountaineeringStatsSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Brightness3,
+                        imageVector = WeatherMetricIcons.Moon,
                         contentDescription = null,
                         tint = if (isDark) Color(0xFF9FA8DA) else Color(0xFF3F51B5),
                         modifier = Modifier.size(13.dp)
@@ -10289,7 +10381,7 @@ fun MountaineeringStatsSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Default.WbSunny,
+                        imageVector = if (isCurrentlyDaylight) WeatherMetricIcons.Sun else WeatherMetricIcons.Moon,
                         contentDescription = null,
                         tint = if (isDark) Color(0xFFFF4081) else Color(0xFFDB2777),
                         modifier = Modifier.size(13.dp)
@@ -10366,9 +10458,11 @@ fun MountaineeringStatsSection(
                                 .background(if (isDark) Color(0xFF3F51B5).copy(alpha = 0.12f) else Color(0xFF3F51B5).copy(alpha = 0.25f)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "🌙",
-                                fontSize = 14.sp
+                            Icon(
+                                imageVector = WeatherMetricIcons.Moon,
+                                contentDescription = "طلوع ماه",
+                                tint = if (isDark) Color(0xFF9FA8DA) else Color(0xFF3F51B5),
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
@@ -10414,9 +10508,11 @@ fun MountaineeringStatsSection(
                                 .background(if (isDark) Color(0xFFE91E63).copy(alpha = 0.12f) else Color(0xFFE91E63).copy(alpha = 0.25f)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "🌌",
-                                fontSize = 14.sp
+                            Icon(
+                                imageVector = WeatherMetricIcons.Moon,
+                                contentDescription = "غروب ماه",
+                                tint = if (isDark) Color(0xFFF48FB1) else Color(0xFFBE185D),
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
@@ -10634,8 +10730,8 @@ fun MountaineeringStatsSection(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.WbSunny,
-                                contentDescription = "Start ascent",
+                                imageVector = WeatherMetricIcons.Sun,
+                                contentDescription = "شروع صعود ایمن",
                                 tint = if (isDark) Color(0xFFFFD54F) else Color(0xFFD97706),
                                 modifier = Modifier.size(18.dp)
                             )
@@ -11637,8 +11733,8 @@ fun GoldenWindowSection(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.WbSunny,
-                                contentDescription = "Golden Window",
+                                imageVector = WeatherMetricIcons.Sun,
+                                contentDescription = "پنجره طلایی صعود ایمن",
                                 tint = getAccentColor(),
                                 modifier = Modifier.size(20.dp)
                             )
@@ -12373,14 +12469,14 @@ fun HourlyForecastSection(
                         ) {
                             item.suddenChangeWarning?.let { warning ->
                                 HourlyAlertBadge(
-                                    icon = Icons.Default.Bolt,
+                                    icon = WeatherMetricIcons.RapidChange,
                                     tint = RiskPalette.tint(RiskLevel.CAUTION, isDark),
                                     contentDescription = warning
                                 )
                             }
                             item.frostbiteWarning?.let { warning ->
                                 HourlyAlertBadge(
-                                    icon = Icons.Default.AcUnit,
+                                    icon = WeatherMetricIcons.WindChill,
                                     tint = RiskPalette.tint(RiskLevel.DANGER, isDark),
                                     contentDescription = warning
                                 )
@@ -12414,7 +12510,7 @@ fun HourlyForecastSection(
                             horizontalArrangement = Arrangement.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Air,
+                                imageVector = WeatherMetricIcons.Wind,
                                 contentDescription = "سرعت باد",
                                 tint = getTextColor(0.5f),
                                 modifier = Modifier.size(10.dp)
@@ -12437,10 +12533,10 @@ fun HourlyForecastSection(
                             horizontalArrangement = Arrangement.Center
                         ) {
                             val isSnowPrecip = WeatherCodeHelper.isSnowOrIcePrecipitation(item.weatherCode, item.tempVal)
-                            val precipTint = when {
-                                item.prob <= 0 -> getTextColor(0.3f)
-                                isSnowPrecip -> if (isDark) Color(0xFF81D4FA) else Color(0xFF0277BD)
-                                else -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0288D1)
+                            val precipTint = if (item.prob <= 0) {
+                                getTextColor(0.3f)
+                            } else {
+                                getPrecipitationAccentColor(active = true, isSnow = isSnowPrecip)
                             }
                             Icon(
                                 imageVector = WeatherCodeHelper.getPrecipitationTypeIcon(item.weatherCode, item.tempVal),
@@ -12612,7 +12708,7 @@ fun HourlyForecastSection(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.AcUnit,
+                                    imageVector = WeatherMetricIcons.WindChill,
                                     contentDescription = null,
                                     tint = frostbiteTone.tint,
                                     modifier = Modifier.size(16.dp)
@@ -12642,7 +12738,7 @@ fun HourlyForecastSection(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Bolt,
+                                    imageVector = WeatherMetricIcons.RapidChange,
                                     contentDescription = null,
                                     tint = suddenTone.tint,
                                     modifier = Modifier.size(16.dp)
@@ -12693,7 +12789,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Thermostat,
+                                        imageVector = WeatherMetricIcons.WindChill,
                                         contentDescription = null,
                                         tint = apparentStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -12742,7 +12838,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Air,
+                                        imageVector = WeatherMetricIcons.Wind,
                                         contentDescription = null,
                                         tint = windStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -12806,7 +12902,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Cloud,
+                                        imageVector = WeatherMetricIcons.Cloud,
                                         contentDescription = null,
                                         tint = cloudsStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -12857,7 +12953,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.AcUnit,
+                                        imageVector = WeatherMetricIcons.Frost,
                                         contentDescription = null,
                                         tint = freezingStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -12985,7 +13081,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.WbSunny,
+                                        imageVector = WeatherMetricIcons.Sun,
                                         contentDescription = null,
                                         tint = uvStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -13044,7 +13140,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Navigation,
+                                        imageVector = WeatherMetricIcons.WindDirection,
                                         contentDescription = null,
                                         tint = windDirStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -13093,7 +13189,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Speed,
+                                        imageVector = WeatherMetricIcons.Pressure,
                                         contentDescription = null,
                                         tint = pressStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -13788,7 +13884,7 @@ fun DailyForecastSection(
                                 ) {
                                     Icon(
                                         imageVector = WeatherCodeHelper.getIcon(item.weatherCode, item.worstHourIsDay),
-                                        contentDescription = "Daily Weather Icon",
+                                        contentDescription = WeatherCodeHelper.getDescription(item.weatherCode, item.worstHourIsDay),
                                         tint = itemTone.tint,
                                         modifier = Modifier.size(16.dp)
                                     )
@@ -13807,11 +13903,7 @@ fun DailyForecastSection(
                                     )
                                     Spacer(modifier = Modifier.height(3.dp))
                                     val probActive = item.precipProbMax > 0
-                                    val probColor = when {
-                                        !probActive -> getTextColor(0.45f)
-                                        item.precipIsSnow -> if (isDark) Color(0xFF81D4FA) else Color(0xFF0277BD)
-                                        else -> if (isDark) Color(0xFF38BDF8) else Color(0xFF0288D1)
-                                    }
+                                    val probColor = getPrecipitationAccentColor(probActive, item.precipIsSnow)
                                     val probType = if (item.precipIsSnow) "برف" else "باران"
                                     Surface(
                                         shape = RoundedCornerShape(100),
@@ -14378,7 +14470,7 @@ fun DailyDetailExpandablePanel(
             ) {
                 DailyMetricBadge(
                     modifier = Modifier.weight(1f).fillMaxHeight(),
-                    icon = Icons.Default.Air,
+                    icon = WeatherMetricIcons.Wind,
                     title = "سرعت و جهت باد قله",
                     value = "${PersianDateHelper.formatToPersianDigits(stats.windSpeedMax.toInt())} ک.م/س",
                     subtitle = "تندباد: ${PersianDateHelper.formatToPersianDigits(stats.windGustsMax.toInt())} | جهت: ${stats.windDirStr}",
@@ -14409,7 +14501,7 @@ fun DailyDetailExpandablePanel(
             ) {
                 DailyMetricBadge(
                     modifier = Modifier.weight(1f).fillMaxHeight(),
-                    icon = Icons.Default.Umbrella,
+                    icon = WeatherMetricIcons.Rain,
                     title = "ارتفاع بارش مایع (باران)",
                     value = "$precipPersian میلی‌متر",
                     subtitle = if (isFreezingRain) {
@@ -14427,7 +14519,7 @@ fun DailyDetailExpandablePanel(
                 )
                 DailyMetricBadge(
                     modifier = Modifier.weight(1f).fillMaxHeight(),
-                    icon = Icons.Default.SevereCold,
+                    icon = WeatherMetricIcons.WindChill,
                     title = "سرمای حسی قله (سوزباد)",
                     value = "$appMinP° الی $appMaxP°",
                     subtitle = "سرمای موثر ناشی از سرعت باد",
@@ -14445,7 +14537,7 @@ fun DailyDetailExpandablePanel(
             ) {
                 DailyMetricBadge(
                     modifier = Modifier.weight(1f).fillMaxHeight(),
-                    icon = Icons.Default.WbSunny,
+                    icon = WeatherMetricIcons.Sun,
                     title = "شدت فرابنفش تراز نهایی",
                     value = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.uvMax))} UVI",
                     subtitle = when {
@@ -14462,7 +14554,7 @@ fun DailyDetailExpandablePanel(
                 )
                 DailyMetricBadge(
                     modifier = Modifier.weight(1f).fillMaxHeight(),
-                    icon = Icons.Default.AcUnit,
+                    icon = WeatherMetricIcons.Snowfall,
                     title = "انباشت برف تازه قله",
                     value = "$snowPersian سانتی‌متر",
                     subtitle = when (snowLevel) {
@@ -14650,7 +14742,7 @@ fun SunlightWindowPanel(
             // هدر: عنوان + برچسب بازه نور
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Default.WbSunny,
+                    imageVector = WeatherMetricIcons.Sun,
                     contentDescription = null,
                     tint = iconTint,
                     modifier = Modifier.size(14.dp)
@@ -14719,7 +14811,7 @@ fun SunlightWindowPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = Icons.Default.WbSunny,
+                    imageVector = WeatherMetricIcons.Sun,
                     contentDescription = null,
                     tint = iconTint,
                     modifier = Modifier.size(13.dp)
@@ -14960,7 +15052,7 @@ fun MoonAtmospherePanel(
             // هدر: عنوان + برچسب کاربرد
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Default.NightsStay,
+                    imageVector = WeatherMetricIcons.Moon,
                     contentDescription = null,
                     tint = tint,
                     modifier = Modifier.size(14.dp)
@@ -15059,7 +15151,7 @@ fun MoonAtmospherePanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = Icons.Default.NightsStay,
+                    imageVector = WeatherMetricIcons.Moon,
                     contentDescription = null,
                     tint = tint,
                     modifier = Modifier.size(13.dp)

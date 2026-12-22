@@ -42,6 +42,7 @@ import com.example.ui.risk.RiskPalette
 import com.example.ui.theme.Vazirmatn
 import com.example.ui.theme.isDark
 import com.example.ui.util.PersianDateHelper
+import com.example.ui.util.WeatherMetricIcons
 import android.content.Intent
 import android.net.Uri
 import com.example.ui.weather.ActivationUiState
@@ -1226,23 +1227,23 @@ fun SettingsScreen(
                                 subtitle = "دما، باد و اکسیژن هر تراز از کمپ تا قله",
                                 badge = "مخصوص کوهنوردی 🏔️",
                                 detail = "به‌جای یک هواشناسی کلی برای کل قله، وضعیت هوا را تراز به تراز از کمپ اصلی تا کاسه قله می‌بینید: دما، باد تصحیح‌شده با ارتفاع، اکسیژن مؤثر و ریسک یخبندان هر تراز جداگانه محاسبه و رنگ‌بندی ایمنی می‌شود.",
-                                icon = Icons.Default.Cloud,
+                                icon = WeatherMetricIcons.Cloud,
                                 color = Color(0xFF0284C7)
                             ),
                             FeatureItem(
                                 title = "رادار ریسک صعود",
                                 subtitle = "هشدار لحظه‌ای صاعقه، بوران و ریزش فشار",
-                                badge = "پایش آنی ⚡",
+                                badge = "پایش آنی",
                                 detail = "به‌همراه پیش‌بینی ۱۵ دقیقه‌ای، رادار ۲۴ ساعت آینده را برای صاعقه (CAPE بالا)، بوران و کاهش دید، و دمای محسوس خطرناک اسکن می‌کند و بازه‌های مخاطره‌آمیز را مشخص می‌کند تا زمان خروج از خط‌الرأس را دقیق برنامه‌ریزی کنید.",
-                                icon = Icons.Default.Warning,
+                                icon = WeatherMetricIcons.Nowcast,
                                 color = Color(0xFFDC2626)
                             ),
                             FeatureItem(
                                 title = "خورشید و ماه قله",
                                 subtitle = "طلوع و غروب خورشید و ماه برای محل صعود شما",
-                                badge = "برنامه‌ریزی زمان ☀️",
+                                badge = "برنامه‌ریزی زمان",
                                 detail = "زمان دقیق طلوع و غروب خورشید و ماه‌طلوع و ماه‌غرب برای موقعیت و ارتفاع قله محاسبه می‌شود تا پنجره صعود خود را با نور روز و کمترین نور ماه هماهنگ کنید.",
-                                icon = Icons.Default.WbSunny,
+                                icon = WeatherMetricIcons.Sun,
                                 color = Color(0xFFD97706)
                             ),
                             FeatureItem(
@@ -1280,7 +1281,7 @@ fun SettingsScreen(
                             FeatureItem(
                                 title = "نمایش خوانا روز و شب",
                                 subtitle = "تم روشن و تاریک با کنتراست بالا برای استفاده در کوه",
-                                badge = "قابل اطمینان در نور شدید ❄️",
+                                badge = "قابل اطمینان در نور شدید",
                                 detail = "رنگ‌بندی با کنتراست بالا برای خواندن سریع زیر نور مستقیم خورشید و برف، تم تاریک برای صعود شبانه بدون خیرگی، و دکمه‌های بزرگ برای استفاده با دستکش.",
                                 icon = Icons.Default.DarkMode,
                                 color = Color(0xFF2563EB)

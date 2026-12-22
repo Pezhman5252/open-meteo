@@ -563,9 +563,9 @@ object MountaineeringHelper {
         when {
             wetBulbAtStep < -1.0 -> {
                 finalWeatherCode = when (finalWeatherCode) {
-                    61, 80 -> 71
-                    63, 81 -> 73
-                    65, 82 -> 75
+                    51, 61, 80 -> 71
+                    53, 63, 81 -> 73
+                    55, 65, 82 -> 75
                     else -> finalWeatherCode
                 }
             }
@@ -2210,9 +2210,9 @@ object MountaineeringHelper {
             val peakWindGust = max(gustNow, gustNext)
             
             val instantaneousWindLabel = if (peakWindGust >= 35.0) {
-                "🚨 ${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س (تندباد)"
+                "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س (تندباد)"
             } else if (peakWindGust >= 20.0) {
-                "💨 ${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
+                "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
             } else {
                 "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س (ملایم)"
             }
@@ -2362,7 +2362,7 @@ object MountaineeringHelper {
                 val peakWindGust = gustNow
                 
                 val instantaneousWindLabel = if (peakWindGust >= 35.0) {
-                    "🚨 تندباد ساعتی: ${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
+                    "تندباد ساعتی: ${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
                 } else {
                     "پایدار (${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س)"
                 }
