@@ -14,13 +14,17 @@ const MAX_DURATION_DAYS    = 3650; // حداکثر مدت اعتبار (10 سا�
 const LOCK_TTL             = 120;  // TTL قفل پردازش (ثانیه)
 const LOCK_PREFIX          = "__lock:"; // پیشوند کلیدهای قفل (برای فیلتر در list)
 
-// Rate-limit config (per IP, per endpoint, 5-minute window)
-const RL_TTL               = 300;
-const LOGIN_RL_LIMIT       = 5;   // /api/login
-const VERIFY_RL_LIMIT      = 5;   // /api/verify
-const CHECK_RL_LIMIT       = 10;  // /api/check-code, /api/check-subscription
-const TICKET_RL_LIMIT      = 3;   // /api/tickets POST (public, anti-spam)
-const TICKET_GET_RL_LIMIT  = 20;  // /api/tickets/<id> GET (public, per-IP tracking)
+// Rate-limit config (per IP, per endpoint, 5-minute window).
+// CGNAT در شبکه‌های موبایل ایران یعنی صدها کاربر می‌توانند یک IP مشترک داشته باشند؛
+// آستانه‌های خواندنی (check-subscription / ticket GET) باید سخاوتمندانه‌تر باشند
+// تا کاربران واقعی پشت CGNAT با 429 مسدود نشوند.
+const RL_TTL                 = 300;
+const LOGIN_RL_LIMIT         = 5;    // /api/login (admin)
+const VERIFY_RL_LIMIT        = 20;   // /api/verify
+const CHECK_CODE_RL_LIMIT    = 30;   // /api/check-code
+const CHECK_SUBSCRIPTION_RL_LIMIT = 120; // /api/check-subscription
+const TICKET_RL_LIMIT        = 10;   // /api/tickets POST (public, anti-spam)
+const TICKET_GET_RL_LIMIT    = 60;   // /api/tickets/<id> GET (public, per-IP tracking)
 const TICKET_KEY_PREFIX    = "t:"; // پیشوند کلیدهای تیکت در KV
 const TICKET_MAX_DESC      = 500;  // حداکثر طول توضیحات
 const TICKET_MAX_SUBJECT   = 50;
@@ -45,6 +49,13 @@ function timingSafeEqual(a, b) {
     result |= aByte ^ bByte;
   }
   return result === 0;
+}
+
+// Helper: parse pagination limit safely (always 1..max)
+function parseListLimit(raw, fallback, max = MAX_LIST_ITEMS) {
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(n, max));
 }
 
 // Helper: random hex string
@@ -93,7 +104,10 @@ export default {
     const url  = new URL(request.url);
     const path = url.pathname;
 
-    const SESSION_TTL     = parseInt(env.SESSION_TTL, 10) || DEFAULT_SESSION_TTL;
+    const parsedSessionTtl = parseInt(env.SESSION_TTL, 10);
+    const SESSION_TTL     = Number.isFinite(parsedSessionTtl)
+      ? Math.max(60, parsedSessionTtl)
+      : DEFAULT_SESSION_TTL;
     const COOKIE_NAME     = env.COOKIE_NAME || DEFAULT_COOKIE_NAME;
 
     // ---------- CORS preflight ----------
@@ -103,14 +117,20 @@ export default {
 
     try {
       // ---------- Public API ----------
-      if (path === "/api/verify" && request.method === "POST") {
-        return await verifyCode(request, env, allowedOrigins);
+      if (path === "/api/verify") {
+        return request.method === "POST"
+          ? await verifyCode(request, env, allowedOrigins)
+          : methodError(request, allowedOrigins, "POST, OPTIONS");
       }
-      if (path === "/api/check-subscription" && request.method === "POST") {
-        return await checkSubscription(request, env, allowedOrigins);
+      if (path === "/api/check-subscription") {
+        return request.method === "POST"
+          ? await checkSubscription(request, env, allowedOrigins)
+          : methodError(request, allowedOrigins, "POST, OPTIONS");
       }
-      if (path === "/api/check-code" && request.method === "POST") {
-        return await checkCode(request, env, allowedOrigins);
+      if (path === "/api/check-code") {
+        return request.method === "POST"
+          ? await checkCode(request, env, allowedOrigins)
+          : methodError(request, allowedOrigins, "POST, OPTIONS");
       }
       // Public ticket submission (anti-spam rate-limited per IP).
       if (path === "/api/tickets" && request.method === "POST") {
@@ -125,7 +145,9 @@ export default {
 
       // ---------- Admin API (protected) ----------
       if (path.startsWith("/api/")) {
-        if (path !== "/api/login" && !(await isAdmin(request, env, COOKIE_NAME))) {
+        // login is public; logout must also work when the session already expired
+        // so the browser can always clear a stale cookie and the UI can sign out.
+        if (path !== "/api/login" && path !== "/api/logout" && !(await isAdmin(request, env, COOKIE_NAME))) {
           return json({ error: "Unauthorized" }, 401, {}, request, allowedOrigins);
         }
         return await handleAdminAPI(request, env, path, allowedOrigins, SESSION_TTL, COOKIE_NAME);
@@ -133,7 +155,10 @@ export default {
 
       // ---------- Admin UI ----------
       if (path === "/" || path === "/admin" || path === "/login") {
-        return new Response(getAdminHTML(), {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return methodError(request, allowedOrigins, "GET, HEAD, OPTIONS");
+        }
+        return new Response(request.method === "HEAD" ? null : getAdminHTML(), {
           headers: {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -145,7 +170,7 @@ export default {
         });
       }
 
-      return new Response("Not Found", { status: 404 });
+      return json({ error: "Not Found" }, 404, {}, request, allowedOrigins);
     } catch (err) {
       console.error("Worker error:", err);
       return json({ error: "خطای داخلی سرور" }, 500, {}, request, allowedOrigins);
@@ -159,14 +184,14 @@ export default {
 async function handleAdminAPI(request, env, path, allowedOrigins, SESSION_TTL, COOKIE_NAME) {
   const method = request.method;
 
-  if (path === "/api/login")  return method === "POST" ? handleLogin(request, env, allowedOrigins, SESSION_TTL, COOKIE_NAME) : methodError(request, allowedOrigins);
-  if (path === "/api/logout") return method === "POST" ? handleLogout(request, env, allowedOrigins, COOKIE_NAME) : methodError(request, allowedOrigins);
+  if (path === "/api/login")  return method === "POST" ? handleLogin(request, env, allowedOrigins, SESSION_TTL, COOKIE_NAME) : methodError(request, allowedOrigins, "POST, OPTIONS");
+  if (path === "/api/logout") return method === "POST" ? handleLogout(request, env, allowedOrigins, COOKIE_NAME) : methodError(request, allowedOrigins, "POST, OPTIONS");
 
   // Codes CRUD
   if (path === "/api/codes") {
     if (method === "GET")  return listCodes(request, env, allowedOrigins);
     if (method === "POST") return createCode(request, env, allowedOrigins);
-    return methodError(request, allowedOrigins);
+    return methodError(request, allowedOrigins, "GET, POST, OPTIONS");
   }
   const codeMatch = path.match(/^\/api\/codes\/([^/]+)$/);
   if (codeMatch) {
@@ -174,35 +199,37 @@ async function handleAdminAPI(request, env, path, allowedOrigins, SESSION_TTL, C
     if (!code) return json({ error: "کد نامعتبر" }, 400, {}, request, allowedOrigins);
     if (method === "PUT")    return updateCode(request, env, code, allowedOrigins);
     if (method === "DELETE") return deleteCode(request, env, code, allowedOrigins);
-    return methodError(request, allowedOrigins);
+    return methodError(request, allowedOrigins, "PUT, DELETE, OPTIONS");
   }
 
   // Subscriptions management
   if (path === "/api/subscriptions") {
     if (method === "GET") return listSubscriptions(request, env, allowedOrigins);
-    return methodError(request, allowedOrigins);
+    return methodError(request, allowedOrigins, "GET, OPTIONS");
   }
   const subMatch = path.match(/^\/api\/subscriptions\/([^/]+)$/);
   if (subMatch) {
     const subId = safeDecode(subMatch[1]);
-    if (!subId || subId.length > 128) {
+    if (!isValidSubscriptionId(subId)) {
       return json({ error: "شناسه اشتراک نامعتبر" }, 400, {}, request, allowedOrigins);
     }
     if (method === "GET")    return getSubscription(request, env, subId, allowedOrigins);
     if (method === "PUT")    return updateSubscription(request, env, subId, allowedOrigins);
     if (method === "DELETE") return deleteSubscription(request, env, subId, allowedOrigins);
-    return methodError(request, allowedOrigins);
+    return methodError(request, allowedOrigins, "GET, PUT, DELETE, OPTIONS");
   }
 
   // Legacy deactivate endpoint
-  if (path === "/api/subscription" && method === "DELETE") {
-    return deactivateSubscription(request, env, allowedOrigins);
+  if (path === "/api/subscription") {
+    return method === "DELETE"
+      ? deactivateSubscription(request, env, allowedOrigins)
+      : methodError(request, allowedOrigins, "DELETE, OPTIONS");
   }
 
   // ---------- Tickets (admin) ----------
   if (path === "/api/tickets") {
     if (method === "GET") return listTickets(request, env, allowedOrigins);
-    return methodError(request, allowedOrigins);
+    return methodError(request, allowedOrigins, "GET, POST, OPTIONS");
   }
   const ticketMatch = path.match(/^\/api\/tickets\/([^/]+)$/);
   if (ticketMatch) {
@@ -212,7 +239,7 @@ async function handleAdminAPI(request, env, path, allowedOrigins, SESSION_TTL, C
     }
     if (method === "PUT") return updateTicket(request, env, ticketId, allowedOrigins);
     if (method === "DELETE") return deleteTicket(request, env, ticketId, allowedOrigins);
-    return methodError(request, allowedOrigins);
+    return methodError(request, allowedOrigins, "GET, PUT, DELETE, OPTIONS");
   }
 
   return json({ error: "مسیر API نامعتبر" }, 404, {}, request, allowedOrigins);
@@ -236,7 +263,7 @@ async function checkCode(request, env, allowedOrigins) {
   const ip      = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
   const rateKey = `check-code:${ip}`;
 
-  if (await isRateLimited(env, rateKey, CHECK_RL_LIMIT)) {
+  if (await isRateLimited(env, rateKey, CHECK_CODE_RL_LIMIT)) {
     return json({ error: "درخواست بیش از حد، بعداً تلاش کنید" }, 429, {}, request, allowedOrigins);
   }
 
@@ -328,8 +355,8 @@ async function verifyCode(request, env, allowedOrigins) {
     }
 
     const now = new Date();
-    if (data.used)    return json({ error: "این کد قبلاً استفاده شده" }, 400, {}, request, allowedOrigins);
-    if (!data.active) return json({ error: "این کد غیرفعال است" }, 400, {}, request, allowedOrigins);
+    if (data.used === true)    return json({ error: "این کد قبلاً استفاده شده" }, 400, {}, request, allowedOrigins);
+    if (data.active === false) return json({ error: "این کد غیرفعال است" }, 400, {}, request, allowedOrigins);
     if (data.expires_at && new Date(data.expires_at) <= now) {
       return json({ error: "کد منقضی شده" }, 400, {}, request, allowedOrigins);
     }
@@ -341,19 +368,26 @@ async function verifyCode(request, env, allowedOrigins) {
     subscriptionExpiry.setUTCDate(subscriptionExpiry.getUTCDate() + durationDays);
     subscriptionExpiry.setUTCHours(23, 59, 59, 999);
 
-    // علامت‌گذاری کد به‌عنوان مصرف‌شده
-    // قفل تضمین می‌کند که هیچ request موازی نمی‌تواند این خط را رد کند
-    data.used         = true;
-    data.last_used_at = now.toISOString();
-    await env.CODES.put(formatted, JSON.stringify(data));
-
     const subscriptionId = (crypto.randomUUID && crypto.randomUUID()) || randomHex(16);
+
+    // ابتدا اشتراک ساخته می‌شود و سپس کد مصرف‌شده علامت می‌خورد:
+    // اگر ذخیره‌ی اشتراک شکست بخورد، کد دست‌نخورده می‌ماند؛ و اگر ثبت مصرف کد
+    // شکست بخورد، اشتراک ساخته‌شده حذف می‌شود تا کد و اشتراک ناهماهنگ نشوند.
     await env.SUBSCRIPTIONS.put(subscriptionId, JSON.stringify({
       active:     true,
       expires_at: subscriptionExpiry.toISOString(),
       created_at: now.toISOString(),
       code:       formatted,
     }));
+
+    try {
+      data.used         = true;
+      data.last_used_at = now.toISOString();
+      await env.CODES.put(formatted, JSON.stringify(data));
+    } catch (persistErr) {
+      try { await env.SUBSCRIPTIONS.delete(subscriptionId); } catch { /* ignore */ }
+      throw persistErr;
+    }
 
     return json({
       success:         true,
@@ -378,7 +412,7 @@ async function checkSubscription(request, env, allowedOrigins) {
   const ip      = request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown";
   const rateKey = `check-sub:${ip}`;
 
-  if (await isRateLimited(env, rateKey, CHECK_RL_LIMIT)) {
+  if (await isRateLimited(env, rateKey, CHECK_SUBSCRIPTION_RL_LIMIT)) {
     return json({ error: "درخواست بیش از حد، بعداً تلاش کنید" }, 429, {}, request, allowedOrigins);
   }
 
@@ -388,6 +422,9 @@ async function checkSubscription(request, env, allowedOrigins) {
   }
   const subId = (body && typeof body.subscription_id === "string") ? body.subscription_id.trim() : "";
   if (!subId) return json({ error: "شناسه اشتراک الزامی است" }, 400, {}, request, allowedOrigins);
+  if (!isValidSubscriptionId(subId)) {
+    return json({ error: "شناسه اشتراک نامعتبر" }, 400, {}, request, allowedOrigins);
+  }
 
   const raw = await env.SUBSCRIPTIONS.get(subId);
   if (!raw) return json({ error: "اشتراک یافت نشد" }, 404, {}, request, allowedOrigins);
@@ -412,7 +449,7 @@ async function checkSubscription(request, env, allowedOrigins) {
 // -------------------------------------------------------------
 async function listCodes(request, env, allowedOrigins) {
   const url    = new URL(request.url);
-  const limit  = Math.min(parseInt(url.searchParams.get("limit") || "20", 10) || 20, MAX_LIST_ITEMS);
+  const limit  = parseListLimit(url.searchParams.get("limit"), 20);
   const cursor = url.searchParams.get("cursor") || undefined;
   const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
   const search = (url.searchParams.get("search") || "").trim();
@@ -462,30 +499,40 @@ async function listCodes(request, env, allowedOrigins) {
   }
 
   // حالت عادی با cursor (بدون جستجو)
-  const items     = [];
-  const listResult = await env.CODES.list({ limit, cursor });
-  for (const key of listResult.keys) {
-    if (key.name.startsWith(LOCK_PREFIX)) continue; // فیلتر کلیدهای قفل
-    const raw = await env.CODES.get(key.name);
-    if (!raw) continue;
-    try {
-      const d = JSON.parse(raw);
-      items.push({
-        code:          key.name,
-        used:          d.used === true,
-        active:        d.active !== false,
-        created_at:    d.created_at || null,
-        expires_at:    d.expires_at || null,
-        last_used_at:  d.last_used_at || null,
-        duration_days: d.duration_days || null,
-      });
-    } catch { /* skip corrupt */ }
-  }
+  // کلیدهای قفل موقت نباید سهمیه‌ی صفحه را کم کنند؛ در صورت برخورد با قفل،
+  // صفحه‌ی بعدی KV تا پر شدن limit ادامه داده می‌شود.
+  const items = [];
+  let listCursor = cursor || undefined;
+  let nextCursor = null;
+  do {
+    const remaining = limit - items.length;
+    if (remaining <= 0) break;
+    const listResult = await env.CODES.list({ limit: remaining, cursor: listCursor });
+    for (const key of listResult.keys) {
+      if (key.name.startsWith(LOCK_PREFIX)) continue; // فیلتر کلیدهای قفل
+      const raw = await env.CODES.get(key.name);
+      if (!raw) continue;
+      try {
+        const d = JSON.parse(raw);
+        items.push({
+          code:          key.name,
+          used:          d.used === true,
+          active:        d.active !== false,
+          created_at:    d.created_at || null,
+          expires_at:    d.expires_at || null,
+          last_used_at:  d.last_used_at || null,
+          duration_days: d.duration_days || null,
+        });
+      } catch { /* skip corrupt */ }
+    }
+    listCursor = listResult.cursor;
+    nextCursor = listResult.cursor || null;
+  } while (listCursor && items.length < limit);
 
   return json({
     items:     items,
-    cursor:    listResult.cursor || null,
-    has_more:  !!listResult.cursor,
+    cursor:    nextCursor,
+    has_more:  !!nextCursor,
     is_search: false
   }, 200, {}, request, allowedOrigins);
 }
@@ -495,7 +542,7 @@ async function listCodes(request, env, allowedOrigins) {
 // -------------------------------------------------------------
 async function listSubscriptions(request, env, allowedOrigins) {
   const url    = new URL(request.url);
-  const limit  = Math.min(parseInt(url.searchParams.get("limit") || "20", 10) || 20, MAX_LIST_ITEMS);
+  const limit  = parseListLimit(url.searchParams.get("limit"), 20);
   const cursor = url.searchParams.get("cursor") || undefined;
   const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
   const search = (url.searchParams.get("search") || "").trim();
@@ -655,6 +702,9 @@ async function deactivateSubscription(request, env, allowedOrigins) {
   }
   const subId = (body && typeof body.subscription_id === "string") ? body.subscription_id.trim() : "";
   if (!subId) return json({ error: "شناسه اشتراک الزامی است" }, 400, {}, request, allowedOrigins);
+  if (!isValidSubscriptionId(subId)) {
+    return json({ error: "شناسه اشتراک نامعتبر" }, 400, {}, request, allowedOrigins);
+  }
 
   const raw = await env.SUBSCRIPTIONS.get(subId);
   if (!raw) return json({ error: "اشتراک یافت نشد" }, 404, {}, request, allowedOrigins);
@@ -831,7 +881,7 @@ async function listTickets(request, env, allowedOrigins) {
   }
   const url   = new URL(request.url);
   const status = (url.searchParams.get("status") || "").trim();
-  const limit = Math.min(parseInt(url.searchParams.get("limit") || String(MAX_LIST_ITEMS), 10) || MAX_LIST_ITEMS, MAX_LIST_ITEMS);
+  const limit = parseListLimit(url.searchParams.get("limit"), MAX_LIST_ITEMS);
 
   const items = [];
   let cursor;
@@ -971,7 +1021,7 @@ async function handleLogin(request, env, allowedOrigins, SESSION_TTL, COOKIE_NAM
 
 async function handleLogout(request, env, allowedOrigins, COOKIE_NAME) {
   const sessionId = getSessionId(request, COOKIE_NAME);
-  if (sessionId && env.SESSIONS) {
+  if (sessionId && isValidSessionId(sessionId) && env.SESSIONS) {
     try { await env.SESSIONS.delete(sessionId); } catch { /* ignore */ }
   }
   const isSecure = isSecureRequest(request);
@@ -981,7 +1031,7 @@ async function handleLogout(request, env, allowedOrigins, COOKIE_NAME) {
 
 async function isAdmin(request, env, COOKIE_NAME) {
   const id = getSessionId(request, COOKIE_NAME);
-  if (!id || !env.SESSIONS) return false;
+  if (!id || !isValidSessionId(id) || !env.SESSIONS) return false;
   try {
     return (await env.SESSIONS.get(id)) !== null;
   } catch {
@@ -1022,9 +1072,17 @@ async function createCode(request, env, allowedOrigins) {
     duration_days = days;
   }
 
+  let active = true;
+  if (body.active !== undefined && body.active !== null) {
+    if (typeof body.active !== "boolean") {
+      return json({ error: "مقدار active باید true یا false باشد" }, 400, {}, request, allowedOrigins);
+    }
+    active = body.active;
+  }
+
   const codeData = {
     used:           false,
-    active:         body.active === false ? false : true,
+    active:         active,
     created_at:     new Date().toISOString(),
     expires_at:     expires_at,
     last_used_at:   null,
@@ -1164,7 +1222,7 @@ function cookieHeader(value, maxAge, secure, COOKIE_NAME) {
     `${COOKIE_NAME}=${encodeURIComponent(value)}`,
     "Path=/", "HttpOnly", "SameSite=Strict", `Max-Age=${maxAge}`
   ];
-  if (secure && maxAge > 0) parts.push("Secure");
+  if (secure) parts.push("Secure");
   return parts.join("; ");
 }
 
@@ -1179,6 +1237,17 @@ function validateDate(input) {
 function safeDecode(s) {
   if (typeof s !== "string") return null;
   try { return decodeURIComponent(s); } catch { return null; }
+}
+
+// شناسه‌های اشتراک تولیدی Worker همیشه UUID یا hex هستند؛ محدودکردن به ASCII
+// از خطای KV (کلید بیش از ۵۱۲ بایت) و ۵۰۰ در check-subscription جلوگیری می‌کند.
+function isValidSubscriptionId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+}
+
+// session id تولیدی handleLogin: ۳۲ بایت تصادفی به شکل ۶۴ کاراکتر hex
+function isValidSessionId(id) {
+  return typeof id === "string" && /^[a-f0-9]{64}$/.test(id);
 }
 
 function isSecureRequest(request) {
@@ -1203,9 +1272,6 @@ function corsHeaders(request, allowedOrigins) {
     } else if (allowedOrigins.includes("*")) {
       allowOrigin = origin;
       allowCredentials = false;
-    } else {
-      allowOrigin = null;
-      allowCredentials = false;
     }
   } else {
     allowOrigin = "*";
@@ -1224,8 +1290,6 @@ function corsHeaders(request, allowedOrigins) {
     if (allowCredentials && allowOrigin !== "*") {
       headers["Access-Control-Allow-Credentials"] = "true";
     }
-  } else {
-    headers["Access-Control-Allow-Origin"] = "null";
   }
 
   return headers;
@@ -1234,6 +1298,7 @@ function corsHeaders(request, allowedOrigins) {
 function json(data, status = 200, extra = {}, request = null, allowedOrigins = []) {
   const headers = {
     "Content-Type":           "application/json; charset=utf-8",
+    "Cache-Control":          "no-store",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options":        "DENY",
     ...extra
@@ -1246,8 +1311,9 @@ function json(data, status = 200, extra = {}, request = null, allowedOrigins = [
   return new Response(JSON.stringify(data), { status, headers });
 }
 
-function methodError(request, allowedOrigins) {
-  return json({ error: "متد نامعتبر" }, 405, {}, request, allowedOrigins);
+function methodError(request, allowedOrigins, allow = "") {
+  const extra = allow ? { "Allow": allow } : {};
+  return json({ error: "متد نامعتبر" }, 405, extra, request, allowedOrigins);
 }
 
 // =============================================================
@@ -1913,7 +1979,7 @@ function getAdminHTML() {
             </svg>
           </div>
           <div>
-            <div class="stat-label">کل کدها</div>
+            <div class="stat-label">کل کدها (فهرست فعلی)</div>
             <div class="stat-value" x-text="toPersianDigits(stats.total)"></div>
           </div>
         </div>
@@ -1924,7 +1990,7 @@ function getAdminHTML() {
             </svg>
           </div>
           <div>
-            <div class="stat-label">کدهای فعال</div>
+            <div class="stat-label">کدهای فعال (فهرست فعلی)</div>
             <div class="stat-value" x-text="toPersianDigits(stats.activeCodes)"></div>
           </div>
         </div>
@@ -1935,7 +2001,7 @@ function getAdminHTML() {
             </svg>
           </div>
           <div>
-            <div class="stat-label">اشتراک‌های فعال</div>
+            <div class="stat-label">اشتراک‌های فعال (فهرست فعلی)</div>
             <div class="stat-value" x-text="toPersianDigits(stats.activeSubscriptions)"></div>
           </div>
         </div>
@@ -1946,7 +2012,7 @@ function getAdminHTML() {
             </svg>
           </div>
           <div>
-            <div class="stat-label">کل اشتراک‌ها</div>
+            <div class="stat-label">کل اشتراک‌ها (فهرست فعلی)</div>
             <div class="stat-value" x-text="toPersianDigits(stats.totalSubscriptions)"></div>
           </div>
         </div>
@@ -3249,12 +3315,19 @@ function getAdminHTML() {
         this.loggedIn = false;
         this.codes = [];
         this.subscriptions = [];
+        this.tickets = [];
+        this.ticketDetailId = null;
+        this.ticketReplyDraft = '';
+        this.ticketUnavailable = false;
+        this.ticketLoading = false;
         this.lastCreated = '';
         this.password = '';
+        this.loginError = '';
         this.paginationCursor = null;
         this.hasMore = false;
         this.subPaginationCursor = null;
         this.subHasMore = false;
+        this.stats = { total: 0, activeCodes: 0, activeSubscriptions: 0, totalSubscriptions: 0 };
         this.showToast('با موفقیت خارج شدید', 'success');
       },
 

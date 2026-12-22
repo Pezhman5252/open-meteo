@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.MountainEntity
+import com.example.data.remote.ApiConfig
 import com.example.data.remote.OpenMeteoApiException
 import com.example.data.remote.WeatherResponse
 import com.example.data.repository.MountainRepository
@@ -66,7 +67,7 @@ class WeatherViewModel(
         buttonText = "ارتقاء به اشتراک طلایی از کافه‌بازار"
     )
 
-    // قیمت‌های آفلاین: بازتاب قیمت‌های فعلی ورکر ir-mountain-weather-billing.
+    // قیمت‌های آفلاین: بازتاب قیمت‌های فعلی ورکر ir-mountain-weather-billing-v2.
     // منبع اصلی و زنده قیمت همیشه /api/billing/plans است (بدون آپدیت اپ تغییر می‌کند)؛
     // این مقادیر فقط برای اولین اجرا/آفلاین هستند و باید هنگام تغییر قیمت در ورکر به‌روز شوند.
     private val defaultPlans = mapOf(
@@ -90,7 +91,7 @@ class WeatherViewModel(
             discountBadge = "۱۰٪ تخفیف",
             badgeType = "red",
             originalPriceText = "۵۳۰،۰۰۰ ت",
-            isPopular = true
+            isPopular = false
         ),
         "annual" to SubscriptionPlanConfig(
             productId = "annual_gold_sub",
@@ -527,9 +528,9 @@ class WeatherViewModel(
 
     companion object {
         // URL پیشفرض همگامسازی اطلس = ورکر mountain-api (دیتابیس قلل)؛
-        // mountain-weather-api پروکسی Open-Meteo است و پاسخ / آن شکل MountainSyncResponse ندارد.
-        const val PRODUCTION_WORKER_URL = "https://mountain-api.iranmountainweather.ir/"
-        const val BILLING_WORKER_URL = "https://ir-mountain-weather-billing.iranmountainweather.ir/"
+        // mountain-weather-api-v2 پروکسی Open-Meteo است و پاسخ / آن شکل MountainSyncResponse ندارد.
+        const val PRODUCTION_WORKER_URL = ApiConfig.ATLAS_SYNC_URL
+        const val BILLING_WORKER_URL = ApiConfig.BILLING_BASE_URL
         // «پاسخ جدید از پشتیبانی» — حداقل فاصله‌ی زمانی بین دو چک بی‌صدا
         // (throttling). فقط وقتی تیکتِ arm‌شده‌ی فعال وجود دارد و اپ foreground
         // است اجرا می‌شود؛ بعد از دیده‌شدن پاسخ، درخواست صفر می‌شود.
@@ -540,7 +541,7 @@ class WeatherViewModel(
         context.getSharedPreferences("mountain_sync_prefs", android.content.Context.MODE_PRIVATE)
 
     fun getSyncUrl(context: android.content.Context): String {
-        return getPrefs(context).getString("sync_url", PRODUCTION_WORKER_URL) ?: PRODUCTION_WORKER_URL
+        return ApiConfig.resolveAtlasSyncUrl(getPrefs(context).getString("sync_url", null))
     }
 
     fun setSyncUrl(context: android.content.Context, url: String) {
@@ -548,7 +549,7 @@ class WeatherViewModel(
     }
 
     fun getBillingUrl(context: android.content.Context): String {
-        return getPrefs(context).getString("billing_url", BILLING_WORKER_URL) ?: BILLING_WORKER_URL
+        return ApiConfig.resolveBillingUrl(getPrefs(context).getString("billing_url", null))
     }
 
     fun setBillingUrl(context: android.content.Context, url: String) {
@@ -1266,7 +1267,7 @@ class WeatherViewModel(
 
         viewModelScope.launch {
             try {
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/verify"
+                val url = ApiConfig.activationUrl("api/verify")
                 val moshi = Moshi.Builder()
                     .add(KotlinJsonAdapterFactory())
                     .build()
@@ -1380,7 +1381,7 @@ class WeatherViewModel(
         _ticketUiState.value = TicketUiState.Loading
         viewModelScope.launch {
             try {
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/tickets"
+                val url = ApiConfig.activationUrl("api/tickets")
                 val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
 
                 val deviceInfo = mapOf(
@@ -1502,7 +1503,7 @@ class WeatherViewModel(
         _ticketLookupState.value = TicketLookupUiState.Loading
         viewModelScope.launch {
             try {
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/tickets/" + id
+                val url = ApiConfig.activationUrl("api/tickets/$id")
                 val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
                 val client = okhttp3.OkHttpClient.Builder()
                     .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
@@ -1588,7 +1589,7 @@ class WeatherViewModel(
                 // Reply text the user last saw — compares with the fetched reply
                 // to word the alert (new reply vs. status-only change).
                 val seenReply = settingsDataStore.ticketReplySeenReply.first()
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/tickets/" + id
+                val url = ApiConfig.activationUrl("api/tickets/$id")
                 val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
                 val client = okhttp3.OkHttpClient.Builder()
                     .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
@@ -1686,7 +1687,7 @@ class WeatherViewModel(
             Log.d("WeatherViewModel", "Local activation info found. Checking subscription status on server...")
 
             try {
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/check-subscription"
+                val url = ApiConfig.activationUrl("api/check-subscription")
                 val moshi = Moshi.Builder()
                     .add(KotlinJsonAdapterFactory())
                     .build()

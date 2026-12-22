@@ -6,9 +6,9 @@ const MOUNTAINS_DB = {
   // +۱ کنید. اپلیکیشن فقط زمانی اطلس را به‌روز می‌کند که نسخه پاسخ > نسخه ذخیره‌شده
   // روی دستگاه کاربر باشد؛ اگر نسخه بالاتر از نسخه فعلی Production نباشد، کاربر
   // «به‌روزرسانی نیاز نیست» می‌بیند و هیچ داده‌ای تغییر نمی‌کند.
-  // Production فعلی = v5 (۲۰۲۶-۱۰-۰۳)؛ قبل از هر تغییر همیشه نسخه‌ی زنده را چک کنید:
-  // curl -s https://mountain-api.iranmountainweather.workers.dev/ | head -c 20
-  version: 5, // با هر تغییر در هر بخش، این عدد را +۱ کنید (v5: دیتابیس جامع — ۱۵۲ قله ایران + ۲۰ بین‌المللی + ۲۴ پیست اسکی؛ مطابقت با Production)
+  // Production (v2) را همیشه از همین فایل دیپلوی کنید؛ نسخه‌ی زنده را چک کنید:
+  // curl -s https://mountain-api-v2.iranmountainweather.ir/ | head -c 20
+  version: 6, // با هر تغییر در هر بخش، این عدد را +۱ کنید (v6: دیتابیس جامع — ۱۵۲ قله ایران + ۲۰ بین‌المللی + ۲۴ پیست اسکی؛ همگام‌سازی اجباری با v5 قدیمی)
   "iran_peaks": [
     {
       "id": 1,
@@ -1987,9 +1987,11 @@ const ETAG_VALUE = `W/"v${String(MOUNTAINS_DB.version)}"`;
 // ============================================================
 // مدیریت درخواست‌ها
 // ============================================================
-addEventListener("fetch", (event) => {
-  event.respondWith(handleRequest(event.request));
-});
+export default {
+  async fetch(request, env, ctx) {
+    return handleRequest(request);
+  }
+};
 
 // ============================================================
 // تابع اصلی handleRequest با مدیریت خطا
@@ -2038,7 +2040,7 @@ async function handleRequest(request) {
 
     // ---------- ۴. بررسی ETag برای پاسخ ۳۰۴ Not Modified ----------
     const clientETag = request.headers.get("If-None-Match");
-    if (clientETag === ETAG_VALUE) {
+    if (etagMatches(clientETag, ETAG_VALUE)) {
       return new Response(null, {
         status: 304,
         headers: {
@@ -2073,10 +2075,10 @@ async function handleRequest(request) {
     });
   } catch (error) {
     // ---------- ۶. مدیریت خطاهای پیش‌بینی‌نشده ----------
+    console.error("mountain-api error:", error);
     return new Response(
       JSON.stringify({
         error: "Internal Server Error",
-        message: error.message,
         timestamp: new Date().toISOString(),
       }),
       {
@@ -2084,8 +2086,21 @@ async function handleRequest(request) {
         headers: {
           "Content-Type": "application/json;charset=UTF-8",
           "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
         },
       }
     );
   }
+}
+
+// Weak comparison طبق RFC 7232 برای If-None-Match (پشتیبانی از لیست و *)
+function etagMatches(headerValue, currentETag) {
+  if (!headerValue) return false;
+  const normalize = (v) => v.trim().replace(/^W\//, "");
+  const current = normalize(currentETag);
+  return headerValue.split(",").some((part) => {
+    const candidate = part.trim();
+    return candidate === "*" || normalize(candidate) === current;
+  });
 }
