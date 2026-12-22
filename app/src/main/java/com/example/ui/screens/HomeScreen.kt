@@ -2206,19 +2206,6 @@ internal fun resolveHeroAlertLevel(
     altitudeM = altitudeM
 ).level
 
-private fun compactHeroWeatherLabel(code: Int, isDay: Int?): String = when (code) {
-    0 -> if (isDay == 0) "آسمان صاف" else "آفتابی"
-    1 -> "کمی ابری"
-    2 -> "نیمه‌ابری"
-    3 -> "ابری"
-    45, 48 -> "مه‌آلود"
-    51, 53, 55, 56, 57 -> "نم‌نم"
-    61, 63, 65, 66, 67, 80, 81, 82 -> "بارانی"
-    71, 73, 75, 77, 85, 86 -> "برفی"
-    95, 96, 99 -> "رعدوبرق"
-    else -> "متغیر"
-}
-
 @Composable
 private fun HeroMetricItem(
     modifier: Modifier = Modifier,
@@ -3129,14 +3116,14 @@ fun MountainHeroCard(
                     }
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Primary readout: actual air temperature + compact condition badge.
+                    // Primary readout: actual air temperature + condition glyph.
                     val weatherCode = current?.weatherCode ?: 0
                     val weatherIsDay = current?.isDay ?: 1
-                    val conditionLabel = remember(weatherCode, weatherIsDay) {
-                        compactHeroWeatherLabel(weatherCode, weatherIsDay)
-                    }
                     val conditionTint = remember(weatherCode, weatherIsDay, isDark) {
                         WeatherCodeHelper.getConditionAccentColor(weatherCode, weatherIsDay, isDark)
+                    }
+                    val dominantConditionText = remember(weatherCode, weatherIsDay) {
+                        WeatherCodeHelper.getDescription(weatherCode, weatherIsDay)
                     }
 
                     val mainDisplayTemp = activeTemp
@@ -3245,36 +3232,68 @@ fun MountainHeroCard(
 
                         Spacer(modifier = Modifier.width(10.dp))
 
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.width(60.dp)
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(conditionTint.copy(alpha = if (isDark) 0.10f else 0.08f))
+                                .border(
+                                    1.dp,
+                                    conditionTint.copy(alpha = if (isDark) 0.24f else 0.20f),
+                                    RoundedCornerShape(20.dp)
+                                ),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(52.dp)
-                                    .clip(RoundedCornerShape(17.dp))
-                                    .background(conditionTint.copy(alpha = if (isDark) 0.10f else 0.08f))
-                                    .border(
-                                        1.dp,
-                                        conditionTint.copy(alpha = if (isDark) 0.22f else 0.18f),
-                                        RoundedCornerShape(17.dp)
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = WeatherCodeHelper.getIcon(weatherCode, weatherIsDay),
-                                    contentDescription = WeatherCodeHelper.getDescription(weatherCode, weatherIsDay),
-                                    tint = conditionTint,
-                                    modifier = Modifier.size(27.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(5.dp))
+                            Icon(
+                                imageVector = WeatherCodeHelper.getIcon(weatherCode, weatherIsDay),
+                                contentDescription = dominantConditionText,
+                                tint = conditionTint,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Dominant weather phenomenon for the selected altitude: plain-language
+                    // readout of the current sky condition right under the larger condition glyph.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(conditionTint.copy(alpha = if (isDark) 0.07f else 0.06f))
+                            .border(
+                                1.dp,
+                                conditionTint.copy(alpha = if (isDark) 0.20f else 0.18f),
+                                RoundedCornerShape(13.dp)
+                            )
+                            .padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(100))
+                                .background(conditionTint)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = conditionLabel,
-                                fontSize = 10.sp,
+                                text = "پدیده جوی غالب",
+                                fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = getTextColor(0.78f),
-                                maxLines = 1,
+                                color = getTextColor(0.52f),
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = dominantConditionText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = getTextColor(0.92f),
+                                lineHeight = 15.sp,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
