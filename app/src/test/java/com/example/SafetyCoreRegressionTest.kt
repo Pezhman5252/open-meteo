@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.local.MountainEntity
 import com.example.data.remote.CurrentWeather
 import com.example.data.remote.DailyData
 import com.example.data.remote.HourlyData
@@ -7,6 +8,8 @@ import com.example.data.remote.Minutely15Data
 import com.example.data.remote.WeatherUnits
 import com.example.ui.risk.RiskLevel
 import com.example.ui.risk.RiskPolicy
+import com.example.ui.screens.CompiledHourlyItem
+import com.example.ui.screens.getHourlySafetyReport
 import com.example.ui.util.MountaineeringHelper
 import com.example.ui.util.SafetyReport
 import com.example.ui.util.SafetyStatus
@@ -674,6 +677,337 @@ class SafetyCoreRegressionTest {
         assertEquals(metric.cloudCover!!, imperial.cloudCover!!, 0.001)
         assertEquals(metric.weatherCode, imperial.weatherCode)
         assertEquals(71, metric.weatherCode)
+    }
+
+    @Test
+    fun inverseUnitHelpersRoundTripSourceAndMetricValues() {
+        assertEquals(5.0, MountaineeringHelper.temperatureFromC(5.0, "°C"), 1e-9)
+        assertEquals(41.0, MountaineeringHelper.temperatureFromC(5.0, "°F"), 1e-9)
+        assertEquals(
+            5.0,
+            MountaineeringHelper.normalizeTemperature(
+                MountaineeringHelper.temperatureFromC(5.0, "°F"),
+                "°F"
+            ),
+            1e-6
+        )
+
+        val windUnits = listOf("km/h", "m/s", "mph", "kn")
+        for (unit in windUnits) {
+            assertEquals(
+                45.0,
+                MountaineeringHelper.normalizeWindSpeed(
+                    MountaineeringHelper.windSpeedFromKmh(45.0, unit),
+                    unit
+                ),
+                1e-6
+            )
+        }
+
+        assertEquals(2.0, MountaineeringHelper.precipitationFromMm(50.8, "inch"), 1e-6)
+        assertEquals(
+            50.8,
+            MountaineeringHelper.normalizePrecipitation(
+                MountaineeringHelper.precipitationFromMm(50.8, "inch"),
+                "inch"
+            ),
+            1e-6
+        )
+        for (unit in listOf("cm", "mm", "m", "inch")) {
+            assertEquals(
+                2.5,
+                MountaineeringHelper.normalizeSnowfallCm(
+                    MountaineeringHelper.snowfallFromCm(2.5, unit),
+                    unit
+                ),
+                1e-6
+            )
+        }
+    }
+
+    @Test
+    fun adjustedHourlyCurrentIsUnitInvariantAcrossAltitudeConversion() {
+        val times = listOf("2026-08-15T12:00", "2026-08-15T13:00", "2026-08-15T14:00")
+        val metricHourly = HourlyData(
+            time = times,
+            temperature2m = listOf(2.0, -3.0, -5.0),
+            relativeHumidity2m = listOf(60.0, 72.0, 80.0),
+            precipitation = listOf(0.0, 4.2, 1.0),
+            snowfall = listOf(0.0, 2.5, 0.8),
+            weatherCode = listOf(3, 73, 71),
+            windSpeed10m = listOf(15.0, 32.0, 20.0),
+            windDirection10m = listOf(250.0, 260.0, 270.0),
+            windSpeed80m = listOf(22.0, 46.0, 28.0),
+            windDirection80m = listOf(255.0, 265.0, 275.0),
+            surfacePressure = listOf(690.0, 686.0, 684.0),
+            pressureMsl = listOf(1013.25, 1012.8, 1012.5),
+            freezingLevelHeight = listOf(2400.0, 2200.0, 2100.0),
+            windGusts10m = listOf(25.0, 58.0, 34.0),
+            visibility = listOf(8000.0, 1200.0, 3000.0),
+            cloudCover = listOf(50.0, 85.0, 70.0),
+            isDay = listOf(1, 1, 0),
+            cape = listOf(0.0, 120.0, 20.0),
+            soilTemperature0cm = listOf(1.0, -2.0, -4.0),
+            cloudCoverLow = listOf(20.0, 60.0, 40.0),
+            cloudCoverMid = listOf(30.0, 70.0, 50.0),
+            cloudCoverHigh = listOf(40.0, 80.0, 60.0)
+        )
+        val imperialUnits = WeatherUnits(
+            temperature2m = "°F",
+            apparentTemperature = "°F",
+            windSpeed10m = "mph",
+            windSpeed80m = "mph",
+            windGusts10m = "mph",
+            precipitation = "inch",
+            snowfall = "inch"
+        )
+        fun cToF(c: Double) = c * 9.0 / 5.0 + 32.0
+        fun kmhToMph(v: Double) = v / 1.60934
+        val imperialHourly = metricHourly.copy(
+            temperature2m = metricHourly.temperature2m.map { it?.let(::cToF) },
+            precipitation = metricHourly.precipitation?.map { it?.div(25.4) },
+            snowfall = metricHourly.snowfall?.map { it?.div(2.54) },
+            windSpeed10m = metricHourly.windSpeed10m?.map { it?.let(::kmhToMph) },
+            windSpeed80m = metricHourly.windSpeed80m?.map { it?.let(::kmhToMph) },
+            windGusts10m = metricHourly.windGusts10m?.map { it?.let(::kmhToMph) },
+            soilTemperature0cm = metricHourly.soilTemperature0cm?.map { it?.let(::cToF) }
+        )
+
+        val mountain = MountainEntity(
+            name = "Test Peak",
+            persianName = "قله آزمون",
+            province = "Tehran",
+            persianProvince = "تهران",
+            latitude = 35.7,
+            longitude = 51.4,
+            altitude = 3000
+        )
+        fun adjusted(hourly: HourlyData, units: WeatherUnits) =
+            MountaineeringHelper.createAdjustedHourlyCurrentForAltitude(
+                hourly = hourly,
+                hourIdx = 1,
+                fallbackTime = times[1],
+                mountainAltitude = mountain.altitude,
+                targetAltitude = 3600,
+                mountainName = mountain.name,
+                lat = mountain.latitude,
+                lon = mountain.longitude,
+                apiUtcOffsetSeconds = 12600,
+                units = units
+            )
+
+        val metric = adjusted(metricHourly, WeatherUnits())
+        val imperial = adjusted(imperialHourly, imperialUnits)
+
+        assertEquals(
+            metric.temperature2m,
+            MountaineeringHelper.normalizeTemperature(imperial.temperature2m, "°F"),
+            0.05
+        )
+        assertEquals(
+            metric.apparentTemperature!!,
+            MountaineeringHelper.normalizeTemperature(imperial.apparentTemperature!!, "°F"),
+            0.05
+        )
+        assertEquals(
+            metric.windSpeed10m,
+            MountaineeringHelper.normalizeWindSpeed(imperial.windSpeed10m, "mph"),
+            0.05
+        )
+        assertEquals(
+            metric.windSpeed80m!!,
+            MountaineeringHelper.normalizeWindSpeed(imperial.windSpeed80m!!, "mph"),
+            0.05
+        )
+        assertEquals(
+            metric.windGusts10m!!,
+            MountaineeringHelper.normalizeWindSpeed(imperial.windGusts10m!!, "mph"),
+            0.05
+        )
+        assertEquals(
+            metric.precipitation!!,
+            MountaineeringHelper.normalizePrecipitation(imperial.precipitation!!, "inch"),
+            0.01
+        )
+        assertEquals(
+            metric.snowfall!!,
+            MountaineeringHelper.normalizeSnowfallCm(imperial.snowfall!!, "inch"),
+            0.01
+        )
+        assertEquals(metric.surfacePressure!!, imperial.surfacePressure!!, 0.05)
+        assertEquals(metric.weatherCode, imperial.weatherCode)
+        assertEquals(metric.snowDepth, imperial.snowDepth)
+        assertEquals(
+            MountaineeringHelper.normalizeTemperature(metric.soilTemperature0cm!!, "°C"),
+            MountaineeringHelper.normalizeTemperature(imperial.soilTemperature0cm!!, "°F"),
+            0.05
+        )
+
+        val metricReport = MountaineeringHelper.evaluateSafety(
+            current = metric,
+            hourly = metricHourly,
+            altitudeOverride = 3600,
+            hourIndexOverride = 1,
+            units = WeatherUnits()
+        )
+        val imperialReport = MountaineeringHelper.evaluateSafety(
+            current = imperial,
+            hourly = imperialHourly,
+            altitudeOverride = 3600,
+            hourIndexOverride = 1,
+            units = imperialUnits
+        )
+        assertEquals(metricReport.status, imperialReport.status)
+        assertTrue(kotlin.math.abs(metricReport.riskScore - imperialReport.riskScore) <= 2)
+        assertEquals(metricReport.windSpeedKmH, imperialReport.windSpeedKmH, 0.3)
+        assertEquals(metricReport.visibilityMeters, imperialReport.visibilityMeters, 0.001)
+    }
+
+    @Test
+    fun adjustedHourlyCurrentUsesItsOwnHourForVisibilityAndCloudFallbacks() {
+        val offsetSeconds = 12600
+        val baseLocal = java.time.OffsetDateTime.now(java.time.ZoneOffset.UTC)
+            .plusSeconds(offsetSeconds.toLong())
+            .withMinute(0)
+            .withSecond(0)
+            .withNano(0)
+        val times = (0..3).map { offset ->
+            baseLocal.plusHours(offset.toLong()).format(
+                java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm")
+            )
+        }
+        // Index 0 is the real-time current slot (matched by findHourlyIndexForCurrent);
+        // target slot 2 has unknown visibility/cloud cover and must not borrow index 0.
+        val hourly = HourlyData(
+            time = times,
+            temperature2m = listOf(5.0, 4.0, -2.0, -3.0),
+            visibility = listOf(1000.0, null, null, 4000.0),
+            cloudCover = listOf(10.0, 20.0, null, 60.0)
+        )
+        val future = MountaineeringHelper.createAdjustedHourlyCurrentForAltitude(
+            hourly = hourly,
+            hourIdx = 2,
+            fallbackTime = times[2],
+            mountainAltitude = 3000,
+            targetAltitude = 3600,
+            mountainName = "Test Peak",
+            lat = 35.7,
+            lon = 51.4,
+            apiUtcOffsetSeconds = offsetSeconds,
+            units = WeatherUnits()
+        )
+        assertNull(future.visibility)
+        assertNull(future.cloudCover)
+        assertEquals(times[2], future.time)
+    }
+
+    @Test
+    fun hourlySafetyReportIsUnitInvariantForImperialResponses() {
+        val times = listOf("2026-08-15T12:00", "2026-08-15T13:00", "2026-08-15T14:00")
+        val metricHourly = HourlyData(
+            time = times,
+            temperature2m = listOf(2.0, -2.0, -4.0),
+            relativeHumidity2m = listOf(65.0, 75.0, 80.0),
+            precipitation = listOf(0.0, 5.0, 0.5),
+            snowfall = listOf(0.0, 3.0, 0.4),
+            weatherCode = listOf(3, 73, 71),
+            windSpeed10m = listOf(20.0, 38.0, 24.0),
+            windSpeed80m = listOf(30.0, 58.0, 36.0),
+            windGusts10m = listOf(35.0, 72.0, 42.0),
+            surfacePressure = listOf(680.0, 676.0, 674.0),
+            pressureMsl = listOf(1013.25, 1012.5, 1012.0),
+            freezingLevelHeight = listOf(2300.0, 2100.0, 2000.0),
+            visibility = listOf(6000.0, 800.0, 2500.0),
+            cloudCover = listOf(60.0, 90.0, 80.0),
+            cape = listOf(0.0, 300.0, 50.0),
+            isDay = listOf(1, 1, 0)
+        )
+        val imperialUnits = WeatherUnits(
+            temperature2m = "°F",
+            apparentTemperature = "°F",
+            windSpeed10m = "mph",
+            windSpeed80m = "mph",
+            windGusts10m = "mph",
+            precipitation = "inch",
+            snowfall = "inch"
+        )
+        fun cToF(c: Double) = c * 9.0 / 5.0 + 32.0
+        fun kmhToMph(v: Double) = v / 1.60934
+        val imperialHourly = metricHourly.copy(
+            temperature2m = metricHourly.temperature2m.map { it?.let(::cToF) },
+            precipitation = metricHourly.precipitation?.map { it?.div(25.4) },
+            snowfall = metricHourly.snowfall?.map { it?.div(2.54) },
+            windSpeed10m = metricHourly.windSpeed10m?.map { it?.let(::kmhToMph) },
+            windSpeed80m = metricHourly.windSpeed80m?.map { it?.let(::kmhToMph) },
+            windGusts10m = metricHourly.windGusts10m?.map { it?.let(::kmhToMph) }
+        )
+        val mountain = MountainEntity(
+            name = "Test Peak",
+            persianName = "قله آزمون",
+            province = "Tehran",
+            persianProvince = "تهران",
+            latitude = 35.7,
+            longitude = 51.4,
+            altitude = 3000
+        )
+        // CompiledHourlyItem values are always metric (altitude/lapse adjusted)
+        // regardless of the API response units.
+        val item = CompiledHourlyItem(
+            id = times[1],
+            index = 1,
+            hourPersian = "۱۳:۰۰",
+            weatherCode = 73,
+            tempVal = -5.6,
+            tempPersian = "-۵.۶",
+            apparentTempVal = -13.0,
+            apparentTempPersian = "-۱۳.۰",
+            relativeHumidityVal = 75,
+            relativeHumidityPersian = "۷۵",
+            windSpeedVal = 74.0,
+            windSpeedPersian = "۷۴",
+            windSpeed10mVal = 44.0,
+            windGustsVal = 92.0,
+            windGustsPersian = "۹۲",
+            prob = 80,
+            probPersian = "۸۰",
+            precipitationMm = 5.0,
+            precipitationPersian = "۵.۰",
+            cloudCoverVal = 90,
+            cloudCoverPersian = "۹۰",
+            visibilityMeters = 800.0,
+            visibilityPersian = "۰.۸",
+            freezingLevelMeters = 2100.0,
+            freezingLevelPersian = "۲۱۰۰",
+            uvIndexVal = 1.5,
+            uvIndexPersian = "۱.۵",
+            pressureVal = 640.0,
+            pressurePersian = "۶۴۰",
+            isDay = 1
+        )
+
+        val metricReport = getHourlySafetyReport(
+            item = item,
+            hourly = metricHourly,
+            altitude = 3600,
+            mountain = mountain,
+            offsetHours = 3.5,
+            units = WeatherUnits()
+        )
+        val imperialReport = getHourlySafetyReport(
+            item = item,
+            hourly = imperialHourly,
+            altitude = 3600,
+            mountain = mountain,
+            offsetHours = 3.5,
+            units = imperialUnits
+        )
+
+        assertEquals(metricReport.status, imperialReport.status)
+        assertEquals(metricReport.advice, imperialReport.advice)
+        assertEquals(metricReport.riskLevel, imperialReport.riskLevel)
+        assertEquals(metricReport.risks, imperialReport.risks)
+        assertEquals(metricReport.message, imperialReport.message)
+        assertEquals(RiskLevel.DANGER, metricReport.riskLevel)
     }
 
     @Test

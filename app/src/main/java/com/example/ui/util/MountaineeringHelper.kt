@@ -224,6 +224,44 @@ object MountaineeringHelper {
         }
     }
 
+    // Inverse helpers for rebuilding source-unit WeatherResponse values from
+    // internally normalized metric values (used by cards/cockpits before
+    // calling evaluateSafety with the response's original units contract).
+    fun temperatureFromC(tempC: Double, unit: String? = "°C"): Double =
+        if (unit != null && unit.contains("F", ignoreCase = true)) {
+            tempC * 9.0 / 5.0 + 32.0
+        } else {
+            tempC
+        }
+
+    fun windSpeedFromKmh(speedKmh: Double, unit: String? = "km/h"): Double {
+        if (unit == null) return speedKmh
+        return when {
+            unit.contains("m/s", ignoreCase = true) || unit.equals("ms", ignoreCase = true) -> speedKmh / 3.6
+            unit.contains("mph", ignoreCase = true) -> speedKmh / 1.60934
+            unit.contains("kn", ignoreCase = true) || unit.contains("kt", ignoreCase = true) -> speedKmh / 1.852
+            else -> speedKmh
+        }
+    }
+
+    fun precipitationFromMm(precipMm: Double, unit: String? = "mm"): Double {
+        if (unit == null) return precipMm
+        return when (unit.trim().lowercase()) {
+            "inch", "in" -> precipMm / 25.4
+            else -> precipMm
+        }
+    }
+
+    fun snowfallFromCm(snowfallCm: Double, unit: String? = "cm"): Double {
+        if (unit == null) return snowfallCm
+        return when {
+            unit.equals("mm", ignoreCase = true) -> snowfallCm * 10.0
+            unit.equals("m", ignoreCase = true) -> snowfallCm / 100.0
+            unit.equals("inch", ignoreCase = true) || unit.equals("in", ignoreCase = true) -> snowfallCm / 2.54
+            else -> snowfallCm
+        }
+    }
+
     /**
      * Calculates dynamic gust multiplier based on CAPE convective turbulence.
      */
@@ -627,23 +665,13 @@ object MountaineeringHelper {
         lat: Double,
         lon: Double,
         apiUtcOffsetSeconds: Int? = null,
-        units: WeatherUnits? = null
+        units: WeatherUnits? = null,
+        hourlyIndexOverride: Int? = null
     ): com.example.data.remote.CurrentWeather {
         val tempUnit = units?.temperature2m ?: "°C"
         val windUnit = units?.windSpeed10m ?: "km/h"
         val wind80Unit = units?.windSpeed80m ?: windUnit
         val gustUnit = units?.windGusts10m ?: windUnit
-
-        fun temperatureFromC(tempC: Double): Double =
-            if (tempUnit.contains("F", ignoreCase = true)) tempC * 9.0 / 5.0 + 32.0 else tempC
-
-        fun windFromKmh(valueKmh: Double, unit: String?): Double = when {
-            unit == null -> valueKmh
-            unit.contains("m/s", ignoreCase = true) || unit.equals("ms", ignoreCase = true) -> valueKmh / 3.6
-            unit.contains("mph", ignoreCase = true) -> valueKmh / 1.60934
-            unit.contains("kn", ignoreCase = true) || unit.contains("kt", ignoreCase = true) -> valueKmh / 1.852
-            else -> valueKmh
-        }
 
         // Normalize source values to metric before applying any physical formula,
         // so imperial responses never have a Celsius lapse added to Fahrenheit.
@@ -716,7 +744,7 @@ object MountaineeringHelper {
             latitude = lat,
             longitude = lon
         )
-        val currentHourIdx = findHourlyIndexForCurrent(cur, hourly, offsetHours)
+        val currentHourIdx = hourlyIndexOverride ?: findHourlyIndexForCurrent(cur, hourly, offsetHours)
         val fallbackVisibility = hourly?.visibility?.getOrNull(currentHourIdx)
         val fallbackCloudCover = sanitizeCloudCover(hourly?.cloudCover?.getOrNull(currentHourIdx)?.toDouble())
         val adjVisibility = resolveVisibilityMeters(cur.visibility, fallbackVisibility)
@@ -729,17 +757,75 @@ object MountaineeringHelper {
         val finalWeatherCode = adjustWeatherCodeForPhase(cur.weatherCode, tempAtStepC, adjHumidity)
 
         return cur.copy(
-            temperature2m = temperatureFromC(tempAtStepC),
-            apparentTemperature = temperatureFromC(estApparentC),
+            temperature2m = temperatureFromC(tempAtStepC, tempUnit),
+            apparentTemperature = temperatureFromC(estApparentC, tempUnit),
             relativeHumidity2m = adjHumidity,
-            windSpeed80m = windFromKmh(estWind80mKmhAtStep, wind80Unit),
-            windSpeed10m = windFromKmh(adjWind10mKmhAtStep, windUnit),
+            windSpeed80m = windSpeedFromKmh(estWind80mKmhAtStep, wind80Unit),
+            windSpeed10m = windSpeedFromKmh(adjWind10mKmhAtStep, windUnit),
             surfacePressure = adjPressure,
-            dewPoint2m = temperatureFromC(adjDewPointC),
-            windGusts10m = windFromKmh(adjWindGustsKmh, gustUnit),
+            dewPoint2m = temperatureFromC(adjDewPointC, tempUnit),
+            windGusts10m = windSpeedFromKmh(adjWindGustsKmh, gustUnit),
             visibility = adjVisibility,
             cloudCover = adjCloudCover,
             weatherCode = finalWeatherCode
+        )
+    }
+
+    /**
+     * Builds a source-unit hourly row and applies the same altitude/lapse/wind
+     * contract as the live current observation. Keeping the row in the API
+     * response's source units means evaluateSafety can normalize it once with
+     * the shared units contract, avoiding double conversion in imperial mode.
+     */
+    fun createAdjustedHourlyCurrentForAltitude(
+        hourly: HourlyData,
+        hourIdx: Int,
+        fallbackTime: String,
+        mountainAltitude: Int,
+        targetAltitude: Int,
+        mountainName: String,
+        lat: Double,
+        lon: Double,
+        apiUtcOffsetSeconds: Int? = null,
+        units: WeatherUnits? = null
+    ): CurrentWeather {
+        val raw = CurrentWeather(
+            time = hourly.time.getOrNull(hourIdx) ?: fallbackTime,
+            temperature2m = hourly.temperature2m.getOrNull(hourIdx) ?: 0.0,
+            relativeHumidity2m = hourly.relativeHumidity2m?.getOrNull(hourIdx),
+            precipitation = hourly.precipitation?.getOrNull(hourIdx),
+            snowfall = hourly.snowfall?.getOrNull(hourIdx),
+            weatherCode = hourly.weatherCode?.getOrNull(hourIdx) ?: 0,
+            windSpeed10m = hourly.windSpeed10m?.getOrNull(hourIdx) ?: 0.0,
+            windDirection10m = hourly.windDirection10m?.getOrNull(hourIdx) ?: 0.0,
+            windSpeed80m = hourly.windSpeed80m?.getOrNull(hourIdx),
+            windDirection80m = hourly.windDirection80m?.getOrNull(hourIdx) ?: 0.0,
+            surfacePressure = hourly.surfacePressure?.getOrNull(hourIdx),
+            pressureMsl = hourly.pressureMsl?.getOrNull(hourIdx),
+            freezingLevelHeight = hourly.freezingLevelHeight?.getOrNull(hourIdx),
+            windGusts10m = hourly.windGusts10m?.getOrNull(hourIdx),
+            visibility = hourly.visibility?.getOrNull(hourIdx),
+            cloudCover = hourly.cloudCover?.getOrNull(hourIdx),
+            isDay = hourly.isDay?.getOrNull(hourIdx) ?: 1,
+            dewPoint2m = hourly.dewPoint2m?.getOrNull(hourIdx),
+            cape = hourly.cape?.getOrNull(hourIdx),
+            snowDepth = hourly.snowDepth?.getOrNull(hourIdx),
+            soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(hourIdx),
+            cloudCoverLow = sanitizeCloudCover(hourly.cloudCoverLow?.getOrNull(hourIdx)),
+            cloudCoverMid = sanitizeCloudCover(hourly.cloudCoverMid?.getOrNull(hourIdx)),
+            cloudCoverHigh = sanitizeCloudCover(hourly.cloudCoverHigh?.getOrNull(hourIdx))
+        )
+        return createAdjustedCurrentWeatherForAltitude(
+            cur = raw,
+            hourly = hourly,
+            mountainAltitude = mountainAltitude,
+            targetAltitude = targetAltitude,
+            mountainName = mountainName,
+            lat = lat,
+            lon = lon,
+            apiUtcOffsetSeconds = apiUtcOffsetSeconds,
+            units = units,
+            hourlyIndexOverride = hourIdx
         )
     }
 
