@@ -8,9 +8,11 @@ import com.example.data.remote.WeatherUnits
 import com.example.ui.risk.RiskLevel
 import com.example.ui.risk.RiskPolicy
 import com.example.ui.util.MountaineeringHelper
+import com.example.ui.util.SafetyReport
 import com.example.ui.util.SafetyStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -47,6 +49,81 @@ class SafetyCoreRegressionTest {
             cloudCover = List(count) { 10.0 },
             cape = List(count) { 0.0 },
             isDay = List(count) { 1 }
+        )
+    }
+
+    private fun calmCurrent(
+        time: String = "2026-08-15T12:00",
+        temperature2m: Double = 5.0,
+        windSpeed10m: Double = 0.0,
+        windSpeed80m: Double? = 0.0,
+        windGusts10m: Double? = 0.0,
+        snowfall: Double = 0.0,
+        surfacePressure: Double = 700.0,
+        cloudCover: Double? = 10.0,
+        isDay: Int = 1
+    ) = CurrentWeather(
+        time = time,
+        temperature2m = temperature2m,
+        relativeHumidity2m = 50.0,
+        windSpeed10m = windSpeed10m,
+        windSpeed80m = windSpeed80m,
+        windGusts10m = windGusts10m,
+        precipitation = 0.0,
+        snowfall = snowfall,
+        weatherCode = 1,
+        surfacePressure = surfacePressure,
+        pressureMsl = 1013.25,
+        visibility = 20000.0,
+        cloudCover = cloudCover,
+        cape = 0.0,
+        isDay = isDay
+    )
+
+    private fun calmHourly(
+        times: List<String>,
+        wind10: List<Double?> = List(times.size) { 0.0 },
+        wind80: List<Double?>? = List(times.size) { 0.0 },
+        gust: List<Double?>? = List(times.size) { 0.0 },
+        pressure: List<Double?> = List(times.size) { 700.0 }
+    ) = HourlyData(
+        time = times,
+        temperature2m = List(times.size) { 5.0 },
+        relativeHumidity2m = List(times.size) { 50.0 },
+        windSpeed10m = wind10,
+        windSpeed80m = wind80,
+        windGusts10m = gust,
+        precipitation = List(times.size) { 0.0 },
+        snowfall = List(times.size) { 0.0 },
+        weatherCode = List(times.size) { 1 },
+        surfacePressure = pressure,
+        visibility = List(times.size) { 20000.0 },
+        cloudCover = List(times.size) { 10.0 },
+        cape = List(times.size) { 0.0 },
+        isDay = List(times.size) { 1 }
+    )
+
+    private fun lightningOnlyReport(lp: Double): SafetyReport {
+        val time = "2026-08-15T12:00"
+        val current = calmCurrent(time = time)
+        val hourly = calmHourly(listOf(time))
+        val minutely = Minutely15Data(
+            time = listOf(time),
+            precipitation = listOf(0.0),
+            lightningPotential = listOf(lp),
+            cape = listOf(0.0),
+            windSpeed10m = listOf(0.0),
+            windGusts10m = listOf(0.0),
+            weatherCode = listOf(1)
+        )
+        return MountaineeringHelper.evaluateSafety(
+            current = current,
+            hourly = hourly,
+            altitudeOverride = 2500,
+            hourIndexOverride = 0,
+            minutely15 = minutely,
+            latitude = 35.7,
+            longitude = 51.4
         )
     }
 
@@ -441,5 +518,346 @@ class SafetyCoreRegressionTest {
         assertEquals(metric.windChillC, imperial.windChillC, 0.2)
         assertEquals(metric.visibilityMeters, imperial.visibilityMeters, 0.001)
         assertEquals(SafetyStatus.RED, imperial.status)
+    }
+
+    @Test
+    fun temperatureConversionAndCloudSanitizationFollowContracts() {
+        assertEquals(26.67, MountaineeringHelper.normalizeTemperature(80.0, "°F"), 0.02)
+        // 212°F converts to 100°C before the shared -90..60°C clamp.
+        assertEquals(60.0, MountaineeringHelper.normalizeTemperature(212.0, "°F"), 0.02)
+        assertEquals(-40.0, MountaineeringHelper.normalizeTemperature(-40.0, "°F"), 0.02)
+        assertEquals(-7.0, MountaineeringHelper.normalizeTemperature(null, "°F", -7.0), 0.001)
+        assertEquals(-8.0, MountaineeringHelper.normalizeTemperature(Double.NaN, "°F", -8.0), 0.001)
+        assertEquals(
+            -9.0,
+            MountaineeringHelper.normalizeTemperature(Double.POSITIVE_INFINITY, "°F", -9.0),
+            0.001
+        )
+        assertEquals(60.0, MountaineeringHelper.normalizeTemperature(300.0, "°F"), 0.001)
+        assertEquals(-90.0, MountaineeringHelper.normalizeTemperature(-500.0, "°C"), 0.001)
+
+        assertNull(MountaineeringHelper.sanitizeCloudCover(null))
+        assertNull(MountaineeringHelper.sanitizeCloudCover(Double.NaN))
+        assertNull(MountaineeringHelper.sanitizeCloudCover(Double.POSITIVE_INFINITY))
+        assertNull(MountaineeringHelper.sanitizeCloudCover(-0.1))
+        assertNull(MountaineeringHelper.sanitizeCloudCover(-1.0))
+        assertEquals(0.0, MountaineeringHelper.sanitizeCloudCover(0.0)!!, 0.001)
+        assertEquals(42.5, MountaineeringHelper.sanitizeCloudCover(42.5)!!, 0.001)
+        assertEquals(100.0, MountaineeringHelper.sanitizeCloudCover(140.0)!!, 0.001)
+
+        val unknownCloud = MountaineeringHelper.evaluateSafety(
+            current = calmCurrent(cloudCover = -1.0),
+            hourly = null,
+            altitudeOverride = 3000
+        )
+        assertTrue(
+            unknownCloud.riskAssessmentBasics.any { it.contains("پوشش ابر اتمسفر نامشخص") }
+        )
+    }
+
+    @Test
+    fun lightningPotentialUsesCentralBandsAndCarriesValueInCopy() {
+        val danger = lightningOnlyReport(160.0)
+        assertEquals(75, danger.lightningRisk)
+        assertTrue(
+            danger.environmentalHazards.any {
+                it.contains("ناپایداری همرفتی یا پتانسیل بالای تخلیه الکتریکی") &&
+                    it.contains("پتانسیل صاعقه ۱۶۰ J/kg")
+            }
+        )
+
+        val caution = lightningOnlyReport(25.0)
+        assertEquals(35, caution.lightningRisk)
+        assertTrue(
+            caution.environmentalHazards.any {
+                it.contains("پتانسیل صاعقه موضعی") && it.contains("پتانسیل صاعقه ۲۵ J/kg")
+            }
+        )
+
+        val safe = lightningOnlyReport(5.0)
+        assertEquals(0, safe.lightningRisk)
+        assertFalse(safe.environmentalHazards.any { it.contains("پتانسیل صاعقه") })
+    }
+
+    @Test
+    fun windRiskScoreAnchorsAndDelegationMatchCentralPolicy() {
+        assertEquals(0, RiskPolicy.windRiskScore(25.0, 0.0, 3800))
+        assertEquals(0, RiskPolicy.windRiskScore(25.0, 35.0, 3800))
+        assertEquals(60, RiskPolicy.windRiskScore(35.0, 0.0, 3800))
+        assertTrue(RiskPolicy.windRiskScore(60.0, 80.0, 3800) >= 70)
+        assertTrue(RiskPolicy.windRiskScore(60.0, 80.0, 3800) >= 90)
+        assertEquals(100, RiskPolicy.windRiskScore(200.0, 250.0, 3800))
+        assertEquals(0, RiskPolicy.windRiskScore(0.0, 0.0, 3800))
+        assertEquals(0, RiskPolicy.windRiskScore(Double.NaN, Double.NaN, 3800))
+        assertEquals(0, RiskPolicy.windRiskScore(30.0, 0.0, 3000))
+        assertEquals(60, RiskPolicy.windRiskScore(45.0, 0.0, 3000))
+
+        val samples = listOf(
+            Triple(25.0, 35.0, 3800),
+            Triple(60.0, 80.0, 3800),
+            Triple(45.0, 20.0, 3000),
+            Triple(15.0, 70.0, 1500)
+        )
+        for ((speed, gust, altitude) in samples) {
+            assertEquals(
+                RiskPolicy.windRiskScore(speed, gust, altitude),
+                MountaineeringHelper.calculateWindRisk(speed, gust, altitude)
+            )
+        }
+    }
+
+    @Test
+    fun adjustedCurrentWeatherIsUnitInvariantAcrossAltitudeConversion() {
+        val metricCurrent = CurrentWeather(
+            time = "2026-08-15T12:00",
+            temperature2m = 5.0,
+            relativeHumidity2m = 60.0,
+            apparentTemperature = null,
+            precipitation = 2.4,
+            weatherCode = 61,
+            windSpeed10m = 30.0,
+            windDirection10m = 270.0,
+            surfacePressure = 700.0,
+            pressureMsl = 1013.25,
+            freezingLevelHeight = 3000.0,
+            windGusts10m = null,
+            visibility = 5000.0,
+            cloudCover = 45.0,
+            cape = 150.0,
+            isDay = 1
+        )
+        val imperialUnits = WeatherUnits(
+            temperature2m = "°F",
+            apparentTemperature = "°F",
+            windSpeed10m = "mph",
+            windSpeed80m = "mph",
+            windGusts10m = "mph",
+            precipitation = "inch",
+            snowfall = "inch"
+        )
+        val imperialCurrent = metricCurrent.copy(
+            temperature2m = 5.0 * 9.0 / 5.0 + 32.0,
+            precipitation = 2.4 / 25.4,
+            windSpeed10m = 30.0 / 1.60934
+        )
+
+        fun adjust(cur: CurrentWeather, units: WeatherUnits) =
+            MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+                cur = cur,
+                hourly = null,
+                mountainAltitude = 3000,
+                targetAltitude = 4000,
+                mountainName = "Test Peak",
+                lat = 35.7,
+                lon = 51.4,
+                apiUtcOffsetSeconds = 12600,
+                units = units
+            )
+
+        val metric = adjust(metricCurrent, WeatherUnits())
+        val imperial = adjust(imperialCurrent, imperialUnits)
+        fun fToC(f: Double) = (f - 32.0) * 5.0 / 9.0
+        fun mphToKmh(v: Double) = v * 1.60934
+
+        assertEquals(metric.temperature2m, fToC(imperial.temperature2m), 0.01)
+        assertEquals(
+            metric.apparentTemperature!!,
+            fToC(imperial.apparentTemperature!!),
+            0.01
+        )
+        assertEquals(metric.dewPoint2m!!, fToC(imperial.dewPoint2m!!), 0.01)
+        assertEquals(metric.windSpeed10m, mphToKmh(imperial.windSpeed10m), 0.01)
+        assertEquals(metric.windSpeed80m!!, mphToKmh(imperial.windSpeed80m!!), 0.01)
+        assertEquals(metric.windGusts10m!!, mphToKmh(imperial.windGusts10m!!), 0.01)
+        assertEquals(metric.surfacePressure!!, imperial.surfacePressure!!, 0.01)
+        assertEquals(metric.visibility!!, imperial.visibility!!, 0.001)
+        assertEquals(metric.cloudCover!!, imperial.cloudCover!!, 0.001)
+        assertEquals(metric.weatherCode, imperial.weatherCode)
+        assertEquals(71, metric.weatherCode)
+    }
+
+    @Test
+    fun minutelySustainedWindUses80mThresholdAndEscapeStepZeroIs15Min() {
+        val time = "2026-08-15T12:00"
+        val minutely = Minutely15Data(
+            time = listOf(time),
+            precipitation = listOf(0.0),
+            cape = listOf(0.0),
+            windSpeed10m = listOf(40.0),
+            windGusts10m = listOf(40.0),
+            weatherCode = listOf(1)
+        )
+        val hourly = calmHourly(listOf(time))
+        val current = calmCurrent(time = time)
+
+        val minutelyRisk = MountaineeringHelper.analyzeMinutely15Risk(
+            minutely15 = minutely,
+            altitude = 3000,
+            currentTime = time,
+            hourly = hourly,
+            hourlyIndex = 0,
+            overallStatus = SafetyStatus.GREEN,
+            maxIndividualRisk = 0
+        )
+        assertEquals("بسیار بالا", minutelyRisk.immediateRiskLevel)
+
+        val escape = MountaineeringHelper.calculateEscapeStrategy(
+            current = current,
+            hourly = hourly,
+            hourlyIndex = 0,
+            minutely15 = minutely,
+            currentElevation = 3000.0,
+            summitElevation = 3000.0,
+            baseElevation = 1500.0
+        )
+        assertEquals("GALE_WIND", escape.primaryScenario)
+        assertEquals(15, escape.timeToImpactMinutes)
+    }
+
+    @Test
+    fun hourlyWindAndGustFallbacksUseVerticalPowerProfile() {
+        val times = listOf(
+            "2026-08-15T12:00",
+            "2026-08-15T13:00",
+            "2026-08-15T14:00",
+            "2026-08-15T15:00"
+        )
+        val current = calmCurrent(time = times.first())
+        val wind80From10 = MountaineeringHelper.adjustWindWithAltitude(40.0, 10.0, 80.0)
+        assertTrue(wind80From10 > 45.0)
+
+        val hourly10Only = calmHourly(
+            times = times,
+            wind10 = listOf(40.0, 0.0, 0.0, 0.0),
+            wind80 = listOf(null, null, null, null),
+            gust = listOf(40.0, 0.0, 0.0, 0.0)
+        )
+        val hourly80Only = calmHourly(
+            times = times,
+            wind10 = listOf(null, null, null, null),
+            wind80 = listOf(wind80From10, 0.0, 0.0, 0.0),
+            gust = listOf(40.0, 0.0, 0.0, 0.0)
+        )
+        val escape10 = MountaineeringHelper.calculateEscapeStrategy(
+            current, hourly10Only, 0, null, 3000.0, 3000.0, 1500.0
+        )
+        val escape80 = MountaineeringHelper.calculateEscapeStrategy(
+            current, hourly80Only, 0, null, 3000.0, 3000.0, 1500.0
+        )
+        assertEquals("GALE_WIND", escape10.primaryScenario)
+        assertEquals(15, escape10.timeToImpactMinutes)
+        assertEquals(escape10.primaryScenario, escape80.primaryScenario)
+        assertEquals(escape10.timeToImpactMinutes, escape80.timeToImpactMinutes)
+
+        // 10m-only current wind is lifted to 80m for the report.
+        val lifted = MountaineeringHelper.evaluateSafety(
+            current = calmCurrent(
+                windSpeed10m = 40.0,
+                windSpeed80m = null,
+                windGusts10m = 40.0
+            ),
+            hourly = null,
+            altitudeOverride = 3000
+        )
+        assertEquals(wind80From10, lifted.windSpeedKmH, 0.01)
+
+        // 80m-only current wind with missing gust derives 10m wind vertically,
+        // then applies the CAPE gust factor (40 * 1.35 = 54), not 80m * 1.35.
+        val gustFallback = MountaineeringHelper.evaluateSafety(
+            current = calmCurrent(
+                windSpeed10m = 0.0,
+                windSpeed80m = wind80From10,
+                windGusts10m = null
+            ),
+            hourly = null,
+            altitudeOverride = 3000
+        )
+        assertEquals(wind80From10, gustFallback.windSpeedKmH, 0.01)
+        assertTrue(
+            gustFallback.riskAssessmentBasics.any { it.contains("تندبادهای لحظه‌ای: ۵۴") }
+        )
+    }
+
+    @Test
+    fun escapeWindowIncludesThirdHourAndPressureDropUsesFullWindow() {
+        val times = listOf(
+            "2026-08-15T12:00",
+            "2026-08-15T13:00",
+            "2026-08-15T14:00",
+            "2026-08-15T15:00"
+        )
+        val current = calmCurrent(time = times.first())
+        val base = calmHourly(times)
+
+        val lateWind = base.copy(
+            windSpeed10m = listOf(0.0, 0.0, 0.0, 40.0),
+            windSpeed80m = listOf(null, null, null, null),
+            windGusts10m = listOf(0.0, 0.0, 0.0, 40.0)
+        )
+        val lateEscape = MountaineeringHelper.calculateEscapeStrategy(
+            current, lateWind, 0, null, 3000.0, 3000.0, 1500.0
+        )
+        assertEquals("GALE_WIND", lateEscape.primaryScenario)
+        assertEquals(180, lateEscape.timeToImpactMinutes)
+
+        val pressureDrop = base.copy(
+            surfacePressure = listOf(700.0, 700.0, 700.0, 697.0)
+        )
+        val pressureEscape = MountaineeringHelper.calculateEscapeStrategy(
+            current, pressureDrop, 0, null, 3000.0, 3000.0, 1500.0
+        )
+        assertEquals("DESCEND_IMMEDIATELY", pressureEscape.action)
+        assertEquals(180, pressureEscape.timeToImpactMinutes)
+        assertTrue(pressureEscape.reason.contains("افت شدید فشار بارومتریک"))
+    }
+
+    @Test
+    fun lowPressureAtLowAltitudeUsesCurrentLevelHypoxiaCopy() {
+        val report = MountaineeringHelper.evaluateSafety(
+            current = calmCurrent(temperature2m = 2.0, surfacePressure = 500.0),
+            hourly = null,
+            altitudeOverride = 2000
+        )
+        assertTrue(
+            report.environmentalHazards.any { it.contains("ریسک حیاتی هیپوکسی در تراز فعلی") }
+        )
+        assertFalse(report.environmentalHazards.any { it.contains("در ارتفاع بسیار بالا") })
+        assertTrue(
+            report.riskAssessmentBasics.any {
+                it.contains("کاهش بحرانی اکسیژن موثر به دلیل فشار جوی پایین")
+            }
+        )
+    }
+
+    @Test
+    fun explicitSnowfallWinsOverWarmWetBulbPhase() {
+        val time = "2026-08-15T02:00"
+        val warmDry = CurrentWeather(
+            time = time,
+            temperature2m = 20.0,
+            relativeHumidity2m = 20.0,
+            windSpeed10m = 0.0,
+            windSpeed80m = 0.0,
+            windGusts10m = 0.0,
+            precipitation = 0.0,
+            snowfall = 0.0,
+            weatherCode = 1,
+            surfacePressure = 700.0,
+            visibility = 20000.0,
+            cloudCover = 10.0,
+            isDay = 0
+        )
+        val noSnow = MountaineeringHelper.evaluateSafety(
+            current = warmDry,
+            hourly = null,
+            altitudeOverride = 3000
+        )
+        val explicitSnow = MountaineeringHelper.evaluateSafety(
+            current = warmDry.copy(snowfall = 3.0),
+            hourly = null,
+            altitudeOverride = 3000
+        )
+        assertFalse(noSnow.status == SafetyStatus.RED)
+        assertEquals(SafetyStatus.RED, explicitSnow.status)
     }
 }

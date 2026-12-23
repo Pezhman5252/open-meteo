@@ -28,7 +28,8 @@ class DailyRiskTest {
         precipSum: Double = 0.0,
         snowfall: Double = 0.0,
         weatherCode: Int = 0,
-        uv: Double = 1.0
+        uv: Double = 1.0,
+        humidityPct: Double? = null
     ) = evaluateDailyRisks(
         tempMaxC = tempMax,
         tempMinC = tempMin,
@@ -41,7 +42,8 @@ class DailyRiskTest {
         precipitationSumMm = precipSum,
         snowfallSumCm = snowfall,
         weatherCode = weatherCode,
-        uvIndex = uv
+        uvIndex = uv,
+        humidityPct = humidityPct
     )
 
     private fun hourly(
@@ -168,6 +170,41 @@ class DailyRiskTest {
         assertEquals(RiskLevel.CAUTION, daily(snowfall = 0.0, tempMin = -1.0, precipSum = 7.0).snowfall)
         // Above freezing, missing snowfall is not invented.
         assertEquals(RiskLevel.SAFE, daily(snowfall = 0.0, tempMin = 5.0, precipSum = 20.0).snowfall)
+    }
+
+    @Test
+    fun dailySnowPhaseUsesWetBulbWhenHumidityIsProvided() {
+        // Dry air temperature 1°C is above the old 0.5°C cutoff, but at 90%
+        // humidity the wet-bulb temperature (~0.1°C) confirms snow.
+        val wetBulbSnow = daily(
+            snowfall = 0.0,
+            tempMin = 1.0,
+            precipSum = 7.0,
+            humidityPct = 90.0
+        )
+        assertEquals(RiskLevel.CAUTION, wetBulbSnow.snowfall)
+
+        // Saturated air at 1°C has wet-bulb above 0.5°C, so no snow is invented.
+        val saturatedRain = daily(
+            snowfall = 0.0,
+            tempMin = 1.0,
+            precipSum = 7.0,
+            humidityPct = 100.0
+        )
+        assertEquals(RiskLevel.SAFE, saturatedRain.snowfall)
+
+        // An explicit API snowfall observation always wins over phase derivation.
+        val explicitSnow = daily(
+            snowfall = 30.0,
+            tempMin = 20.0,
+            precipSum = 0.0,
+            humidityPct = 20.0
+        )
+        assertEquals(RiskLevel.DANGER, explicitSnow.snowfall)
+
+        // Without humidity the legacy dry-bulb fallback remains compatible.
+        val legacy = daily(snowfall = 0.0, tempMin = 1.0, precipSum = 7.0)
+        assertEquals(RiskLevel.SAFE, legacy.snowfall)
     }
 
     @Test

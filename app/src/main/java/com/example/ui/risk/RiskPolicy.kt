@@ -151,6 +151,33 @@ object RiskPolicy {
         }
     }
 
+    /**
+     * Continuous 0..100 wind severity score anchored to the same altitude-aware
+     * thresholds as [wind]/[windSpeed]/[windGust]. The score starts at zero at
+     * the caution threshold, reaches the hazard danger band (60) exactly at the
+     * policy danger threshold, and rises toward 100 beyond it.
+     */
+    fun windRiskScore(speedKmh: Double, gustsKmh: Double, altitudeM: Int): Int {
+        val t = windThresholds(altitudeM)
+        val speed = if (speedKmh.isFinite()) speedKmh.coerceAtLeast(0.0) else 0.0
+        val gusts = if (gustsKmh.isFinite()) gustsKmh.coerceAtLeast(0.0) else 0.0
+        val effectiveGusts = maxOf(gusts, speed * 1.30)
+
+        fun score(value: Double, caution: Double, danger: Double): Int {
+            val gap = (danger - caution).coerceAtLeast(1.0)
+            return when {
+                value <= caution -> 0
+                value < danger -> (60.0 * (value - caution) / gap).toInt()
+                value < danger + gap -> (60.0 + 25.0 * (value - danger) / gap).toInt()
+                else -> minOf(100, (85.0 + 15.0 * (value - danger - gap) / (2.0 * gap)).toInt())
+            }
+        }
+
+        val speedRisk = score(speed, t.cautionSpeed, t.dangerSpeed)
+        val gustRisk = score(effectiveGusts, t.cautionGust, t.dangerGust)
+        return maxOf(speedRisk, gustRisk).coerceIn(0, 100)
+    }
+
     /** Cold risk from the actual air temperature alone. */
     fun coldAir(airC: Double): RiskLevel = when {
         airC <= COLD_DANGER_AIR_C -> RiskLevel.DANGER
