@@ -7292,7 +7292,14 @@ fun CurrentWeatherSection(
         val windChillVal = MountaineeringHelper.calculateWindChill(current.temperature2m, windSpeed80mVal, isNight = isNightCurrent)
         val freezingLevelVal = current.freezingLevelHeight?.toInt() ?: MountaineeringHelper.estimateFreezingLevel(current.temperature2m, altitude)
         
-        val isSnowCoverPresent = (current.snowfall ?: 0.0) > 0.0 || 
+        val wetBulbAtLevel = MountaineeringHelper.wetBulbTemp(current.temperature2m, humidityVal)
+        val rawSnowfallVal = (current.snowfall ?: 0.0).let { if (it.isFinite() && it > 0.0) it else 0.0 }
+        // Phase follows the selected altitude: when the wet-bulb temperature is
+        // above freezing, fresh precipitation falls as rain rather than snow.
+        // This phased value also drives UV albedo so snow-cover detection never
+        // disagrees with the snowfall gauge right next to it.
+        val snowfallVal = if (rawSnowfallVal > 0.0 && wetBulbAtLevel > 0.5) 0.0 else rawSnowfallVal
+        val isSnowCoverPresent = snowfallVal > 0.0 ||
             (current.snowDepth ?: 0.0) > 0.0 || 
             ((current.precipitation ?: 0.0) > 0.0 && current.temperature2m <= 0.5)
         // همراستا با زنجیرهی آفست استاندارد اپ (resolvePeakOffset) — جدول فقط fallback
@@ -7309,7 +7316,7 @@ fun CurrentWeatherSection(
             altitude = altitude,
             mountainAltitude = mountain.altitude,
             snowCover = isSnowCoverPresent,
-            snowfallRate = current.snowfall,
+            snowfallRate = snowfallVal,
             offsetHours = offsetHours
         )
         
@@ -7332,10 +7339,15 @@ fun CurrentWeatherSection(
         val uvStat = when (uvLevel) {
             RiskLevel.DANGER -> "بسیار زیاد (خطر پوست)"
             RiskLevel.CAUTION -> "متوسط تا زیاد (عینک)"
-            RiskLevel.SAFE -> if (isNightCurrent || uvIndexVal <= 0.0) "بدون پرتو (شب)" else "کم و ایمن"
+            RiskLevel.SAFE -> when {
+                isNightCurrent -> "بدون پرتو (شب)"
+                uvIndexVal <= 0.0 -> "بدون تابش مؤثر"
+                else -> "کم و ایمن"
+            }
         }
         val uvHintText = when {
-            isNightCurrent || uvIndexVal <= 0.0 -> "بدون تابش خورشیدی در شب"
+            isNightCurrent -> "بدون تابش خورشیدی در شب"
+            uvIndexVal <= 0.0 -> "بدون تابش خورشیدی مؤثر"
             isSnowCoverPresent -> "تشدید با بازتاب برف و ارتفاع"
             else -> "تعدیل‌شده برای ارتفاع تراز"
         }
@@ -7386,12 +7398,7 @@ fun CurrentWeatherSection(
         val hourlyIndex = MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
         val capeVal = current.cape ?: hourly?.cape?.getOrNull(hourlyIndex) ?: 0.0
 
-        // Snowfall stats and accumulation tracking. Phase follows the selected
-        // altitude: when the wet-bulb temperature is above freezing, fresh
-        // precipitation falls as rain rather than snow.
-        val wetBulbAtLevel = MountaineeringHelper.wetBulbTemp(current.temperature2m, humidityVal)
-        val rawSnowfallVal = current.snowfall ?: 0.0
-        val snowfallVal = if (rawSnowfallVal > 0.0 && wetBulbAtLevel > 0.5) 0.0 else rawSnowfallVal
+        // Snowfall stats and accumulation tracking (phase already resolved above).
         val snowfallLevel = RiskPolicy.snowfall(snowfallVal, RiskPolicy.Period.HOURLY)
         val snowfallWarn = when (snowfallLevel) {
             RiskLevel.DANGER -> "بحران بهمن و کولاک"
@@ -7494,8 +7501,22 @@ fun CurrentWeatherSection(
     val dewPointSign = if (stats.dewPoint < 0) "−" else ""
     val dewPointValueText = "\u200E$dewPointSign$dewPointAbs°C"
     val spreadValueText = "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.spread))}°C"
-    val snowfallPattern = if (stats.snowfall % 1.0 == 0.0) "%.0f" else "%.1f"
-    val snowfallValueText = "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, snowfallPattern, stats.snowfall))} سانتی‌متر"
+    val snowfallValueText = when {
+        stats.snowfall <= 0.0 -> "۰ سانتی‌متر"
+        stats.snowfall >= 0.1 -> {
+            val snowfallPattern = if (stats.snowfall >= 1.0 && stats.snowfall % 1.0 == 0.0) "%.0f" else "%.1f"
+            "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, snowfallPattern, stats.snowfall))} سانتی‌متر"
+        }
+        // Keep trace accumulations visibly non-zero instead of rounding to "۰.۰".
+        stats.snowfall >= 0.01 -> {
+            val traceText = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.2f", stats.snowfall))
+            "$traceText سانتی‌متر"
+        }
+        else -> {
+            val traceText = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.3f", stats.snowfall))
+            "$traceText سانتی‌متر"
+        }
+    }
     val uvFormatted = if (stats.uvIndex <= 0.0) {
         "۰.۰ UVI"
     } else {
