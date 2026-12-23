@@ -1149,154 +1149,19 @@ fun HomeScreenContent(
         }
     }
 
-    // Compute altitude step meteorological metrics dynamically using physical and barometric lapse rates
-    val adjustedCurrent = remember(weather.current, weather.hourly, weather.utcOffsetSeconds, mountain, activeAltitude) {
+    // Compute altitude step meteorological metrics dynamically using the same
+    // lapse-rate / relative-layer wind / wet-bulb phase contract as the safety core.
+    val adjustedCurrent = remember(weather.current, weather.hourly, weather.utcOffsetSeconds, weather.hourlyUnits, mountain, activeAltitude) {
         val current = weather.current ?: return@remember null
-        val diff = mountain.altitude - activeAltitude
-
-        // همراستا با زنجیره‌ی آفست استاندارد اپ (resolvePeakOffset) — متادیتای DST-aware
-        val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
-            apiUtcOffsetSeconds = weather.utcOffsetSeconds,
-            name = mountain.name,
-            latitude = mountain.latitude,
-            longitude = mountain.longitude
-        )
-        val currentHourIdx = MountaineeringHelper.findHourlyIndexForCurrent(
-            current = current,
+        MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+            cur = current,
             hourly = weather.hourly,
-            offsetHours = offsetHours
-        )
-
-        // 1. Temperature scales with the standard lapse rate (+0.65°C per 100 meters down)
-        val adjTemp = current.temperature2m + (diff * 0.0065)
-
-        // 2. Wind speeds using Power Law + worst-case safety floor, matching the hero card.
-        // When the API omits wind, fall back to the current hourly value (or conservative 12 km/h).
-        val hourlyWindFallback = weather.hourly?.windSpeed10m?.getOrNull(currentHourIdx) ?: 0.0
-        val baseWind10m = when {
-            current.windSpeed10m > 0.0 -> current.windSpeed10m
-            hourlyWindFallback > 0.0 -> hourlyWindFallback
-            else -> 12.0
-        }
-        val peakWind80m = maxOf(current.windSpeed80m ?: current.windSpeed10m, baseWind10m)
-
-        // استفاده از Power Law برای باد (نسبت ارتفاع هدف به ارتفاع پایه)
-        val adjWind80m = maxOf(
-            MountaineeringHelper.adjustWindWithAltitude(
-                referenceWind = peakWind80m,
-                referenceElevation = mountain.altitude.toDouble(),
-                targetAltitude = activeAltitude.toDouble(),
-                alpha = null
-            ),
-            baseWind10m
-        )
-
-        val adjWind10m = maxOf(
-            MountaineeringHelper.adjustWindWithAltitude(
-                referenceWind = baseWind10m,
-                referenceElevation = mountain.altitude.toDouble(),
-                targetAltitude = activeAltitude.toDouble(),
-                alpha = null
-            ),
-            baseWind10m
-        )
-
-        // فشار با دمای تصحیح‌شده و QNH محلی
-        val qnhVal = current.pressureMsl ?: 1013.25
-        val adjPressure = MountaineeringHelper.calculateBarometricPressure(
-            basePressure = current.surfacePressure,
-            baseTemp = current.temperature2m,
-            baseAltitude = mountain.altitude,
+            mountainAltitude = mountain.altitude,
             targetAltitude = activeAltitude,
-            targetTemp = adjTemp,
-            qnh = qnhVal
-        )
-
-        // رطوبت: تصحیح با ارتفاع
-        val humidityVal = current.relativeHumidity2m ?: 50.0
-        val basePressureAtMountain = current.surfacePressure
-            ?: MountaineeringHelper.calculateBarometricPressure(
-                basePressure = null,
-                baseTemp = current.temperature2m,
-                baseAltitude = mountain.altitude,
-                targetAltitude = mountain.altitude,
-                qnh = qnhVal
-            )
-        val adjHumidity = MountaineeringHelper.adjustHumidityWithAltitude(
-            baseHumidity = humidityVal,
-            baseTemp = current.temperature2m,
-            basePressure = basePressureAtMountain,
-            targetTemp = adjTemp,
-            targetPressure = adjPressure
-        )
-
-        val adjDewPoint = MountaineeringHelper.calculateDewPoint(adjTemp, adjHumidity)
-
-        // Apparent Temperature: same composite model as the hero card (wind chill / heat index)
-        val adjApparent = MountaineeringHelper.calculateApparentTemperature(
-            temp = adjTemp,
-            windSpeed = adjWind80m,
-            humidity = adjHumidity,
-            isNight = false
-        )
-
-        // Gusts — power-law + safety floor (never below CAPE-scaled local ridge wind)
-        val gustFactor = MountaineeringHelper.calculateDynamicGustFactor(current.cape)
-        val baseWindGusts = current.windGusts10m ?: (baseWind10m * gustFactor)
-        val adjWindGusts = maxOf(
-            MountaineeringHelper.adjustWindWithAltitude(
-                referenceWind = baseWindGusts,
-                referenceElevation = mountain.altitude.toDouble(),
-                targetAltitude = activeAltitude.toDouble(),
-                alpha = null
-            ),
-            adjWind80m * gustFactor
-        )
-
-        // Visibility & Cloud Cover fallbacks — زنجیرهی آفست استاندارد (متادیتای DST-aware)
-        val fallbackVisibility = weather.hourly?.visibility?.getOrNull(currentHourIdx)
-        val fallbackCloudCover = weather.hourly?.cloudCover?.getOrNull(currentHourIdx)?.toDouble()
-
-        val adjVisibility = current.visibility ?: fallbackVisibility
-        val adjCloudCover = current.cloudCover ?: fallbackCloudCover
-        
-        // تفکیک فاز بارش بر اساس دمای مرطوب (Wet-Bulb) مطابق استاندارد WMO به‌جای دمای خشک سطحی:
-        // - دمای مرطوب زیر ۱- درجه → بارش جامد (برف)
-        // - دمای مرطوب بالای ۰.۵+ درجه → بارش مایع (باران)
-        // - بازه میانی (باران یخ‌زده/بارش مخلوط) → کد وضعیت اصلی حفظ می‌شود
-        val adjWetBulb = MountaineeringHelper.wetBulbTemp(adjTemp, adjHumidity)
-        var finalWeatherCode = current.weatherCode
-        when {
-            adjWetBulb < -1.0 -> {
-                finalWeatherCode = when (finalWeatherCode) {
-                    51, 61, 80 -> 71
-                    53, 63, 81 -> 73
-                    55, 65, 82 -> 75
-                    else -> finalWeatherCode
-                }
-            }
-            adjWetBulb > 0.5 -> {
-                finalWeatherCode = when (finalWeatherCode) {
-                    71, 85 -> 61
-                    73, 86 -> 63
-                    75 -> 65
-                    else -> finalWeatherCode
-                }
-            }
-        }
-
-        current.copy(
-            temperature2m = adjTemp,
-            apparentTemperature = adjApparent,
-            relativeHumidity2m = adjHumidity,
-            windSpeed80m = adjWind80m,
-            windSpeed10m = adjWind10m,
-            surfacePressure = adjPressure,
-            dewPoint2m = adjDewPoint,
-            windGusts10m = adjWindGusts,
-            visibility = adjVisibility,
-            cloudCover = adjCloudCover,
-            weatherCode = finalWeatherCode
+            mountainName = mountain.name,
+            lat = mountain.latitude,
+            lon = mountain.longitude,
+            apiUtcOffsetSeconds = weather.utcOffsetSeconds
         )
     }
 
@@ -1428,6 +1293,7 @@ fun HomeScreenContent(
                             daily = weather.daily,
                             altitude = activeAltitude,
                             mountain = mountain,
+                            units = weather.hourlyUnits,
                             apiUtcOffsetSeconds = weather.utcOffsetSeconds
                         )
                     }
@@ -1457,6 +1323,7 @@ fun HomeScreenContent(
                             altitude = activeAltitude,
                             mountain = mountain,
                             daily = weather.daily,
+                            units = weather.hourlyUnits,
                             apiUtcOffsetSeconds = weather.utcOffsetSeconds,
                             minuteTick = minuteTick
                         )
@@ -1473,6 +1340,7 @@ fun HomeScreenContent(
                         mountain = mountain,
                         selectedDaysCount = goldenWindowDaysCount,
                         onDaysCountChanged = { days -> viewModel.setGoldenWindowDaysCount(days) },
+                        units = weather.hourlyUnits,
                         apiUtcOffsetSeconds = weather.utcOffsetSeconds,
                         minuteTick = minuteTick
                     )
@@ -1601,50 +1469,73 @@ fun findGoldenWindows(
     altitude: Int,
     mountain: MountainEntity,
     startIdxParam: Int = 0,
-    endIdxParam: Int = 24
+    endIdxParam: Int = 24,
+    units: com.example.data.remote.WeatherUnits? = null
 ): List<GoldenWindow> {
     if (hourly == null) return emptyList()
 
     val startIdx = startIdxParam.coerceAtLeast(0)
     val endIdx = endIdxParam.coerceAtMost(hourly.time.size)
 
-    val diff = mountain.altitude - altitude
+    val sourceElev = mountain.altitude.toDouble()
+    val targetElev = altitude.toDouble()
+    val lapseOffset = (sourceElev - targetElev) * 0.0065
+    val tempUnit = units?.temperature2m ?: "°C"
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+    val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+    val precipUnit = units?.precipitation ?: "mm"
+    val snowUnit = units?.snowfall ?: "cm"
 
     val windows = mutableListOf<GoldenWindow>()
     var currentWindow: GoldenWindow? = null
 
     for (i in startIdx until endIdx) {
-        val rawTemp = hourly.temperature2m.getOrNull(i) ?: 0.0
-        val adjTemp = rawTemp + (diff * 0.0065)
-        val rawWind = hourly.windSpeed10m?.getOrNull(i) ?: 0.0
-        val rawWind80 = hourly.windSpeed80m?.getOrNull(i) ?: rawWind
-        val adjWind = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = rawWind80,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = altitude.toDouble(),
-            alpha = null
-        )
+        val rawTemp = MountaineeringHelper.normalizeTemperature(hourly.temperature2m.getOrNull(i), tempUnit)
+        val adjTemp = rawTemp + lapseOffset
+        val rawWind10 = MountaineeringHelper.normalizeWindSpeed(hourly.windSpeed10m?.getOrNull(i), windUnit)
+        val rawWind80 = hourly.windSpeed80m?.getOrNull(i)?.let {
+            MountaineeringHelper.normalizeWindSpeed(it, wind80Unit)
+        }
+        val adjWind10 = MountaineeringHelper.adjustWindForAltitudeLayer(rawWind10, sourceElev, targetElev, 10.0)
+        val adjWind = if (rawWind80 != null) {
+            MountaineeringHelper.adjustWindForAltitudeLayer(rawWind80, sourceElev, targetElev, 80.0)
+        } else {
+            adjWind10
+        }
+        val humidity = hourly.relativeHumidity2m?.getOrNull(i)
         val isNight = hourly.isDay?.getOrNull(i) == 0
-        val windChill = MountaineeringHelper.calculateWindChill(adjTemp, adjWind, isNight = isNight)
-        val precipitation = hourly.precipitation?.getOrNull(i) ?: 0.0
-        val visibility = hourly.visibility?.getOrNull(i) ?: -1.0
+        val apparent = MountaineeringHelper.calculateApparentTemperature(
+            temp = adjTemp,
+            windSpeed = adjWind10,
+            humidity = humidity ?: 60.0,
+            isNight = isNight
+        )
+        val precipitation = MountaineeringHelper.normalizePrecipitation(
+            hourly.precipitation?.getOrNull(i),
+            precipUnit
+        )
+        val visibility = MountaineeringHelper.resolveVisibilityMeters(hourly.visibility?.getOrNull(i))
 
-        val cape = hourly.cape?.getOrNull(i) ?: 0.0
-        val cloudCover = hourly.cloudCover?.getOrNull(i) ?: 0.0
-        val freezingLevel = hourly.freezingLevelHeight?.getOrNull(i) ?: 0.0
-        val weatherCode = hourly.weatherCode.getOrNull(i) ?: 0
+        val cape = MountaineeringHelper.sanitizeCape(hourly.cape?.getOrNull(i))
+        val cloudCover = hourly.cloudCover?.getOrNull(i)
+            ?.takeIf { it.isFinite() && it >= 0.0 }?.coerceIn(0.0, 100.0) ?: 0.0
+        val freezingLevel = hourly.freezingLevelHeight?.getOrNull(i)
+            ?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        val rawWeatherCode = hourly.weatherCode.getOrNull(i) ?: 0
+        val weatherCode = MountaineeringHelper.adjustWeatherCodeForPhase(rawWeatherCode, adjTemp, humidity)
 
         // تصحیح ارتفاع تندباد نیز مانند سرعت باد — تا هر دو کمیت در تراز صعود
         // مقایسه شوند؛ در غیر این صورت در ترازهای پایینتر، باد relaxed میشد ولی
         // تندباد در سطح قله باقی میماند (ناسازگاری فیزیکی)
-        val rawGustsAdjInput = hourly.windGusts10m?.getOrNull(i)
-            ?: (adjWind * MountaineeringHelper.calculateDynamicGustFactor(cape))
-        val adjWindGusts = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = rawGustsAdjInput,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = altitude.toDouble(),
-            alpha = null
-        )
+        val explicitGust = hourly.windGusts10m?.getOrNull(i)?.let {
+            MountaineeringHelper.normalizeWindSpeed(it, gustUnit)
+        }
+        val adjWindGusts = if (explicitGust != null) {
+            MountaineeringHelper.adjustWindForAltitudeLayer(explicitGust, sourceElev, targetElev, 10.0)
+        } else {
+            adjWind * MountaineeringHelper.calculateDynamicGustFactor(cape)
+        }
 
         val lightningRisk = MountaineeringHelper.calculateLightningRisk(
             cape = cape,
@@ -1658,7 +1549,7 @@ fun findGoldenWindows(
 
         val precipProb = hourly.precipitationProbability?.getOrNull(i) ?: 0
         val windGusts = adjWindGusts
-        val snowfall = MountaineeringHelper.normalizeSnowfallCm(hourly.snowfall?.getOrNull(i))
+        val snowfall = MountaineeringHelper.normalizeSnowfallCm(hourly.snowfall?.getOrNull(i), snowUnit)
 
         // Dynamic safety thresholds strictly adjusted by summit/target altitude
         val maxWindLimit = if (altitude >= 3800) 28.0 else if (altitude >= 2800) 35.0 else 40.0
@@ -1673,7 +1564,7 @@ fun findGoldenWindows(
         // (اسکیل §31: دادهی غایب ≠ دادهی خطرناک). اگر cloud_cover موجود است، از آن
         // بهعنوان شاخص جانبی استفاده میکنیم؛ فقط ابرهای پایینِ متراکم ناپسند تلقی میشوند.
         // اگر visibility موجود است، آستانهی سخت اعمال میشود.
-        val isVisSafe = if (hourly.visibility?.getOrNull(i) != null) {
+        val isVisSafe = if (visibility != null) {
             visibility >= minVisLimit
         } else {
             cloudCover < 70.0
@@ -1684,7 +1575,7 @@ fun findGoldenWindows(
                 adjWind <= maxWindLimit &&
                 windGusts <= maxGustLimit &&
                 isVisSafe &&
-                windChill >= minWindChillLimit &&
+                apparent >= minWindChillLimit &&
                 precipitation <= 0.05 &&   // Dry
                 snowfall <= 0.05 &&        // No active snowfall
                 precipProb <= 15 &&        // Low probability of precip
@@ -2428,15 +2319,41 @@ fun MountainHeroCard(
         }
     }
 
+    val activeAdjustedCurrent = remember(
+        current,
+        weather.hourly,
+        mountain.altitude,
+        activeAltitude,
+        mountain.name,
+        mountain.latitude,
+        mountain.longitude,
+        weather.utcOffsetSeconds
+    ) {
+        current?.let {
+            MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+                cur = it,
+                hourly = weather.hourly,
+                mountainAltitude = mountain.altitude,
+                targetAltitude = activeAltitude,
+                mountainName = mountain.name,
+                lat = mountain.latitude,
+                lon = mountain.longitude,
+                apiUtcOffsetSeconds = weather.utcOffsetSeconds
+            )
+        }
+    }
+
     // 1 & 2. Linear Altitude Interpolation with Worst-Case Safety Locking
     // Environmental Lapse Rate (0.0065°C/m) + Conservative Hypothermia Protection Lock
-    val activeTemp = remember(mountain.altitude, activeAltitude, peakTemp) {
-        val activeDiff = mountain.altitude - activeAltitude
-        val interpolatedTemp = peakTemp + (activeDiff * 0.0065)
-        if (activeAltitude > mountain.altitude) {
-            minOf(interpolatedTemp, peakTemp)
-        } else {
-            interpolatedTemp
+    val activeTemp = remember(activeAdjustedCurrent, mountain.altitude, activeAltitude, peakTemp) {
+        activeAdjustedCurrent?.temperature2m ?: run {
+            val activeDiff = mountain.altitude - activeAltitude
+            val interpolatedTemp = peakTemp + (activeDiff * 0.0065)
+            if (activeAltitude > mountain.altitude) {
+                minOf(interpolatedTemp, peakTemp)
+            } else {
+                interpolatedTemp
+            }
         }
     }
 
@@ -2466,63 +2383,72 @@ fun MountainHeroCard(
         )
     }
 
-    // Power Law Wind Scaling with Worst-Case Safety Lock (Always pick maximum wind for safety)
-    val activeWind = remember(peakWind80m, baseWind10m, mountain.altitude, activeAltitude) {
-        val calculatedWind = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = peakWind80m,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = activeAltitude.toDouble(),
-            alpha = null
-        )
-        maxOf(calculatedWind, baseWind10m)
-    }
-
-    val activeGusts = remember(baseGusts10m, current?.cape, mountain.altitude, activeAltitude, activeWind) {
-        // Power-law altitude scaling from the summit gust — same model as the wind,
-        // so gusts DO decrease on the lower slopes instead of staying pinned to the summit value.
-        val calculatedGusts = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = baseGusts10m,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = activeAltitude.toDouble(),
-            alpha = null
-        )
-        // No summit-value floor here. Only enforce the physical invariant that a gust is
-        // never weaker than the CAPE-scaled local wind (which itself already varies by altitude).
-        maxOf(calculatedGusts, activeWind * MountaineeringHelper.calculateDynamicGustFactor(current?.cape))
-    }
-
-    val activePressure = remember(current, mountain.altitude, activeAltitude, activeTemp) {
-        if (current != null) {
-            val qnhVal = current.pressureMsl ?: 1013.25
-            MountaineeringHelper.calculateBarometricPressure(
-                basePressure = current.surfacePressure,
-                baseTemp = current.temperature2m,
-                baseAltitude = mountain.altitude,
-                targetAltitude = activeAltitude,
-                targetTemp = activeTemp,
-                qnh = qnhVal
+    // Shared altitude model: hero readout uses the same relative-layer wind/gust,
+    // lapse temperature, pressure and apparent-temperature core as the safety engine.
+    val activeWind = remember(activeAdjustedCurrent, peakWind80m, baseWind10m, mountain.altitude, activeAltitude) {
+        activeAdjustedCurrent?.let { it.windSpeed80m ?: it.windSpeed10m ?: 0.0 } ?: run {
+            val calculatedWind = MountaineeringHelper.adjustWindWithAltitude(
+                referenceWind = peakWind80m,
+                referenceElevation = mountain.altitude.toDouble(),
+                targetAltitude = activeAltitude.toDouble(),
+                alpha = null
             )
-        } else {
-            1013.25 * Math.pow(1.0 - 0.0000225577 * activeAltitude, 5.25588)
+            maxOf(calculatedWind, baseWind10m)
         }
     }
 
-    val activeHumidity = remember(current, mountain.altitude, activeAltitude, activeTemp, activePressure) {
-        val baseHumidity = (current?.relativeHumidity2m ?: 50.0).toDouble()
-        val qnhVal = current?.pressureMsl ?: 1013.25
-        val basePressure = current?.surfacePressure ?: MountaineeringHelper.calculateBarometricPressure(null, peakTemp, mountain.altitude, mountain.altitude, qnh = qnhVal)
-        MountaineeringHelper.adjustHumidityWithAltitude(
-            baseHumidity = baseHumidity,
-            baseTemp = peakTemp,
-            basePressure = basePressure,
-            targetTemp = activeTemp,
-            targetPressure = activePressure
-        )
+    val activeGusts = remember(activeAdjustedCurrent, baseGusts10m, current?.cape, mountain.altitude, activeAltitude, activeWind) {
+        activeAdjustedCurrent?.windGusts10m ?: run {
+            // Power-law altitude scaling from the summit gust — same model as the wind,
+            // so gusts DO decrease on the lower slopes instead of staying pinned to the summit value.
+            val calculatedGusts = MountaineeringHelper.adjustWindWithAltitude(
+                referenceWind = baseGusts10m,
+                referenceElevation = mountain.altitude.toDouble(),
+                targetAltitude = activeAltitude.toDouble(),
+                alpha = null
+            )
+            // No summit-value floor here. Only enforce the physical invariant that a gust is
+            // never weaker than the CAPE-scaled local wind (which itself already varies by altitude).
+            maxOf(calculatedGusts, activeWind * MountaineeringHelper.calculateDynamicGustFactor(current?.cape))
+        }
+    }
+
+    val activePressure = remember(activeAdjustedCurrent, current, mountain.altitude, activeAltitude, activeTemp) {
+        activeAdjustedCurrent?.surfacePressure ?: run {
+            if (current != null) {
+                val qnhVal = current.pressureMsl ?: 1013.25
+                MountaineeringHelper.calculateBarometricPressure(
+                    basePressure = current.surfacePressure,
+                    baseTemp = current.temperature2m,
+                    baseAltitude = mountain.altitude,
+                    targetAltitude = activeAltitude,
+                    targetTemp = activeTemp,
+                    qnh = qnhVal
+                )
+            } else {
+                1013.25 * Math.pow(1.0 - 0.0000225577 * activeAltitude, 5.25588)
+            }
+        }
+    }
+
+    val activeHumidity = remember(activeAdjustedCurrent, current, mountain.altitude, activeAltitude, activeTemp, activePressure) {
+        activeAdjustedCurrent?.relativeHumidity2m ?: run {
+            val baseHumidity = (current?.relativeHumidity2m ?: 50.0).toDouble()
+            val qnhVal = current?.pressureMsl ?: 1013.25
+            val basePressure = current?.surfacePressure ?: MountaineeringHelper.calculateBarometricPressure(null, peakTemp, mountain.altitude, mountain.altitude, qnh = qnhVal)
+            MountaineeringHelper.adjustHumidityWithAltitude(
+                baseHumidity = baseHumidity,
+                baseTemp = peakTemp,
+                basePressure = basePressure,
+                targetTemp = activeTemp,
+                targetPressure = activePressure
+            )
+        }
     }
 
     // 6. RealFeel Composite (Wind Chill for cold, Heat Index for hot, Dry Bulb otherwise)
-    val activeApparent = remember(activeTemp, activeWind, activeHumidity) {
-        MountaineeringHelper.calculateApparentTemperature(
+    val activeApparent = remember(activeAdjustedCurrent, activeTemp, activeWind, activeHumidity) {
+        activeAdjustedCurrent?.apparentTemperature ?: MountaineeringHelper.calculateApparentTemperature(
             temp = activeTemp,
             windSpeed = activeWind,
             humidity = activeHumidity,
@@ -3727,14 +3653,40 @@ fun MountainHeroCard(
                         // visible altitude chip. Behaviour is identical to the
                         // original per-composition computation — only the
                         // re-computation cost moves off the scroll path.
-                        // Calculate temperature at this step
-                        val tempAtStep = remember(step, peakTemp, mountain.altitude) {
-                            peakTemp + ((mountain.altitude - step) * 0.0065)
+                        // Single shared altitude-adjusted snapshot drives every chip metric
+                        // and the per-step safety report, so displayed values can never drift
+                        // from the thresholds that color the chip.
+                        val stepCurrent = remember(
+                            weather.current,
+                            weather.hourly,
+                            weather.utcOffsetSeconds,
+                            step,
+                            mountain.altitude,
+                            mountain.name,
+                            mountain.latitude,
+                            mountain.longitude
+                        ) {
+                            weather.current?.let { cur ->
+                                MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+                                    cur = cur,
+                                    hourly = weather.hourly,
+                                    mountainAltitude = mountain.altitude,
+                                    targetAltitude = step,
+                                    mountainName = mountain.name,
+                                    lat = mountain.latitude,
+                                    lon = mountain.longitude,
+                                    apiUtcOffsetSeconds = weather.utcOffsetSeconds
+                                )
+                            }
                         }
 
-                        // ✅ Wind with Power Law (same worst-case floor as the hero readout for consistency)
-                        val estWindAtStep = remember(step, peakWind80m, baseWind10m, mountain.altitude) {
-                            maxOf(
+                        // Calculate temperature at this step
+                        val tempAtStep = remember(stepCurrent, step, peakTemp, mountain.altitude) {
+                            stepCurrent?.temperature2m ?: (peakTemp + ((mountain.altitude - step) * 0.0065))
+                        }
+
+                        val estWindAtStep = remember(stepCurrent, step, peakWind80m, baseWind10m, mountain.altitude) {
+                            stepCurrent?.let { it.windSpeed80m ?: it.windSpeed10m ?: 0.0 } ?: maxOf(
                                 MountaineeringHelper.adjustWindWithAltitude(
                                     referenceWind = peakWind80m,
                                     referenceElevation = mountain.altitude.toDouble(),
@@ -3745,38 +3697,42 @@ fun MountainHeroCard(
                             )
                         }
 
-                        val estPressureAtStep = remember(step, tempAtStep, weather.current, mountain.altitude) {
-                            val cur = weather.current
-                            val qnhVal = cur?.pressureMsl ?: 1013.25
-                            if (cur != null) {
-                                MountaineeringHelper.calculateBarometricPressure(
-                                    basePressure = cur.surfacePressure,
-                                    baseTemp = cur.temperature2m,
-                                    baseAltitude = mountain.altitude,
-                                    targetAltitude = step,
-                                    targetTemp = tempAtStep,
-                                    qnh = qnhVal
-                                )
-                            } else {
-                                1013.25 * Math.pow(1.0 - 0.0000225577 * step, 5.25588)
+                        val estPressureAtStep = remember(stepCurrent, step, tempAtStep, weather.current, mountain.altitude) {
+                            stepCurrent?.surfacePressure ?: run {
+                                val cur = weather.current
+                                val qnhVal = cur?.pressureMsl ?: 1013.25
+                                if (cur != null) {
+                                    MountaineeringHelper.calculateBarometricPressure(
+                                        basePressure = cur.surfacePressure,
+                                        baseTemp = cur.temperature2m,
+                                        baseAltitude = mountain.altitude,
+                                        targetAltitude = step,
+                                        targetTemp = tempAtStep,
+                                        qnh = qnhVal
+                                    )
+                                } else {
+                                    1013.25 * Math.pow(1.0 - 0.0000225577 * step, 5.25588)
+                                }
                             }
                         }
 
-                        val estHumidityAtStep = remember(step, tempAtStep, estPressureAtStep, weather.current, peakTemp, mountain.altitude) {
-                            val cur = weather.current
-                            val qnhVal = cur?.pressureMsl ?: 1013.25
-                            MountaineeringHelper.adjustHumidityWithAltitude(
-                                baseHumidity = (cur?.relativeHumidity2m ?: 50.0).toDouble(),
-                                baseTemp = peakTemp,
-                                basePressure = cur?.surfacePressure ?: MountaineeringHelper.calculateBarometricPressure(null, peakTemp, mountain.altitude, mountain.altitude, qnh = qnhVal),
-                                targetTemp = tempAtStep,
-                                targetPressure = estPressureAtStep
-                            )
+                        val estHumidityAtStep = remember(stepCurrent, step, tempAtStep, estPressureAtStep, weather.current, peakTemp, mountain.altitude) {
+                            stepCurrent?.relativeHumidity2m ?: run {
+                                val cur = weather.current
+                                val qnhVal = cur?.pressureMsl ?: 1013.25
+                                MountaineeringHelper.adjustHumidityWithAltitude(
+                                    baseHumidity = (cur?.relativeHumidity2m ?: 50.0).toDouble(),
+                                    baseTemp = peakTemp,
+                                    basePressure = cur?.surfacePressure ?: MountaineeringHelper.calculateBarometricPressure(null, peakTemp, mountain.altitude, mountain.altitude, qnh = qnhVal),
+                                    targetTemp = tempAtStep,
+                                    targetPressure = estPressureAtStep
+                                )
+                            }
                         }
 
                         // Apparent temperature (Windchill / Heat Index adjusted)
-                        val estApparentAtStep = remember(tempAtStep, estWindAtStep, estHumidityAtStep) {
-                            MountaineeringHelper.calculateApparentTemperature(
+                        val estApparentAtStep = remember(stepCurrent, tempAtStep, estWindAtStep, estHumidityAtStep) {
+                            stepCurrent?.apparentTemperature ?: MountaineeringHelper.calculateApparentTemperature(
                                 temp = tempAtStep,
                                 windSpeed = estWindAtStep,
                                 humidity = estHumidityAtStep,
@@ -3790,19 +3746,8 @@ fun MountainHeroCard(
                         }
 
                         // Dynamic local safety assessment of this altitude step
-                        val stepSafety = remember(weather.current, weather.hourly, weather.daily, step, mountain, weather.minutely15) {
-                            val cur = weather.current
-                            if (cur != null) {
-                                val stepCurrent = MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
-                                    cur = cur,
-                                    hourly = weather.hourly,
-                                    mountainAltitude = mountain.altitude,
-                                    targetAltitude = step,
-                                    mountainName = mountain.name,
-                                    lat = mountain.latitude,
-                                    lon = mountain.longitude,
-                                    apiUtcOffsetSeconds = weather.utcOffsetSeconds
-                                )
+                        val stepSafety = remember(stepCurrent, weather.hourly, weather.daily, step, mountain, weather.minutely15, weather.utcOffsetSeconds) {
+                            if (stepCurrent != null) {
                                 // زنجیرهی آفست استاندارد — قلل DSTدار هم ۱ ساعت خطا نمیگیرند
                                 val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
                                     apiUtcOffsetSeconds = weather.utcOffsetSeconds,
@@ -3843,30 +3788,10 @@ fun MountainHeroCard(
 
                         // 3-hour precipitation outlook for this altitude step, using the
                         // same altitude-adjusted snow/rain phase logic as the other cards.
-                        val stepPrecip = remember(
-                            weather.current,
-                            weather.hourly,
-                            weather.utcOffsetSeconds,
-                            step,
-                            mountain.altitude,
-                            mountain.name,
-                            mountain.latitude,
-                            mountain.longitude
-                        ) {
-                            val cur = weather.current
-                            if (cur == null) {
+                        val stepPrecip = remember(stepCurrent, weather.hourly, weather.utcOffsetSeconds, step, mountain.altitude, mountain.name, mountain.latitude, mountain.longitude) {
+                            if (stepCurrent == null) {
                                 null
                             } else {
-                                val stepCurrent = MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
-                                    cur = cur,
-                                    hourly = weather.hourly,
-                                    mountainAltitude = mountain.altitude,
-                                    targetAltitude = step,
-                                    mountainName = mountain.name,
-                                    lat = mountain.latitude,
-                                    lon = mountain.longitude,
-                                    apiUtcOffsetSeconds = weather.utcOffsetSeconds
-                                )
                                 val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
                                     apiUtcOffsetSeconds = weather.utcOffsetSeconds,
                                     name = mountain.name,
@@ -3874,7 +3799,7 @@ fun MountainHeroCard(
                                     longitude = mountain.longitude
                                 )
                                 val currentHourIdx = MountaineeringHelper.findHourlyIndexForCurrent(
-                                    current = cur,
+                                    current = stepCurrent,
                                     hourly = weather.hourly,
                                     offsetHours = offsetHours
                                 )
@@ -4431,8 +4356,7 @@ private fun formatAlertTimeRange(startTimeString: String, endTimeString: String,
 
 private fun buildHourlyAlerts(
     upcomingHoursRisks: List<UpcomingHourRisk>,
-    targetStatus: com.example.ui.util.SafetyStatus,
-    targetAltitude: Int = 2000
+    targetStatus: com.example.ui.util.SafetyStatus
 ): List<HourlySafetyAlert> {
     if (upcomingHoursRisks.isEmpty()) return emptyList()
 
@@ -4454,18 +4378,13 @@ private fun buildHourlyAlerts(
     }
 
     val baseTimeString = upcomingHoursRisks.firstOrNull()?.timeString ?: ""
-
-    // Dynamic Altitude-Dependent Safety Thresholds
-    val windRedThresh = if (targetAltitude >= 3800) 28.0 else if (targetAltitude >= 2800) 35.0 else 40.0
-    val windYellowThresh = windRedThresh * 0.70
-
-    val coldRedThresh = if (targetAltitude >= 3800) -12.0 else if (targetAltitude >= 2800) -15.0 else -18.0
-    val coldYellowThresh = coldRedThresh + 6.0
-
-    val visRedThresh = if (targetAltitude >= 3500) 1500.0 else if (targetAltitude >= 2500) 1000.0 else 800.0
-    val visYellowThresh = visRedThresh * 2.0
-
-    val avRedThresh = if (targetAltitude >= 2500) 50 else 65
+    // Alerts inherit the exact shared thresholds: red blocks need DANGER,
+    // yellow blocks need CAUTION, including altitude-aware wind levels.
+    val requiredLevel = when (targetStatus) {
+        com.example.ui.util.SafetyStatus.RED -> RiskLevel.DANGER
+        com.example.ui.util.SafetyStatus.YELLOW -> RiskLevel.CAUTION
+        com.example.ui.util.SafetyStatus.GREEN -> RiskLevel.SAFE
+    }
 
     data class RawAlert(
         val status: com.example.ui.util.SafetyStatus,
@@ -4494,16 +4413,25 @@ private fun buildHourlyAlerts(
         val maxWindRisk = block.maxOfOrNull { it.report.windRisk } ?: 0
         val maxWindSp = block.maxOfOrNull { it.report.windSpeedKmH } ?: 0.0
         val maxWhiteout = block.maxOfOrNull { it.report.whiteoutRisk } ?: 0
-        val minVis = block.minOfOrNull { it.report.visibilityMeters } ?: 10000.0
+        val minVis = block.mapNotNull { hour ->
+            hour.report.visibilityMeters.takeIf { it.isFinite() && it >= 0.0 }
+        }.minOrNull()
         val maxFrostbite = block.maxOfOrNull { it.report.frostbiteRisk } ?: 0
         val minWindChill = block.minOfOrNull { it.report.windChillC } ?: 0.0
         val maxAvalanche = block.maxOfOrNull { it.report.avalancheRisk } ?: 0
 
         val hazardItems = mutableListOf<HazardDetailItem>()
         var primaryIcon: androidx.compose.ui.graphics.vector.ImageVector? = null
+        var hasThunderHazard = false
+        var hasWindHazard = false
+        var hasAvalancheHazard = false
+        var hasVisibilityHazard = false
+        var hasColdHazard = false
 
-        // 1. Lightning / Storm
-        if (maxLightning >= 40 || maxCape >= 250.0) {
+        // 1. Lightning / Storm — central CAPE/thunder evidence or elevated lightning index
+        val hasThunderEvidence = block.any { it.risks.thunder.isAtLeast(requiredLevel) || it.risks.cape.isAtLeast(requiredLevel) }
+        if (hasThunderEvidence || maxLightning >= 40) {
+            hasThunderHazard = true
             val capeVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", maxCape))
             hazardItems.add(
                 HazardDetailItem(
@@ -4516,9 +4444,11 @@ private fun buildHourlyAlerts(
             if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Thunderstorm
         }
 
-        // 2. Wind
-        val isWindTriggered = if (targetStatus == com.example.ui.util.SafetyStatus.RED) maxWindSp >= windRedThresh || maxWindRisk >= 50 else maxWindSp >= windYellowThresh || maxWindRisk >= 30
+        // 2. Wind — central altitude-aware wind/gust levels or index
+        val isWindTriggered = block.any { it.risks.wind.isAtLeast(requiredLevel) || it.risks.gust.isAtLeast(requiredLevel) } ||
+            RiskPolicy.hazardIndex(maxWindRisk).isAtLeast(requiredLevel)
         if (isWindTriggered) {
+            hasWindHazard = true
             val windSpVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", maxWindSp))
             hazardItems.add(
                 HazardDetailItem(
@@ -4531,16 +4461,13 @@ private fun buildHourlyAlerts(
             if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Wind
         }
 
-        // 3. Avalanche
-        val isAvTriggered = if (targetStatus == com.example.ui.util.SafetyStatus.RED) maxAvalanche >= avRedThresh else maxAvalanche >= 30
+        // 3. Avalanche — shared hazard-index bands (30 caution / 60 danger)
+        val isAvTriggered = RiskPolicy.hazardIndex(maxAvalanche).isAtLeast(requiredLevel)
         if (isAvTriggered) {
-            val lvl = when (maxAvalanche) {
-                in 0..20 -> "۱"
-                in 21..40 -> "۲"
-                in 41..60 -> "۳"
-                in 61..80 -> "۴"
-                else -> "۵"
-            }
+            hasAvalancheHazard = true
+            val lvl = PersianDateHelper.formatToPersianDigits(
+                MountaineeringHelper.avalancheDangerLevel(maxAvalanche)
+            )
             hazardItems.add(
                 HazardDetailItem(
                     icon = androidx.compose.material.icons.Icons.Default.Landscape,
@@ -4552,29 +4479,39 @@ private fun buildHourlyAlerts(
             if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.Landscape
         }
 
-        // 4. Whiteout / Visibility
-        val isVisTriggered = if (targetStatus == com.example.ui.util.SafetyStatus.RED) minVis <= visRedThresh || maxWhiteout >= 50 else minVis <= visYellowThresh || maxWhiteout >= 30
+        // 4. Whiteout / Visibility — central visibility thresholds (1 km danger / 4 km caution) or index
+        val visLevel = RiskPolicy.visibility(minVis, null)
+        val isVisTriggered = (visLevel != null && visLevel.isAtLeast(requiredLevel)) ||
+            RiskPolicy.hazardIndex(maxWhiteout).isAtLeast(requiredLevel)
         if (isVisTriggered) {
-            val visKm = minVis / 1000.0
-            val visVal = if (minVis >= 1000.0) {
-                PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", visKm)) + " کیلومتر"
-            } else {
-                PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", minVis)) + " متر"
+            hasVisibilityHazard = true
+            val visVal = when {
+                minVis == null -> "نامشخص"
+                minVis >= 1000.0 -> PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.1f", minVis / 1000.0)
+                ) + " کیلومتر"
+                else -> PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.0f", minVis)
+                ) + " متر"
             }
             hazardItems.add(
                 HazardDetailItem(
                     icon = WeatherMetricIcons.Fog,
                     name = "وایت‌اوت و مه",
-                    metricText = "دید $visVal",
+                    metricText = if (minVis == null) "دید نامشخص" else "دید $visVal",
                     riskVal = maxWhiteout
                 )
             )
             if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Fog
         }
 
-        // 5. Frostbite / Severe Cold
-        val isColdTriggered = if (targetStatus == com.example.ui.util.SafetyStatus.RED) minWindChill <= coldRedThresh || maxFrostbite >= 50 else minWindChill <= coldYellowThresh || maxFrostbite >= 30
+        // 5. Frostbite / Severe Cold — shared apparent-temperature bands or index
+        val chillLevel = block.map { RiskPolicy.coldApparent(it.report.windChillC) }
+            .maxByOrNull { it.severity } ?: RiskLevel.SAFE
+        val isColdTriggered = chillLevel.isAtLeast(requiredLevel) ||
+            RiskPolicy.hazardIndex(maxFrostbite).isAtLeast(requiredLevel)
         if (isColdTriggered) {
+            hasColdHazard = true
             val absChill = kotlin.math.abs(minWindChill)
             val chillVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", absChill))
             val chillSign = if (minWindChill < 0) "−" else ""
@@ -4626,21 +4563,22 @@ private fun buildHourlyAlerts(
                 "مخاطرات چندگانه ($pCount عامل)"
             }
         }
-        val isMultiHazardSynergy = hazardItems.size >= 2 || (maxRiskIndex >= 60 && hazardItems.any { it.name.contains("باد") } && hazardItems.any { it.name.contains("سوزباد") || it.name.contains("وایت‌اوت") })
+        val isMultiHazardSynergy = hazardItems.size >= 2 ||
+            (maxRiskIndex >= 60 && hasWindHazard && (hasColdHazard || hasVisibilityHazard))
 
         val actionRecommendation = if (targetStatus == com.example.ui.util.SafetyStatus.RED) {
             when {
                 isMultiHazardSynergy -> "صعود را فوراً متوقف کرده و به سرعت به پناهگاه یا ترازهای پایین‌تر فرار کنید."
-                hazardItems.any { it.name.contains("صاعقه") } -> "صعود را اکیداً متوقف کرده و به سرعت به پناهگاه یا ترازهای پایین‌تر فرار کنید."
-                hazardItems.any { it.name.contains("بهمن") } -> "از شیب‌های بالای ۳۰ درجه و دیواره‌های برف‌گیر کاملاً فاصله بگیرید."
-                hazardItems.any { it.name.contains("طوفان") || it.name.contains("باد") } -> "صعود را متوقف کنید؛ از خط‌الرأس‌های بادگیر خارج شده و فرار کنید."
+                hasThunderHazard -> "صعود را اکیداً متوقف کرده و به سرعت به پناهگاه یا ترازهای پایین‌تر فرار کنید."
+                hasAvalancheHazard -> "از شیب‌های بالای ۳۰ درجه و دیواره‌های برف‌گیر کاملاً فاصله بگیرید."
+                hasWindHazard -> "صعود را متوقف کنید؛ از خط‌الرأس‌های بادگیر خارج شده و فرار کنید."
                 else -> "شرایط جوی بسیار خطرناک است. صعود را متوقف کرده و در مکان امن مستقر شوید."
             }
         } else {
             when {
                 isMultiHazardSynergy -> "پوشش چندلایه گورتکس و لایه‌های گرمایشی کامل داشته باشید و زمان صعود را کوتاه کنید."
-                hazardItems.any { it.name.contains("مه") || it.name.contains("وایت‌اوت") } -> "تجهیزات کامل مسیریابی (GPS) و چراغ پیشانی همراه داشته باشید و با احتیاط حرکت کنید."
-                hazardItems.any { it.name.contains("سوزباد") || it.name.contains("افت دما") } -> "پوشش چندلایه گورتکس، دستکش پر و لایه‌های گرمایشی کامل همراه داشته باشید."
+                hasVisibilityHazard -> "تجهیزات کامل مسیریابی (GPS) و چراغ پیشانی همراه داشته باشید و با احتیاط حرکت کنید."
+                hasColdHazard -> "پوشش چندلایه گورتکس، دستکش پر و لایه‌های گرمایشی کامل همراه داشته باشید."
                 else -> "با احتیاط کامل صعود کنید؛ شرایط را مداوم پایش کرده و تجهیزات کامل همراه داشته باشید."
             }
         }
@@ -4743,73 +4681,183 @@ fun ClimbingSafetyCard(
             val currentHourIdx = MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
             val startIdx = currentHourIdx.coerceAtLeast(0)
             val endIdx = (startIdx + 24).coerceAtMost(hourly.time.size)
-            val diff = mountain.altitude - altitude
-            
-            (startIdx until endIdx).map { i ->
-                
-                val isCurrentHour = (i == currentHourIdx)
-                val rawTempVal = hourly.temperature2m.getOrNull(i) ?: 0.0
-                val adjTemp = if (isCurrentHour) current.temperature2m + (diff * 0.0065) else rawTempVal + (diff * 0.0065)
-                val rawWindSp = hourly.windSpeed80m?.getOrNull(i) ?: hourly.windSpeed10m?.getOrNull(i) ?: 0.0
-                val adjWindSp = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = if (isCurrentHour) current.windSpeed80m ?: current.windSpeed10m ?: 0.0 else rawWindSp,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
+
+            val tempUnit = units?.temperature2m ?: "°C"
+            val windUnit = units?.windSpeed10m ?: "km/h"
+            val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+            val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+            val precipUnit = units?.precipitation ?: "mm"
+            val snowUnit = units?.snowfall ?: "cm"
+            val sourceElev = mountain.altitude.toDouble()
+            val targetElev = altitude.toDouble()
+            val lapseOffset = (sourceElev - targetElev) * 0.0065
+
+            // Current hour uses the live observed current weather, adjusted with
+            // the exact same relative-layer/lapse contract as the main card.
+            val adjMainCurrent = MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+                cur = current,
+                hourly = hourly,
+                mountainAltitude = mountain.altitude,
+                targetAltitude = altitude,
+                mountainName = mountain.name,
+                lat = mountain.latitude,
+                lon = mountain.longitude,
+                apiUtcOffsetSeconds = apiUtcOffsetSeconds
+            )
+
+            fun adjustedHourlyAsCurrent(hourIdx: Int): com.example.data.remote.CurrentWeather {
+                val rawTemp = MountaineeringHelper.normalizeTemperature(
+                    hourly.temperature2m.getOrNull(hourIdx),
+                    tempUnit
                 )
-                
-                val rawGusts = if (isCurrentHour) current.windGusts10m ?: 0.0 else hourly.windGusts10m?.getOrNull(i) ?: (rawWindSp * MountaineeringHelper.calculateDynamicGustFactor(hourly.cape?.getOrNull(i)))
-                val adjGusts = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = rawGusts,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
+                val adjTemp = rawTemp + lapseOffset
+
+                val rawWind10 = hourly.windSpeed10m?.getOrNull(hourIdx)
+                    ?.let { MountaineeringHelper.normalizeWindSpeed(it, windUnit) }
+                val adjWind10 = MountaineeringHelper.adjustWindForAltitudeLayer(
+                    referenceWind = rawWind10 ?: 0.0,
+                    fromAltitudeM = sourceElev,
+                    toAltitudeM = targetElev,
+                    referenceHeightM = 10.0
                 )
-                
-                val basePress = if (isCurrentHour) current.surfacePressure else hourly.surfacePressure?.getOrNull(i)
-                val baseTempP = if (isCurrentHour) current.temperature2m else rawTempVal
-                val qnhVal = if (isCurrentHour) current.pressureMsl ?: 1013.25 else hourly.pressureMsl?.getOrNull(i) ?: 1013.25
-                val adjPressure = MountaineeringHelper.calculateBarometricPressure(basePress, baseTempP, mountain.altitude, altitude, targetTemp = adjTemp, qnh = qnhVal)
-                val humidityVal = if (isCurrentHour) current.relativeHumidity2m?.toInt() ?: 60 else hourly.relativeHumidity2m?.getOrNull(i)?.toInt() ?: 60
-                val dewPointVal = if (isCurrentHour) current.dewPoint2m ?: com.example.ui.util.MountaineeringHelper.calculateDewPoint(adjTemp, humidityVal.toDouble()) else com.example.ui.util.MountaineeringHelper.calculateDewPoint(adjTemp, humidityVal.toDouble())
-                val isNightHour = if (isCurrentHour) current.isDay == 0 else hourly.isDay?.getOrNull(i) == 0
-                val adjApparent = if (isCurrentHour) current.apparentTemperature ?: MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour) else MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour)
-                var finalWeatherCode = if (isCurrentHour) current.weatherCode else hourly.weatherCode.getOrNull(i) ?: 0
-                if (!isCurrentHour) {
-                    if (adjTemp <= 0.0) {
-                        finalWeatherCode = when (finalWeatherCode) {
-                            51, 61, 80 -> 71
-                            53, 63, 81 -> 73
-                            55, 65, 82 -> 75
-                            else -> finalWeatherCode
-                        }
-                    } else if (adjTemp > 2.0) {
-                        finalWeatherCode = when (finalWeatherCode) {
-                            71, 85 -> 61
-                            73, 86 -> 63
-                            75 -> 65
-                            else -> finalWeatherCode
-                        }
-                    }
+                val rawWind80 = hourly.windSpeed80m?.getOrNull(hourIdx)
+                    ?.let { MountaineeringHelper.normalizeWindSpeed(it, wind80Unit) }
+                val adjWind80 = when {
+                    rawWind80 != null -> MountaineeringHelper.adjustWindForAltitudeLayer(
+                        referenceWind = rawWind80,
+                        fromAltitudeM = sourceElev,
+                        toAltitudeM = targetElev,
+                        referenceHeightM = 80.0
+                    )
+                    adjWind10 > 0.0 -> MountaineeringHelper.adjustWindWithAltitude(adjWind10, 10.0, 80.0)
+                    else -> 0.0
                 }
-                
+
+                val capeVal = MountaineeringHelper.sanitizeCape(hourly.cape?.getOrNull(hourIdx))
+                val rawGust = hourly.windGusts10m?.getOrNull(hourIdx)
+                    ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
+                val adjGust = if (rawGust != null) {
+                    MountaineeringHelper.adjustWindForAltitudeLayer(rawGust, sourceElev, targetElev, 10.0)
+                } else {
+                    adjWind80 * MountaineeringHelper.calculateDynamicGustFactor(capeVal)
+                }
+
+                val basePressure = hourly.surfacePressure?.getOrNull(hourIdx)
+                val qnhVal = hourly.pressureMsl?.getOrNull(hourIdx) ?: 1013.25
+                val adjPressure = MountaineeringHelper.calculateBarometricPressure(
+                    basePressure = basePressure,
+                    baseTemp = rawTemp,
+                    baseAltitude = sourceElev,
+                    targetAltitude = targetElev,
+                    targetTemp = adjTemp,
+                    qnh = qnhVal
+                )
+                val baseHumidity = hourly.relativeHumidity2m?.getOrNull(hourIdx) ?: 60.0
+                val adjHumidity = if (basePressure != null && basePressure > 0.0) {
+                    MountaineeringHelper.adjustHumidityWithAltitude(
+                        baseHumidity = baseHumidity,
+                        baseTemp = rawTemp,
+                        basePressure = basePressure,
+                        targetTemp = adjTemp,
+                        targetPressure = adjPressure
+                    )
+                } else {
+                    baseHumidity
+                }
+                val adjApparent = MountaineeringHelper.calculateApparentTemperature(
+                    temp = adjTemp,
+                    windSpeed = adjWind10,
+                    humidity = adjHumidity
+                )
+                val finalCode = MountaineeringHelper.adjustWeatherCodeForPhase(
+                    weatherCode = hourly.weatherCode?.getOrNull(hourIdx) ?: 0,
+                    tempC = adjTemp,
+                    humidityPct = adjHumidity
+                )
+                val resolvedVisibility = MountaineeringHelper.resolveVisibilityMeters(
+                    hourly.visibility?.getOrNull(hourIdx)
+                )
+
+                return com.example.data.remote.CurrentWeather(
+                    time = hourly.time.getOrNull(hourIdx) ?: current.time,
+                    temperature2m = adjTemp,
+                    relativeHumidity2m = adjHumidity,
+                    apparentTemperature = adjApparent,
+                    precipitation = MountaineeringHelper.normalizePrecipitation(
+                        hourly.precipitation?.getOrNull(hourIdx),
+                        precipUnit
+                    ),
+                    snowfall = MountaineeringHelper.normalizeSnowfallCm(
+                        hourly.snowfall?.getOrNull(hourIdx),
+                        snowUnit
+                    ),
+                    weatherCode = finalCode,
+                    windSpeed10m = adjWind10,
+                    windDirection10m = hourly.windDirection10m?.getOrNull(hourIdx) ?: 0.0,
+                    windSpeed80m = adjWind80,
+                    windDirection80m = hourly.windDirection80m?.getOrNull(hourIdx) ?: 0.0,
+                    surfacePressure = adjPressure,
+                    pressureMsl = hourly.pressureMsl?.getOrNull(hourIdx) ?: 1013.25,
+                    freezingLevelHeight = hourly.freezingLevelHeight?.getOrNull(hourIdx),
+                    windGusts10m = adjGust,
+                    visibility = resolvedVisibility,
+                    cloudCover = hourly.cloudCover?.getOrNull(hourIdx)?.toDouble(),
+                    isDay = hourly.isDay?.getOrNull(hourIdx) ?: 1,
+                    dewPoint2m = MountaineeringHelper.calculateDewPoint(adjTemp, adjHumidity),
+                    cape = hourly.cape?.getOrNull(hourIdx),
+                    snowDepth = hourly.snowDepth?.getOrNull(hourIdx),
+                    soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(hourIdx),
+                    cloudCoverLow = hourly.cloudCoverLow?.getOrNull(hourIdx),
+                    cloudCoverMid = hourly.cloudCoverMid?.getOrNull(hourIdx),
+                    cloudCoverHigh = hourly.cloudCoverHigh?.getOrNull(hourIdx)
+                )
+            }
+
+            (startIdx until endIdx).map { i ->
+                val isCurrentHour = (i == currentHourIdx)
+                val simulatedCurrent = if (isCurrentHour) adjMainCurrent else adjustedHourlyAsCurrent(i)
+
+                val adjTemp = simulatedCurrent.temperature2m
+                val adjWind10 = simulatedCurrent.windSpeed10m
+                val adjWind80 = simulatedCurrent.windSpeed80m ?: adjWind10
+                val adjGusts = simulatedCurrent.windGusts10m
+                    ?: (adjWind80 * MountaineeringHelper.calculateDynamicGustFactor(simulatedCurrent.cape))
+                val adjPressure = simulatedCurrent.surfacePressure
+                    ?: MountaineeringHelper.calculateBarometricPressure(
+                        basePressure = null,
+                        baseTemp = adjTemp,
+                        baseAltitude = sourceElev,
+                        targetAltitude = targetElev,
+                        targetTemp = adjTemp,
+                        qnh = simulatedCurrent.pressureMsl ?: 1013.25
+                    )
+                val humidityVal = (simulatedCurrent.relativeHumidity2m ?: 60.0).coerceIn(0.0, 100.0)
+                val adjApparent = simulatedCurrent.apparentTemperature
+                    ?: MountaineeringHelper.calculateApparentTemperature(adjTemp, adjWind10, humidityVal)
+                val finalWeatherCode = simulatedCurrent.weatherCode
+                val isNightHour = simulatedCurrent.isDay == 0
+                val resolvedVisibility = MountaineeringHelper.resolveVisibilityMeters(
+                    primary = simulatedCurrent.visibility,
+                    fallback = if (isCurrentHour) hourly.visibility?.getOrNull(i) else null
+                )
+                val precipMm = simulatedCurrent.precipitation ?: 0.0
+                val precipProb = (hourly.precipitationProbability?.getOrNull(i) ?: 0).coerceIn(0, 100)
+                val snowfallRate = simulatedCurrent.snowfall ?: 0.0
+                val wetBulbC = MountaineeringHelper.wetBulbTemp(adjTemp, humidityVal)
+                val hasSnowCover = snowfallRate > 0.0 || (precipMm > 0.0 && wetBulbC <= 0.5)
+                val capeVal = MountaineeringHelper.sanitizeCape(
+                    simulatedCurrent.cape ?: hourly.cape?.getOrNull(i)
+                )
+
                 val timeString = hourly.time.getOrNull(i) ?: ""
                 val hourText = try {
                     val parts = timeString.split("T")
-                    if (parts.size > 1) {
-                        parts[1].substring(0, 5)
-                    } else {
-                        timeString
-                    }
+                    if (parts.size > 1) parts[1].substring(0, 5) else timeString
                 } catch (e: Exception) {
                     ""
                 }
                 val formattedHourText = PersianDateHelper.formatToPersianDigits(hourText)
 
-                val precipMm = hourly.precipitation?.getOrNull(i) ?: 0.0
-                val precipProb = (hourly.precipitationProbability?.getOrNull(i) ?: 0).coerceIn(0, 100)
-                val snowfallRate = hourly.snowfall?.getOrNull(i) ?: 0.0
-                val hasSnowCover = snowfallRate > 0.0 || (precipMm > 0.0 && adjTemp <= 0.5)
                 val rawHourlyUv = MountaineeringHelper.calculateResolvedUvIndex(
                     current = com.example.data.remote.CurrentWeather(
                         time = timeString,
@@ -4827,61 +4875,25 @@ fun ClimbingSafetyCard(
                 val hourlyRisks = evaluateHourlyRisks(
                     tempC = adjTemp,
                     apparentC = adjApparent,
-                    windSpeedKmh = adjWindSp,
+                    windSpeedKmh = adjWind80,
                     windGustKmh = adjGusts,
                     altitudeM = altitude,
-                    humidityPct = humidityVal.toDouble(),
+                    humidityPct = humidityVal,
                     precipitationMm = precipMm,
                     precipProbabilityPct = precipProb,
                     snowfallCm = snowfallRate,
-                    visibilityMeters = hourly.visibility?.getOrNull(i)?.takeIf { it >= 0.0 },
-                    cloudCoverPct = hourly.cloudCover?.getOrNull(i)?.takeIf { it >= 0 }?.toDouble(),
+                    visibilityMeters = resolvedVisibility,
+                    cloudCoverPct = simulatedCurrent.cloudCover,
                     freezingLevelM = hourly.freezingLevelHeight?.getOrNull(i)?.takeIf { it >= 0.0 },
                     uvIndex = rawHourlyUv,
                     isNight = isNightHour,
-                    capeJKg = hourly.cape?.getOrNull(i) ?: 0.0,
+                    capeJKg = capeVal,
                     weatherCode = finalWeatherCode,
                     pressureHpa = adjPressure
                 )
 
-                val simulatedCurrent = if (isCurrentHour) MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
-                    cur = current,
-                    hourly = hourly,
-                    mountainAltitude = mountain.altitude,
-                    targetAltitude = altitude,
-                    mountainName = mountain.name,
-                    lat = mountain.latitude,
-                    lon = mountain.longitude,
-                    apiUtcOffsetSeconds = apiUtcOffsetSeconds
-                ) else com.example.data.remote.CurrentWeather(
-                    time = timeString,
-                    temperature2m = adjTemp,
-                    relativeHumidity2m = humidityVal.toDouble(),
-                    apparentTemperature = adjApparent,
-                    precipitation = hourly.precipitation?.getOrNull(i) ?: 0.0,
-                    snowfall = if (adjTemp <= 0.5) maxOf(hourly.snowfall?.getOrNull(i) ?: 0.0, (hourly.precipitation?.getOrNull(i) ?: 0.0) * 0.8) else hourly.snowfall?.getOrNull(i) ?: 0.0,
-                    weatherCode = finalWeatherCode,
-                    windSpeed10m = adjWindSp,
-                    windDirection10m = hourly.windDirection10m?.getOrNull(i) ?: 0.0,
-                    windSpeed80m = adjWindSp,
-                    windDirection80m = hourly.windDirection80m?.getOrNull(i) ?: 0.0,
-                    surfacePressure = adjPressure,
-                    pressureMsl = hourly.pressureMsl?.getOrNull(i) ?: 1013.25,
-                    freezingLevelHeight = hourly.freezingLevelHeight?.getOrNull(i),
-                    windGusts10m = adjGusts,
-                    visibility = hourly.visibility?.getOrNull(i),
-                    cloudCover = hourly.cloudCover?.getOrNull(i)?.toDouble(),
-                    cloudCoverLow = hourly.cloudCoverLow?.getOrNull(i),
-                    cloudCoverMid = hourly.cloudCoverMid?.getOrNull(i),
-                    cloudCoverHigh = hourly.cloudCoverHigh?.getOrNull(i),
-                    soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(i),
-                    isDay = hourly.isDay?.getOrNull(i) ?: 1,
-                    dewPoint2m = dewPointVal,
-                    cape = hourly.cape?.getOrNull(i)
-                )
-                
                 val hourlyReport = MountaineeringHelper.evaluateSafety(
-                    current = simulatedCurrent,
+                    current = simulatedCurrent.copy(visibility = resolvedVisibility),
                     hourly = hourly,
                     daily = daily,
                     altitudeOverride = altitude,
@@ -4909,9 +4921,9 @@ fun ClimbingSafetyCard(
                     risks = hourlyRisks,
                     report = hourlyReport,
                     temp = adjTemp,
-                    windSpeed = adjWindSp,
+                    windSpeed = adjWind80,
                     weatherCode = finalWeatherCode,
-                    isDay = hourly.isDay?.getOrNull(i) ?: 1,
+                    isDay = simulatedCurrent.isDay ?: 1,
                     precipProb = precipProb
                 )
             }
@@ -4997,17 +5009,17 @@ fun ClimbingSafetyCard(
     }
 
     val redAlertItems = remember(visibleHoursRisks, altitude) {
-        buildHourlyAlerts(visibleHoursRisks, com.example.ui.util.SafetyStatus.RED, altitude)
+        buildHourlyAlerts(visibleHoursRisks, com.example.ui.util.SafetyStatus.RED)
     }
     val yellowAlertItems = remember(visibleHoursRisks, altitude) {
-        buildHourlyAlerts(visibleHoursRisks, com.example.ui.util.SafetyStatus.YELLOW, altitude)
+        buildHourlyAlerts(visibleHoursRisks, com.example.ui.util.SafetyStatus.YELLOW)
     }
 
     val lockedRedAlertItems = remember(lockedHoursRisks, altitude) {
-        buildHourlyAlerts(lockedHoursRisks, com.example.ui.util.SafetyStatus.RED, altitude)
+        buildHourlyAlerts(lockedHoursRisks, com.example.ui.util.SafetyStatus.RED)
     }
     val lockedYellowAlertItems = remember(lockedHoursRisks, altitude) {
-        buildHourlyAlerts(lockedHoursRisks, com.example.ui.util.SafetyStatus.YELLOW, altitude)
+        buildHourlyAlerts(lockedHoursRisks, com.example.ui.util.SafetyStatus.YELLOW)
     }
     val totalLockedAlertCount = remember(lockedRedAlertItems, lockedYellowAlertItems) {
         lockedRedAlertItems.sumOf { it.timeRanges.size } + lockedYellowAlertItems.sumOf { it.timeRanges.size }
@@ -5291,11 +5303,11 @@ fun ClimbingSafetyCard(
                     Spacer(modifier = Modifier.height(6.dp))
                     
                     val bottomGuideText = when {
-                        !isPremium -> "✨ پایش ۶ ساعت آینده رایگان است. جهت دسترسی به پایش ۲۴ ساعته کامل، پایش زنده ۱۵ دقیقه‌ای و ۶ شاخص تخصصی ریسک، اشتراک پرو را فعال کنید."
-                        isCurrentSelected -> "💡 برای پایش رادار و محاسبات هوشمندِ ریسک در هر ساعت، روی خانه آن ساعت کلیک کنید."
+                        !isPremium -> "پایش ۶ ساعت آینده رایگان است. جهت دسترسی به پایش ۲۴ ساعته کامل، پایش زنده ۱۵ دقیقه‌ای و ۶ شاخص تخصصی ریسک، اشتراک پرو را فعال کنید."
+                        isCurrentSelected -> "برای پایش رادار و محاسبات هوشمندِ ریسک در هر ساعت، روی خانه آن ساعت کلیک کنید."
                         else -> {
                             val selHour = upcomingHoursRisks.find { it.timeString == selectedHourTimeString }
-                            "🔗 در حال نمایش داده‌های پردازش‌شده برای ساعت ${selHour?.hourText ?: ""}. جهت بازگشت به زمان فعلی، دوباره روی آن کلیک کنید."
+                            "در حال نمایش داده‌های پردازش‌شده برای ساعت ${selHour?.hourText ?: ""}. جهت بازگشت به زمان فعلی، دوباره روی آن کلیک کنید."
                         }
                     }
                     Text(
@@ -5425,28 +5437,31 @@ fun ClimbingSafetyCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "📊 سهم اجزای تشکیل‌دهنده شاخص ریسک (Factor Breakdown):",
+                            text = "سهم اجزای تشکیل‌دهنده شاخص ریسک (Factor Breakdown):",
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = scSubTextColor
                         )
 
-                        val visKm = report.visibilityMeters / 1000.0
-                        val visStr = if (report.visibilityMeters >= 1000.0) {
-                            "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", visKm)) + "km"
-                        } else {
-                            "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", report.visibilityMeters)) + "م"
+                        val visStr = when {
+                            !report.visibilityMeters.isFinite() || report.visibilityMeters < 0.0 -> "نامشخص"
+                            report.visibilityMeters >= 1000.0 -> "\u200E" + PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.1f", report.visibilityMeters / 1000.0)
+                            ) + "km"
+                            else -> "\u200E" + PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.0f", report.visibilityMeters)
+                            ) + "م"
                         }
                         val windStr = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", report.windSpeedKmH)) + " ک.م/س"
                         val chillStr = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", report.windChillC)) + "°C"
-                        val avalancheLvl = when (report.avalancheRisk) {
-                            in 0..20 -> "۱"
-                            in 21..40 -> "۲"
-                            in 41..60 -> "۳"
-                            in 61..80 -> "۴"
-                            else -> "۵"
+                        val avalancheLvl = PersianDateHelper.formatToPersianDigits(
+                            MountaineeringHelper.avalancheDangerLevel(report.avalancheRisk)
+                        )
+                        val uvStr = if (report.isNight) {
+                            "شب (بدون تابش)"
+                        } else {
+                            "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", report.uvIndexValue))
                         }
-                        val uvStr = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", report.uvIndexValue))
 
                         val hazardFactors = listOf(
                             HazardDetailItem(WeatherMetricIcons.Thunderstorm, "رعدوبرق", PersianDateHelper.formatToPersianDigits("${report.lightningRisk}٪"), report.lightningRisk),
@@ -5454,7 +5469,7 @@ fun ClimbingSafetyCard(
                             HazardDetailItem(WeatherMetricIcons.Fog, "وایت‌اوت و دید", PersianDateHelper.formatToPersianDigits("$visStr (${report.whiteoutRisk}٪)"), report.whiteoutRisk),
                             HazardDetailItem(WeatherMetricIcons.WindChill, "سرمازدگی", PersianDateHelper.formatToPersianDigits("$chillStr (${report.frostbiteRisk}٪)"), report.frostbiteRisk),
                             HazardDetailItem(Icons.Default.Landscape, "مخاطره بهمن", PersianDateHelper.formatToPersianDigits("سطح $avalancheLvl (${report.avalancheRisk}٪)"), report.avalancheRisk),
-                            HazardDetailItem(WeatherMetricIcons.Sun, "فرابنفش", PersianDateHelper.formatToPersianDigits("UV $uvStr (${report.uvRisk}٪)"), report.uvRisk)
+                            HazardDetailItem(WeatherMetricIcons.Sun, "فرابنفش", if (report.isNight) "شب (بدون تابش)" else PersianDateHelper.formatToPersianDigits("UV $uvStr (${report.uvRisk}٪)"), report.uvRisk)
                         )
 
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -5607,7 +5622,7 @@ fun ClimbingSafetyCard(
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "💡 پایش فوق‌کوتاه‌مدت ۱۵ دقیقه‌ای رادار زنده مخصوص شرایط کنونی شماست. برای پایش مجدد زنده، روی کارت زمان فعلی (الان) کلیک کنید تا این پورتال فعال گردد.",
+                                text = "پایش فوق‌کوتاه‌مدت ۱۵ دقیقه‌ای رادار زنده مخصوص شرایط کنونی شماست. برای پایش مجدد زنده، روی کارت زمان فعلی (الان) کلیک کنید تا این پورتال فعال گردد.",
                                 fontSize = 10.sp,
                                 lineHeight = 15.sp,
                                 fontWeight = FontWeight.Bold,
@@ -5883,7 +5898,7 @@ fun ClimbingSafetyCard(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "📡 ${report.minutelyConfidenceLabel}",
+                                        text = report.minutelyConfidenceLabel,
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = scSubTextColor
@@ -5986,23 +6001,23 @@ fun ClimbingSafetyCard(
                         Spacer(modifier = Modifier.height(10.dp))
                         val minutelyRiskInfo = when (report.immediateRiskLevel.trim()) {
                             "بسیار بالا" -> Pair(
-                                "🚨 هشدار جانی رعدوبرق و افت ناگهانی دما در ۱۵ دقیقه آینده! صعود را فوراً متوقف کرده و به سرعت به سمت جان‌پناه یا ترازهای ارتفاعی پایین‌تر فرار کنید.",
+                                "هشدار جانی رعدوبرق و افت ناگهانی دما در ۱۵ دقیقه آینده! صعود را فوراً متوقف کرده و به سرعت به سمت جان‌پناه یا ترازهای ارتفاعی پایین‌تر فرار کنید.",
                                 RiskPalette.tint(RiskLevel.DANGER, isDark)
                             )
                             "بالا" -> Pair(
-                                "⚠️ شرایط جوی به شدت ناپایدار است! احتمال رعدوبرق و رگبار شدید در ۱۵ دقیقه آینده بسیار بالا است. صعود را موقتاً تعلیق کرده و در پناهگاهی ایمن مستقر شوید.",
+                                "شرایط جوی به شدت ناپایدار است! احتمال رعدوبرق و رگبار شدید در ۱۵ دقیقه آینده بسیار بالا است. صعود را موقتاً تعلیق کرده و در پناهگاهی ایمن مستقر شوید.",
                                 RiskPalette.tint(RiskLevel.DANGER, isDark)
                             )
                             "متوسط" -> Pair(
-                                "⚡ ناپایداری‌های خفیف جوی گزارش شده است. هوشیار باشید، پوشش ضدآب خود را بپوشید و بر تحرکات ابرهای بالا دست نظارت دقیق داشته باشید.",
+                                "ناپایداری‌های خفیف جوی گزارش شده است. هوشیار باشید، پوشش ضدآب خود را بپوشید و بر تحرکات ابرهای بالا دست نظارت دقیق داشته باشید.",
                                 RiskPalette.tint(RiskLevel.CAUTION, isDark)
                             )
                             "عادی" -> Pair(
-                                "✅ شرایط جوی صعود برای ۱۵ دقیقه آینده کاملاً پایدار، مساعد و ایمن ارزیابی شده است. صعود خوشی داشته باشید!",
+                                "شرایط جوی صعود برای ۱۵ دقیقه آینده کاملاً پایدار، مساعد و ایمن ارزیابی شده است. صعود خوشی داشته باشید!",
                                 RiskPalette.tint(RiskLevel.SAFE, isDark)
                             )
                             else -> Pair(
-                                "❔ داده‌های کوتاه‌مدت ۱۵ دقیقه‌ای در دسترس نیست؛ سطح ریسک لحظه‌ای نامشخص است. پیش از ادامه، شرایط میدانی و هشدارهای جوی را بررسی کنید.",
+                                "داده‌های کوتاه‌مدت ۱۵ دقیقه‌ای در دسترس نیست؛ سطح ریسک لحظه‌ای نامشخص است. پیش از ادامه، شرایط میدانی و هشدارهای جوی را بررسی کنید.",
                                 RiskPalette.tint(null, isDark)
                             )
                         }
@@ -6106,10 +6121,10 @@ fun ClimbingSafetyCard(
 
                                 val pRiskStr = PersianDateHelper.formatToPersianDigits("${alert.maxRiskIndex}") + "٪"
                                 val badgeLabel = when {
-                                    maxR >= 75 -> "🚨 خطر حاد ($pRiskStr)"
-                                    maxR >= 60 -> "🚨 خطر جانی ($pRiskStr)"
-                                    maxR >= 45 -> "⚠️ احتیاط بالا ($pRiskStr)"
-                                    else -> "⚠️ احتیاط ($pRiskStr)"
+                                    maxR >= 75 -> "خطر حاد ($pRiskStr)"
+                                    maxR >= 60 -> "خطر جانی ($pRiskStr)"
+                                    maxR >= 45 -> "احتیاط بالا ($pRiskStr)"
+                                    else -> "احتیاط ($pRiskStr)"
                                 }
 
                                 Box(
@@ -6248,9 +6263,11 @@ fun ClimbingSafetyCard(
                                                     verticalAlignment = Alignment.Top,
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
-                                                    Text(
-                                                        text = "🌀",
-                                                        fontSize = 12.sp
+                                                    Icon(
+                                                        imageVector = Icons.Default.Info,
+                                                        contentDescription = null,
+                                                        tint = synergyTone.tint,
+                                                        modifier = Modifier.size(12.dp)
                                                     )
                                                     Text(
                                                         text = "اثر هم‌افزایی مخاطرات: ترکیب هم‌زمان چند عامل خطر (باد، سرما، رطوبت/دید) خطر هیپوترمی و سقوط را مضاعف می‌کند.",
@@ -6276,9 +6293,11 @@ fun ClimbingSafetyCard(
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 modifier = Modifier.padding(8.dp)
                                             ) {
-                                                Text(
-                                                    text = "💡",
-                                                    fontSize = 11.sp
+                                                Icon(
+                                                    imageVector = Icons.Default.Info,
+                                                    contentDescription = null,
+                                                    tint = alertTextColor,
+                                                    modifier = Modifier.size(12.dp)
                                                 )
                                                 Text(
                                                     text = alert.actionRecommendation,
@@ -6319,13 +6338,13 @@ fun ClimbingSafetyCard(
                                 Column(modifier = Modifier.weight(1f)) {
                                     val pCount = PersianDateHelper.formatToPersianDigits(totalLockedAlertCount)
                                     Text(
-                                        text = "🚀 $pCount بازه مخاطره‌آمیز دیگر در ساعات ۷ تا ۲۴ آینده شناسایی شد!",
+                                        text = "$pCount بازه مخاطره‌آمیز دیگر در ساعات ۷ تا ۲۴ آینده شناسایی شد!",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Black,
                                         color = goldColor
                                     )
                                     Text(
-                                        text = "برای بازکردن رادار کامل ۲۴ ساعته مخاطرات و پروتکل‌های بقا کلیک کنید ⚡",
+                                        text = "برای بازکردن رادار کامل ۲۴ ساعته مخاطرات و پروتکل‌های بقا کلیک کنید.",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = scTextColor,
@@ -6356,7 +6375,7 @@ fun ClimbingSafetyCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "🛡️ وضعیت پیشرفته بقا و استراتژی طوفان:",
+                            text = "وضعیت پیشرفته بقا و استراتژی طوفان:",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             color = scCyanAccent
@@ -6499,9 +6518,9 @@ fun ClimbingSafetyCard(
                             val fbMins = report.frostbiteTimeMinutes
                             val (fbText, fbSubText, fbColor) = when {
                                 fbMins == null -> Triple("ایمن / نامحدود", "پوشش نرمال", RiskPalette.tint(RiskLevel.SAFE, isDark))
-                                fbMins <= 5 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "🚨 انجماد آنی", RiskPalette.tint(RiskLevel.DANGER, isDark))
-                                fbMins <= 15 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "⚠️ انجماد سریع", RiskPalette.tint(RiskLevel.DANGER, isDark))
-                                fbMins <= 30 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "⚠️ خطر انجماد", RiskPalette.tint(RiskLevel.CAUTION, isDark))
+                                fbMins <= 5 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "انجماد آنی", RiskPalette.tint(RiskLevel.DANGER, isDark))
+                                fbMins <= 15 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "انجماد سریع", RiskPalette.tint(RiskLevel.DANGER, isDark))
+                                fbMins <= 30 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "خطر انجماد", RiskPalette.tint(RiskLevel.CAUTION, isDark))
                                 else -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "هشدار سوزباد", RiskPalette.tint(RiskLevel.CAUTION, isDark))
                             }
                             Box(
@@ -6564,10 +6583,10 @@ fun ClimbingSafetyCard(
                         }
 
                         val actionTagText = when (report.escapeAction) {
-                            "DESCEND_IMMEDIATELY" -> "🚨 فرود فوری و بی‌درنگ"
-                            "HOLD_POSITION" -> "⚠️ توقف و پناه‌گیری در موقعیت"
-                            "CAUTION" -> "⚠️ صعود مشروط با احتیاط"
-                            else -> "✅ شرایط صعود مساعد و پایدار"
+                            "DESCEND_IMMEDIATELY" -> "فرود فوری و بی‌درنگ"
+                            "HOLD_POSITION" -> "توقف و پناه‌گیری در موقعیت"
+                            "CAUTION" -> "صعود مشروط با احتیاط"
+                            else -> "شرایط صعود مساعد و پایدار"
                         }
 
                         Column(
@@ -6656,7 +6675,7 @@ fun ClimbingSafetyCard(
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
                                             Text(
-                                                text = "⏱️ پنجره فرار",
+                                                text = "پنجره فرار",
                                                 fontSize = 8.sp,
                                                 color = scTextColor.copy(alpha = 0.75f),
                                                 fontWeight = FontWeight.Bold,
@@ -6689,7 +6708,7 @@ fun ClimbingSafetyCard(
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
                                             Text(
-                                                text = "🏃 سرعت فرود",
+                                                text = "سرعت فرود",
                                                 fontSize = 8.sp,
                                                 color = scTextColor.copy(alpha = 0.75f),
                                                 fontWeight = FontWeight.Bold,
@@ -6722,7 +6741,7 @@ fun ClimbingSafetyCard(
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
                                             Text(
-                                                text = "🛡️ پناه‌گاه پشت باد",
+                                                text = "پناه‌گاه پشت باد",
                                                 fontSize = 8.sp,
                                                 color = scTextColor.copy(alpha = 0.75f),
                                                 fontWeight = FontWeight.Bold,
@@ -6758,7 +6777,7 @@ fun ClimbingSafetyCard(
                             if (report.escapeTacticalSteps.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "📌 دستورالعمل‌های حیاتی تاکتیکی (${report.escapeScenarioTitle}):",
+                                    text = "دستورالعمل‌های حیاتی تاکتیکی (${report.escapeScenarioTitle}):",
                                     fontSize = 9.sp,
                                     fontWeight = FontWeight.Black,
                                     color = escapeColor,
@@ -6795,11 +6814,9 @@ fun ClimbingSafetyCard(
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     // Render Active Environmental Hazards (If any detected for Pro Users)
                     if (isPremium && report.environmentalHazards.isNotEmpty()) {
-                        val hasActualHazards = report.environmentalHazards.any { !it.startsWith("✅") }
-                        val sectionAccentColor = RiskPalette.tint(
-                            if (hasActualHazards) RiskLevel.DANGER else RiskLevel.SAFE,
-                            isDark
-                        )
+                        val sectionLevel = RiskAggregation.worstOf(report.environmentalHazardLevels)
+                            ?: RiskLevel.SAFE
+                        val sectionAccentColor = RiskPalette.tint(sectionLevel, isDark)
 
                         Spacer(modifier = Modifier.height(18.dp))
                         HorizontalDivider(color = scDividerColor, thickness = 1.dp)
@@ -6829,8 +6846,14 @@ fun ClimbingSafetyCard(
                                 )
                             }
 
-                            // 🎯 نشانگر ضریب اطمینان مدلسازی محیطی
-                            val confidenceTone = RiskPalette.tone(RiskLevel.SAFE, isDark)
+                            // 🎯 نشانگر ضریب اطمینان مدلسازی محیطی (هم‌راستا با منبع داده)
+                            val confidencePct = report.environmentalConfidencePercent
+                            val confidenceLevel = when {
+                                confidencePct >= 80 -> RiskLevel.SAFE
+                                confidencePct >= 60 -> RiskLevel.CAUTION
+                                else -> RiskLevel.DANGER
+                            }
+                            val confidenceTone = RiskPalette.tone(confidenceLevel, isDark)
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
@@ -6843,7 +6866,7 @@ fun ClimbingSafetyCard(
                                     .padding(horizontal = 6.dp, vertical = 2.5.dp)
                             ) {
                                 Text(
-                                    text = "🎯 اطمینان مدل: ${PersianDateHelper.formatToPersianDigits(report.environmentalConfidencePercent)}٪",
+                                    text = "اطمینان داده: ${PersianDateHelper.formatToPersianDigits(confidencePct)}٪",
                                     fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = confidenceTone.tint,
@@ -6853,7 +6876,7 @@ fun ClimbingSafetyCard(
                         }
 
                         Text(
-                            text = "مدلسازی دینامیک جو بر بستر Open-Meteo و ترازسنجی چندگانه هواشناسی کوهستان",
+                            text = report.environmentalConfidenceLabel,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Normal,
                             color = scSubTextColor,
@@ -6867,17 +6890,10 @@ fun ClimbingSafetyCard(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            report.environmentalHazards.forEach { hazard ->
-                                val isPositive = hazard.startsWith("✅")
-                                val isCritical = hazard.startsWith("🚨") || hazard.startsWith("⚡")
-                                val isWarning = hazard.startsWith("⚠️") || hazard.startsWith("🧊") || hazard.startsWith("🥶") || hazard.startsWith("🌧") || hazard.startsWith("❄") || hazard.startsWith("🏔") || hazard.startsWith("🌡")
-
-                                val hazardLevel = when {
-                                    isPositive -> RiskLevel.SAFE
-                                    isCritical -> RiskLevel.DANGER
-                                    isWarning -> RiskLevel.CAUTION
-                                    else -> RiskLevel.DANGER
-                                }
+                            report.environmentalHazards.forEachIndexed { index, hazard ->
+                                val hazardLevel = report.environmentalHazardLevels.getOrNull(index)
+                                    ?: RiskLevel.CAUTION
+                                val isPositive = hazardLevel == RiskLevel.SAFE
                                 val hazardTone = RiskPalette.tone(hazardLevel, isDark)
                                 val boxBg = hazardTone.container
                                 val boxBorder = hazardTone.border
@@ -6952,7 +6968,7 @@ fun ClimbingSafetyCard(
                                     .padding(horizontal = 6.dp, vertical = 2.5.dp)
                             ) {
                                 Text(
-                                    text = "⚖️ کالیبره ICAO/QNH",
+                                    text = "کالیبره ICAO/QNH",
                                     fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = glowColor,
@@ -7034,19 +7050,21 @@ fun ClimbingSafetyCard(
                                 .border(1.dp, scCyanAccent.copy(alpha = if (isDark) 0.15f else 0.28f), RoundedCornerShape(16.dp))
                                 .padding(14.dp)
                         ) {
-                            report.climbingRecommendations.forEach { recommendation ->
-                                val isCriticalEscape = recommendation.startsWith("🚨") || recommendation.startsWith("🛑") || recommendation.startsWith("⚡") || recommendation.contains("اقدام فرار")
-                                val isCautionAction = recommendation.startsWith("⚠️") || recommendation.startsWith("🧊") || recommendation.startsWith("🥶") || recommendation.startsWith("🌧") || recommendation.startsWith("❄") || recommendation.contains("احتیاط تاکتیکی")
+                            report.climbingRecommendations.forEachIndexed { index, recommendation ->
+                                val recLevel = report.climbingRecommendationLevels.getOrNull(index)
+                                    ?: RiskLevel.SAFE
+                                val isCriticalEscape = recLevel == RiskLevel.DANGER
+                                val isCautionAction = recLevel == RiskLevel.CAUTION
 
-                                val itemIcon = when {
-                                    isCriticalEscape -> Icons.Default.Warning
-                                    isCautionAction -> Icons.Default.Warning
-                                    else -> Icons.Default.CheckCircle
+                                val itemIcon = if (recLevel == RiskLevel.SAFE) {
+                                    Icons.Default.CheckCircle
+                                } else {
+                                    Icons.Default.Warning
                                 }
-                                val itemTint = when {
-                                    isCriticalEscape -> RiskPalette.tint(RiskLevel.DANGER, isDark)
-                                    isCautionAction -> RiskPalette.tint(RiskLevel.CAUTION, isDark)
-                                    else -> scCyanAccent
+                                val itemTint = when (recLevel) {
+                                    RiskLevel.DANGER -> RiskPalette.tint(RiskLevel.DANGER, isDark)
+                                    RiskLevel.CAUTION -> RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                    RiskLevel.SAFE -> scCyanAccent
                                 }
 
                                 Row(
@@ -7105,7 +7123,7 @@ fun ClimbingSafetyCard(
                                 modifier = Modifier.size(22.dp)
                             )
                             Text(
-                                text = "⚡ از ۶ ساعت تا ۲۴ ساعت — کوهستانِ کامل در برابر چشمان شما",
+                                text = "از ۶ ساعت تا ۲۴ ساعت — کوهستانِ کامل در برابر چشمان شما",
                                 fontWeight = FontWeight.Black,
                                 fontSize = 12.5.sp,
                                 color = getTextColor(),
@@ -7119,7 +7137,7 @@ fun ClimbingSafetyCard(
                                 lineHeight = 16.sp
                             )
                             Text(
-                                text = "🚀 ارتقا به پرو — کل روز را ببینید، نه فقط ۶ ساعت",
+                                text = "ارتقا به پرو — کل روز را ببینید، نه فقط ۶ ساعت",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Black,
                                 color = goldColor,
@@ -7271,9 +7289,10 @@ fun CurrentWeatherSection(
     daily: com.example.data.remote.DailyData? = null,
     altitude: Int,
     mountain: MountainEntity,
+    units: com.example.data.remote.WeatherUnits? = null,
     apiUtcOffsetSeconds: Int? = null
 ) {
-    val stats = remember(current, hourly, daily, altitude, mountain, apiUtcOffsetSeconds) {
+    val stats = remember(current, hourly, daily, altitude, mountain, units, apiUtcOffsetSeconds) {
         val windSpeed80mVal = current.windSpeed80m ?: current.windSpeed10m
         val windDirection80mVal = current.windDirection80m ?: current.windDirection10m
         val humidityVal = current.relativeHumidity2m ?: 50.0
@@ -7289,7 +7308,7 @@ fun CurrentWeatherSection(
             )
         
         val isNightCurrent = current.isDay == 0
-        val windChillVal = MountaineeringHelper.calculateWindChill(current.temperature2m, windSpeed80mVal, isNight = isNightCurrent)
+        val windChillVal = MountaineeringHelper.calculateWindChill(current.temperature2m, current.windSpeed10m, isNight = isNightCurrent)
         val freezingLevelVal = current.freezingLevelHeight?.toInt() ?: MountaineeringHelper.estimateFreezingLevel(current.temperature2m, altitude)
         
         val wetBulbAtLevel = MountaineeringHelper.wetBulbTemp(current.temperature2m, humidityVal)
@@ -7646,7 +7665,8 @@ fun CurrentWeatherSection(
                 altitude = altitude,
                 mountain = mountain,
                 current = current,
-                apiUtcOffsetSeconds = apiUtcOffsetSeconds
+                apiUtcOffsetSeconds = apiUtcOffsetSeconds,
+                units = units
             )
 
             Spacer(modifier = Modifier.height(18.dp))
@@ -7911,6 +7931,7 @@ fun PressureStormChart(
     mountain: MountainEntity,
     current: com.example.data.remote.CurrentWeather,
     apiUtcOffsetSeconds: Int? = null,
+    units: com.example.data.remote.WeatherUnits? = null,
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -7937,8 +7958,17 @@ fun PressureStormChart(
         MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
     }
 
-    val points = remember(hourly, currentHourIdx, altitude, mountain, current) {
-        if (hourly?.time == null || currentHourIdx < 0) emptyList()
+    val sourceElev = mountain.altitude.toDouble()
+    val targetElev = altitude.toDouble()
+    val lapseOffset = (sourceElev - targetElev) * 0.0065
+    val tempUnit = units?.temperature2m ?: "°C"
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val wind80Unit = units?.windSpeed80m ?: windUnit
+    val gustUnit = units?.windGusts10m ?: windUnit
+    val precipUnit = units?.precipitation ?: "mm"
+
+    val points = remember(hourly, currentHourIdx, altitude, mountain, current, units) {
+        if (hourly == null || currentHourIdx < 0) emptyList()
         else {
             val list = mutableListOf<HourlyPressureStormPoint>()
             val total = hourly.time.size
@@ -7957,11 +7987,13 @@ fun PressureStormChart(
                 }
 
                 val diffAlt = mountain.altitude - altitude
-                val hourlyTemp = hourly.temperature2m.getOrNull(idx)
+                val hourlyTemp = hourly.temperature2m.getOrNull(idx)?.let {
+                    MountaineeringHelper.normalizeTemperature(it, tempUnit)
+                }
                 // `current` is already adjusted to the selected altitude; derive the
                 // summit reference temperature only for the missing-hourly fallback.
-                val rawTemp = hourlyTemp ?: (current.temperature2m - (diffAlt * 0.0065))
-                val adjTemp = rawTemp + (diffAlt * 0.0065)
+                val rawTemp = hourlyTemp ?: (current.temperature2m - lapseOffset)
+                val adjTemp = if (step == 0) current.temperature2m else rawTemp + lapseOffset
                 val baseP = hourly.surfacePressure?.getOrNull(idx)
                 val qnhP = hourly.pressureMsl?.getOrNull(idx) ?: 1013.25
                 val hourlyAdjP = MountaineeringHelper.calculateBarometricPressure(
@@ -7984,21 +8016,22 @@ fun PressureStormChart(
                 // مقداری که سنجشگر «پتانسیل صاعقه (CAPE)» در سنجشگرهای پیشرفته جوی
                 // نمایش میدهد (current.cape = لحظهی current.time، بهروزتر از خانهی
                 // ساعتِ مدل). برای ساعات بعدی، خانهی ساعتی رسمی Open-Meteo (§6).
-                val capeVal = if (step == 0 && current.cape != null) {
-                    current.cape
-                } else {
-                    hourly.cape?.getOrNull(idx) ?: current.cape ?: 0.0
-                }
-                val precipMm = if (step == 0) {
-                    current.precipitation ?: hourly.precipitation?.getOrNull(idx) ?: 0.0
-                } else {
-                    hourly.precipitation?.getOrNull(idx) ?: 0.0
-                }
-                val precipProb = hourly.precipitationProbability?.getOrNull(idx) ?: 0
+                val capeFromHourly = hourly.cape?.getOrNull(idx)
+                val capeVal = MountaineeringHelper.sanitizeCape(
+                    if (step == 0 && current.cape != null) current.cape else capeFromHourly
+                )
+                val hourlyPrecipNorm = MountaineeringHelper.normalizePrecipitation(
+                    hourly.precipitation?.getOrNull(idx),
+                    precipUnit
+                )
+                val precipMm = if (step == 0) current.precipitation ?: hourlyPrecipNorm else hourlyPrecipNorm
+                val precipProb = (hourly.precipitationProbability?.getOrNull(idx) ?: 0).coerceIn(0, 100)
                 val cloudCoverVal = if (step == 0) {
-                    current.cloudCover ?: hourly.cloudCover?.getOrNull(idx) ?: 0.0
+                    current.cloudCover
+                        ?: hourly.cloudCover?.getOrNull(idx)?.takeIf { it.isFinite() && it >= 0.0 }
+                        ?: 0.0
                 } else {
-                    hourly.cloudCover?.getOrNull(idx) ?: 0.0
+                    hourly.cloudCover?.getOrNull(idx)?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
                 }
                 val freezingLevelVal = if (step == 0) {
                     // Same fallback chain as the freezing-level chip in the current card.
@@ -8032,30 +8065,25 @@ fun PressureStormChart(
                         targetTemp = adjTemp,
                         targetPressure = adjP
                     )
-                    val wetBulb = MountaineeringHelper.wetBulbTemp(adjTemp, humidityAtAltitude)
                     val rawCode = hourly.weatherCode.getOrNull(idx) ?: 0
-                    // Phase-normalize the WMO code for the selected altitude using the
-                    // same wet-bulb thresholds as `adjustedCurrent`.
-                    when {
-                        wetBulb < -1.0 -> when (rawCode) {
-                            51, 61, 80 -> 71
-                            53, 63, 81 -> 73
-                            55, 65, 82 -> 75
-                            else -> rawCode
-                        }
-                        wetBulb > 0.5 -> when (rawCode) {
-                            71, 85 -> 61
-                            73, 86 -> 63
-                            75 -> 65
-                            else -> rawCode
-                        }
-                        else -> rawCode
-                    }
+                    MountaineeringHelper.adjustWeatherCodeForPhase(
+                        weatherCode = rawCode,
+                        tempC = adjTemp,
+                        humidityPct = humidityAtAltitude
+                    )
                 }
                 // Wind/gust model mirrors the hero card: power-law altitude scaling
                 // with a worst-case floor, and step 0 uses the current observation
                 // so the chart never disagrees with the current conditions card.
-                val hourlyWind10 = hourly.windSpeed10m?.getOrNull(idx) ?: 0.0
+                val hourlyWind10 = hourly.windSpeed10m?.getOrNull(idx)?.let {
+                    MountaineeringHelper.normalizeWindSpeed(it, windUnit)
+                } ?: 0.0
+                val hourlyWind80 = hourly.windSpeed80m?.getOrNull(idx)?.let {
+                    MountaineeringHelper.normalizeWindSpeed(it, wind80Unit)
+                }
+                val hourlyGust = hourly.windGusts10m?.getOrNull(idx)?.let {
+                    MountaineeringHelper.normalizeWindSpeed(it, gustUnit)
+                }
                 val localWind: Double
                 val rawGusts: Double
                 val gustFactor: Double
@@ -8063,40 +8091,38 @@ fun PressureStormChart(
                     // `current` is already altitude-adjusted by the caller, so use it
                     // directly instead of scaling a second time.
                     val currentWind10 = current.windSpeed10m
-                    localWind = maxOf(current.windSpeed80m ?: currentWind10, currentWind10)
-                    gustFactor = MountaineeringHelper.calculateDynamicGustFactor(current.cape)
-                    rawGusts = current.windGusts10m ?: (localWind * gustFactor)
-                } else {
-                    val rawWind80 = hourly.windSpeed80m?.getOrNull(idx) ?: hourlyWind10
-                    localWind = maxOf(
-                        MountaineeringHelper.adjustWindWithAltitude(
-                            referenceWind = maxOf(rawWind80, hourlyWind10),
-                            referenceElevation = mountain.altitude.toDouble(),
-                            targetAltitude = altitude.toDouble(),
-                            alpha = null
-                        ),
-                        hourlyWind10
-                    )
+                    localWind = current.windSpeed80m ?: currentWind10
                     gustFactor = MountaineeringHelper.calculateDynamicGustFactor(capeVal)
-                    rawGusts = hourly.windGusts10m?.getOrNull(idx)
-                        ?: (hourlyWind10 * gustFactor)
-                }
-                // تصحیح ارتفاع تندباد — همسو با سنجشگر «تندباد خط‌الرأس» در همین کارت
-                // و کارت ساعتی؛ در غیر این صورت آستانههای ۶۵/۴۵ در ترازهای پایینتر
-                // با باد سطح قله سنجیده میشد (ناسازگاری فیزیکی)
-                val gusts = if (step == 0) {
-                    rawGusts
+                    rawGusts = current.windGusts10m ?: (currentWind10 * gustFactor)
                 } else {
-                    maxOf(
-                        MountaineeringHelper.adjustWindWithAltitude(
-                            referenceWind = rawGusts,
-                            referenceElevation = mountain.altitude.toDouble(),
-                            targetAltitude = altitude.toDouble(),
-                            alpha = null
-                        ),
-                        localWind * gustFactor
+                    val adjWind10 = MountaineeringHelper.adjustWindForAltitudeLayer(
+                        referenceWind = hourlyWind10,
+                        fromAltitudeM = sourceElev,
+                        toAltitudeM = targetElev,
+                        referenceHeightM = 10.0
                     )
+                    val adjWind80 = hourlyWind80?.let {
+                        MountaineeringHelper.adjustWindForAltitudeLayer(
+                            referenceWind = it,
+                            fromAltitudeM = sourceElev,
+                            toAltitudeM = targetElev,
+                            referenceHeightM = 80.0
+                        )
+                    }
+                    localWind = adjWind80 ?: adjWind10
+                    gustFactor = MountaineeringHelper.calculateDynamicGustFactor(capeVal)
+                    rawGusts = hourlyGust?.let {
+                        MountaineeringHelper.adjustWindForAltitudeLayer(
+                            referenceWind = it,
+                            fromAltitudeM = sourceElev,
+                            toAltitudeM = targetElev,
+                            referenceHeightM = 10.0
+                        )
+                    } ?: (localWind * gustFactor)
                 }
+                // Gusts now already follow the same relative-layer contract as the
+                // hourly forecast and safety engine (10 m reference, source->target).
+                val gusts = rawGusts
 
                 // Calculate 3-hour pressure drop (p3hDrop) using actual hourly index
                 val p3Idx = (idx - 3).coerceAtLeast(0)
@@ -11007,6 +11033,7 @@ data class CompiledHourlyItem(
     val relativeHumidityPersian: String,
     val windSpeedVal: Double,
     val windSpeedPersian: String,
+    val windSpeed10mVal: Double = windSpeedVal,
     val windGustsVal: Double,
     val windGustsPersian: String,
     val prob: Int,
@@ -11083,15 +11110,16 @@ internal fun evaluateHourlyRisks(
     val precipMm = if (precipitationMm.isFinite()) precipitationMm.coerceAtLeast(0.0) else 0.0
     val snowCm = if (snowfallCm.isFinite()) snowfallCm.coerceAtLeast(0.0) else 0.0
 
-    // Mirrors the composite engine: when snowfall is not reported but
-    // precipitation falls below freezing, most of it is fresh snow.
+    // Mirrors the composite engine: wet-bulb phase decides whether missing
+    // snowfall is derived from liquid-equivalent precipitation.
+    val wetBulbC = MountaineeringHelper.wetBulbTemp(tempC, humidityPct)
     val effectiveSnowfallCm = when {
         snowCm > 0.0 -> snowCm
-        tempC <= 0.5 && precipMm > 0.0 -> precipMm * 0.8
+        wetBulbC <= 0.5 && precipMm > 0.0 -> precipMm * 0.8
         else -> 0.0
     }
     val isFreezingRain = weatherCode in setOf(56, 57, 66, 67) ||
-        (tempC in -2.5..1.8 && precipMm > 0.1 && effectiveSnowfallCm < 0.2)
+        (wetBulbC <= 0.5 && tempC in -2.5..1.8 && precipMm > 0.1 && effectiveSnowfallCm < 0.2)
 
     return HourlyRiskLevels(
         wind = RiskPolicy.wind(windSpeedKmh, windGustKmh, altitudeM),
@@ -11328,16 +11356,22 @@ fun getHourlySafetyReport(
     daily: com.example.data.remote.DailyData? = null
 ): HourlySafetyReport {
     val adjPressure = item.pressureVal
-    val dewPointVal = com.example.ui.util.MountaineeringHelper.calculateDewPoint(item.tempVal, item.relativeHumidityVal.toDouble())
-    val snowfallVal = hourly.snowfall?.getOrNull(item.index) ?: 0.0
-    val capeVal = hourly.cape?.getOrNull(item.index) ?: 0.0
+    val humidityDouble = item.relativeHumidityVal.toDouble()
+    val dewPointVal = com.example.ui.util.MountaineeringHelper.calculateDewPoint(item.tempVal, humidityDouble)
+    val snowUnit = units?.snowfall ?: "cm"
+    val rawSnowfallVal = com.example.ui.util.MountaineeringHelper.normalizeSnowfallCm(
+        hourly.snowfall?.getOrNull(item.index),
+        snowUnit
+    )
+    val snowfallVal = rawSnowfallVal
+    val capeVal = com.example.ui.util.MountaineeringHelper.sanitizeCape(hourly.cape?.getOrNull(item.index))
     val hourlyRisks = evaluateHourlyRisks(
         tempC = item.tempVal,
         apparentC = item.apparentTempVal,
         windSpeedKmh = item.windSpeedVal,
         windGustKmh = item.windGustsVal,
         altitudeM = altitude,
-        humidityPct = item.relativeHumidityVal.toDouble(),
+        humidityPct = humidityDouble,
         precipitationMm = item.precipitationMm,
         precipProbabilityPct = item.prob,
         snowfallCm = snowfallVal,
@@ -11354,12 +11388,12 @@ fun getHourlySafetyReport(
     val simulatedCurrent = com.example.data.remote.CurrentWeather(
         time = item.id,
         temperature2m = item.tempVal,
-        relativeHumidity2m = item.relativeHumidityVal.toDouble(),
+        relativeHumidity2m = humidityDouble,
         apparentTemperature = item.apparentTempVal,
         precipitation = item.precipitationMm,
         snowfall = snowfallVal,
         weatherCode = item.weatherCode,
-        windSpeed10m = item.windSpeedVal,
+        windSpeed10m = item.windSpeed10mVal,
         windDirection10m = 0.0,
         windSpeed80m = item.windSpeedVal,
         windDirection80m = 0.0,
@@ -11375,7 +11409,7 @@ fun getHourlySafetyReport(
         soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(item.index),
         isDay = item.isDay,
         dewPoint2m = dewPointVal,
-        cape = hourly.cape?.getOrNull(item.index)
+        cape = capeVal
     )
 
     val report = com.example.ui.util.MountaineeringHelper.evaluateSafety(
@@ -11436,6 +11470,7 @@ fun GoldenWindowSection(
     mountain: com.example.data.local.MountainEntity,
     selectedDaysCount: Int,
     onDaysCountChanged: (Int) -> Unit,
+    units: com.example.data.remote.WeatherUnits? = null,
     apiUtcOffsetSeconds: Int? = null,
     minuteTick: Long = 0L
 ) {
@@ -11517,7 +11552,7 @@ fun GoldenWindowSection(
         val dateStr: String
     )
 
-    val dailyGoldenItems = remember(hourly, daily, altitude, mountain, currentHourIdx, selectedDaysCount, todayDateStr, peakOffsetHours, statsTick) {
+    val dailyGoldenItems = remember(hourly, daily, altitude, mountain, currentHourIdx, selectedDaysCount, todayDateStr, peakOffsetHours, statsTick, units) {
         if (daily == null || hourly == null) emptyList() else {
             val offsetMillis = (peakOffsetHours * 3600 * 1000).toLong()
             val localTimeMillis = System.currentTimeMillis() + offsetMillis
@@ -11576,7 +11611,7 @@ fun GoldenWindowSection(
                     Pair(maxOf(0, currentHourIdx + offset), currentHourIdx + offset + duration)
                 }
 
-                val windows = findGoldenWindows(hourly, altitude, mountain, startIdxParam = startI, endIdxParam = endI)
+                val windows = findGoldenWindows(hourly, altitude, mountain, startIdxParam = startI, endIdxParam = endI, units = units)
 
                 DailyGoldenWindowItem(
                     index = idxInList,
@@ -11934,6 +11969,7 @@ fun HourlyForecastSection(
     altitude: Int,
     mountain: com.example.data.local.MountainEntity,
     daily: com.example.data.remote.DailyData? = null,
+    units: com.example.data.remote.WeatherUnits? = null,
     apiUtcOffsetSeconds: Int? = null,
     minuteTick: Long = 0L
 ) {
@@ -11968,7 +12004,7 @@ fun HourlyForecastSection(
     }
 
     val currentHourIdx = remember(hourly, mountain, peakOffsetHours, statsTick) {
-        if (hourly == null || hourly.time.isEmpty()) -1 else {
+        if (hourly.time.isEmpty()) -1 else {
             val offsetMillis = (peakOffsetHours * 3600 * 1000).toLong()
             val localTimeMillis = System.currentTimeMillis() + offsetMillis
             val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:00", java.util.Locale.US).apply {
@@ -12001,14 +12037,22 @@ fun HourlyForecastSection(
 
     // بازه‌ی نمایش: کل روز جاری (۰۰:۰۰ تا ۲۳:۵۹). کاربر رایگان فقط ۶ ساعت از
     // زمان جاری تا پایان روز را باز می‌بیند؛ کاربر پرو کل ۲۴ ساعت روز جاری را.
-    val itemsFlow = remember(hourly, altitude, mountain, currentHourIdx, peakOffsetHours, statsTick, daily) {
-        if (hourly == null || hourly.time.isEmpty()) emptyList() else {
+    val itemsFlow = remember(hourly, altitude, mountain, currentHourIdx, peakOffsetHours, statsTick, daily, units) {
+        if (hourly.time.isEmpty()) emptyList() else {
             val dayStartIdx = hourly.time.indexOfFirst { it.startsWith(todayDateStr) }
             val startIdx = if (dayStartIdx != -1) dayStartIdx else {
                 if (currentHourIdx >= 0) (currentHourIdx / 24) * 24 else 0
             }
             val count = 24.coerceAtMost(hourly.time.size - startIdx)
-            val diff = mountain.altitude - altitude
+            val sourceElev = mountain.altitude.toDouble()
+            val targetElev = altitude.toDouble()
+            val lapseOffset = (sourceElev - targetElev) * 0.0065
+            val tempUnit = units?.temperature2m ?: "°C"
+            val windUnit = units?.windSpeed10m ?: "km/h"
+            val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+            val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+            val precipUnit = units?.precipitation ?: "mm"
+            val snowUnit = units?.snowfall ?: "cm"
 
             val rawItems = List(count) { i ->
                 val absoluteIdx = startIdx + i
@@ -12032,61 +12076,97 @@ fun HourlyForecastSection(
                 val hourP = PersianDateHelper.formatToPersianDigits(hourFormatted)
                 val probVal = (hourly.precipitationProbability?.getOrNull(absoluteIdx) ?: 0).coerceIn(0, 100)
                 
-                // Raw values from hourly data
-                val rawWindSp = hourly.windSpeed80m?.getOrNull(absoluteIdx) ?: hourly.windSpeed10m?.getOrNull(absoluteIdx) ?: 0.0
-                val rawWind10m = hourly.windSpeed10m?.getOrNull(absoluteIdx) ?: rawWindSp
-                val rawTempVal = hourly.temperature2m.getOrNull(absoluteIdx) ?: 0.0
-                
-                // Apply scale adjustments based on selected altitude using standard lapse rate (+0.65°C per 100 meters down / -0.65°C per 100 meters up)
-                val adjTemp = rawTempVal + (diff * 0.0065)
+                // Raw values normalized to metric before any physics/lapse adjustment
+                val rawWind80Norm = hourly.windSpeed80m?.getOrNull(absoluteIdx)?.let {
+                    MountaineeringHelper.normalizeWindSpeed(it, wind80Unit)
+                }
+                val rawWind10Norm = hourly.windSpeed10m?.getOrNull(absoluteIdx)?.let {
+                    MountaineeringHelper.normalizeWindSpeed(it, windUnit)
+                } ?: rawWind80Norm ?: 0.0
+                val rawTempVal = MountaineeringHelper.normalizeTemperature(
+                    hourly.temperature2m.getOrNull(absoluteIdx),
+                    tempUnit
+                )
+                val rawHumidity = hourly.relativeHumidity2m?.getOrNull(absoluteIdx)
+
+                // Standard lapse rate (+0.65°C per 100 m down / -0.65°C per 100 m up)
+                val adjTemp = rawTempVal + lapseOffset
                 val absTemp = kotlin.math.abs(adjTemp)
                 val tempSign = if (adjTemp < -0.05) "-" else ""
                 val tempP = "\u200E$tempSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absTemp))}"
-                
-                // Wind speed scales dynamically from elevation ratios (Power Law)
-                val adjWindSp = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = rawWindSp,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
+
+                // Relative-layer Hellmann wind profile (same contract as safety core)
+                val adjWind10 = MountaineeringHelper.adjustWindForAltitudeLayer(
+                    referenceWind = rawWind10Norm,
+                    fromAltitudeM = sourceElev,
+                    toAltitudeM = targetElev,
+                    referenceHeightM = 10.0
                 )
+                val adjWindSp = if (rawWind80Norm != null) {
+                    MountaineeringHelper.adjustWindForAltitudeLayer(
+                        referenceWind = rawWind80Norm,
+                        fromAltitudeM = sourceElev,
+                        toAltitudeM = targetElev,
+                        referenceHeightM = 80.0
+                    )
+                } else {
+                    adjWind10
+                }
                 val windSpeedPersian = PersianDateHelper.formatToPersianDigits(adjWindSp.toInt())
 
-                // Apparent temp feels based on adjusted wind and adjusted temperature
+                // Apparent temperature uses the same composite model (wind chill / heat index)
                 val isNightHour1 = hourly.isDay?.getOrNull(absoluteIdx) == 0
-                val adjApparent = MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour1)
+                val adjApparent = MountaineeringHelper.calculateApparentTemperature(
+                    temp = adjTemp,
+                    windSpeed = adjWind10,
+                    humidity = rawHumidity ?: 60.0,
+                    isNight = isNightHour1
+                )
                 val rawWeatherCode = hourly.weatherCode.getOrNull(absoluteIdx) ?: 0
-                val finalWeatherCode = WeatherCodeHelper.normalizePrecipitationCode(rawWeatherCode, adjTemp)
+                val finalWeatherCode = MountaineeringHelper.adjustWeatherCodeForPhase(
+                    weatherCode = rawWeatherCode,
+                    tempC = adjTemp,
+                    humidityPct = rawHumidity
+                )
                 val absApparent = kotlin.math.abs(adjApparent)
                 val apparentSign = if (adjApparent < -0.05) "-" else ""
                 val apparentP = "\u200E$apparentSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absApparent))}"
-                
-                val humidityVal = (hourly.relativeHumidity2m?.getOrNull(absoluteIdx)?.toInt() ?: 0).coerceIn(0, 100)
+
+                val humidityVal = (rawHumidity?.toInt() ?: 0).coerceIn(0, 100)
                 val humidityP = PersianDateHelper.formatToPersianDigits(humidityVal)
 
-                val rawWindGusts = hourly.windGusts10m?.getOrNull(absoluteIdx)
-                    ?: (rawWind10m * MountaineeringHelper.calculateDynamicGustFactor(hourly.cape?.getOrNull(absoluteIdx)))
-                val adjWindGusts = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = rawWindGusts,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
-                )
+                val capeVal = MountaineeringHelper.sanitizeCape(hourly.cape?.getOrNull(absoluteIdx))
+                val explicitGust = hourly.windGusts10m?.getOrNull(absoluteIdx)?.let {
+                    MountaineeringHelper.normalizeWindSpeed(it, gustUnit)
+                }
+                val adjWindGusts = if (explicitGust != null) {
+                    MountaineeringHelper.adjustWindForAltitudeLayer(
+                        referenceWind = explicitGust,
+                        fromAltitudeM = sourceElev,
+                        toAltitudeM = targetElev,
+                        referenceHeightM = 10.0
+                    )
+                } else {
+                    adjWindSp * MountaineeringHelper.calculateDynamicGustFactor(capeVal)
+                }
                 val windGustsP = PersianDateHelper.formatToPersianDigits(adjWindGusts.toInt())
-                
-                val precMm = hourly.precipitation?.getOrNull(absoluteIdx) ?: 0.0
+
+                val precMm = MountaineeringHelper.normalizePrecipitation(
+                    hourly.precipitation?.getOrNull(absoluteIdx),
+                    precipUnit
+                )
                 val precP = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", precMm))
 
                 val cloudsRaw = hourly.cloudCover?.getOrNull(absoluteIdx)
-                val clouds = if (cloudsRaw == null || cloudsRaw < 0.0) -1 else cloudsRaw.toInt().coerceIn(0, 100)
+                val clouds = if (cloudsRaw == null || !cloudsRaw.isFinite() || cloudsRaw < 0.0) -1 else cloudsRaw.toInt().coerceIn(0, 100)
                 val cloudsP = if (clouds < 0) "نامشخص" else PersianDateHelper.formatToPersianDigits(clouds)
 
-                val vis = hourly.visibility?.getOrNull(absoluteIdx) ?: -1.0
+                val vis = MountaineeringHelper.resolveVisibilityMeters(hourly.visibility?.getOrNull(absoluteIdx)) ?: -1.0
                 val visKm = if (vis < 0.0) -1.0 else vis / 1000.0
                 val visP = if (visKm < 0.0) "نامشخص" else PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", visKm))
 
                 val freezingRaw = hourly.freezingLevelHeight?.getOrNull(absoluteIdx)
-                val freezing = if (freezingRaw == null || freezingRaw < 0.0) -1.0 else freezingRaw
+                val freezing = if (freezingRaw == null || !freezingRaw.isFinite() || freezingRaw < 0.0) -1.0 else freezingRaw
                 val freezingP = if (freezing < 0.0) "نامشخص" else PersianDateHelper.formatToPersianDigits(freezing.toInt())
 
                 val rawWindDir = hourly.windDirection80m?.getOrNull(absoluteIdx)
@@ -12106,8 +12186,12 @@ fun HourlyForecastSection(
                 val pressP = PersianDateHelper.formatToPersianDigits(rawPress.toInt())
 
                 val isNightHour = hourly.isDay?.getOrNull(absoluteIdx) == 0
-                val snowfallRate = hourly.snowfall?.getOrNull(absoluteIdx) ?: 0.0
-                val hasSnowCover = snowfallRate > 0.0 || (precMm > 0.0 && adjTemp <= 0.5)
+                val snowfallRate = MountaineeringHelper.normalizeSnowfallCm(
+                    hourly.snowfall?.getOrNull(absoluteIdx),
+                    snowUnit
+                )
+                val wetBulbHour = MountaineeringHelper.wetBulbTemp(adjTemp, rawHumidity)
+                val hasSnowCover = snowfallRate > 0.0 || (precMm > 0.0 && wetBulbHour <= 0.5)
                 val rawHourlyUv = MountaineeringHelper.calculateResolvedUvIndex(
                     current = com.example.data.remote.CurrentWeather(
                         time = fullTime,
@@ -12137,6 +12221,7 @@ fun HourlyForecastSection(
                     relativeHumidityPersian = humidityP,
                     windSpeedVal = adjWindSp,
                     windSpeedPersian = windSpeedPersian,
+                    windSpeed10mVal = adjWind10,
                     windGustsVal = adjWindGusts,
                     windGustsPersian = windGustsP,
                     prob = probVal,
@@ -12273,7 +12358,7 @@ fun HourlyForecastSection(
                 // امروز و ساعات +۶ به بعد قفل. پرو: کل روز جاری باز.
                 val isLocked = !isPremium && currentHourIdx >= 0 &&
                     (item.index < currentHourIdx || (item.index - currentHourIdx) >= 6)
-                val safetyReport = remember(item, hourly, altitude, mountain, peakOffsetHours, daily) { getHourlySafetyReport(item, hourly, altitude, mountain, peakOffsetHours, daily = daily) }
+                val safetyReport = remember(item, hourly, altitude, mountain, peakOffsetHours, daily, units) { getHourlySafetyReport(item, hourly, altitude, mountain, peakOffsetHours, daily = daily, units = units) }
                 val isCurrent = item.index == currentHourIdx
                 // ساعت‌های گذشته‌ی امروز: خُفه (dim) تا از ساعات «الان» و «باقی‌مانده»
                 // متمایز شوند. قفل (۶ ساعت رایگان) حالت خودش را می‌سازد و
@@ -12503,8 +12588,8 @@ fun HourlyForecastSection(
         // Advanced Tactical Analyst Cockpit Panel
         // برای ساعات قفل‌شده (کاربر رایگان) کابین تحلیل نمایش داده نمیشود
         currentSelectedHour?.takeIf { isPremium || (it.index - currentHourIdx) < 6 }?.let { item ->
-            val report = remember(item, hourly, altitude, mountain, peakOffsetHours, daily) {
-                getHourlySafetyReport(item, hourly, altitude, mountain, peakOffsetHours, daily = daily)
+            val report = remember(item, hourly, altitude, mountain, peakOffsetHours, daily, units) {
+                getHourlySafetyReport(item, hourly, altitude, mountain, peakOffsetHours, daily = daily, units = units)
             }
             
             // Soft high-contrast theme colours suited matching light/dark theme perfectly
@@ -13220,6 +13305,15 @@ fun DailyForecastSection(
     val compiledItems = remember(daily, hourly, altitude, mountain, isDark, todayDateStr, peakOffsetHours, units, statsTick) {
         val daysCount = daily.time.size
         val diff = mountain.altitude - altitude
+        val tempUnit = units?.temperature2m ?: "°C"
+        val windUnit = units?.windSpeed10m ?: "km/h"
+        val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+        val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+        val precipUnit = units?.precipitation ?: "mm"
+        val snowUnit = units?.snowfall ?: "cm"
+        val sourceElevationM = mountain.altitude.toDouble()
+        val targetElevationM = altitude.toDouble()
+        val lapseOffsetFromSource = (sourceElevationM - targetElevationM) * 0.0065
 
         val offsetMillis = (peakOffsetHours * 3600 * 1000).toLong()
         val localTimeMillis = System.currentTimeMillis() + offsetMillis
@@ -13250,54 +13344,68 @@ fun DailyForecastSection(
                 else -> dName
             }
             
-            val rawTempMax = MountaineeringHelper.normalizeTemperature(daily.temperature2mMax.getOrNull(i))
-            val rawTempMin = MountaineeringHelper.normalizeTemperature(daily.temperature2mMin.getOrNull(i))
-            var adjTempMax = rawTempMax + (diff * 0.0065)
-            var adjTempMin = rawTempMin + (diff * 0.0065)
+            val rawTempMax = MountaineeringHelper.normalizeTemperature(daily.temperature2mMax.getOrNull(i), tempUnit)
+            val rawTempMin = MountaineeringHelper.normalizeTemperature(daily.temperature2mMin.getOrNull(i), tempUnit)
+            var adjTempMax = rawTempMax + lapseOffsetFromSource
+            var adjTempMin = rawTempMin + lapseOffsetFromSource
 
             val rawDailyWeatherCode = daily.weatherCode.getOrNull(i) ?: 0
-            var wCode = rawDailyWeatherCode
-
-            val rawWindMax = MountaineeringHelper.normalizeWindSpeed(daily.windSpeed10mMax?.getOrNull(i))
-            val adjWindSpeedMax = MountaineeringHelper.adjustWindWithAltitude(
-                referenceWind = rawWindMax,
-                referenceElevation = mountain.altitude.toDouble(),
-                targetAltitude = altitude.toDouble(),
-                alpha = null
+            val rawDailyHumidity = 65.0
+            val dailyPrecipSum = MountaineeringHelper.normalizePrecipitation(daily.precipitationSum?.getOrNull(i), precipUnit)
+            val dailySnowfallSum = MountaineeringHelper.normalizeSnowfallCm(daily.snowfallSum?.getOrNull(i), snowUnit)
+            var wCode = MountaineeringHelper.adjustWeatherCodeForPhase(
+                weatherCode = rawDailyWeatherCode,
+                tempC = adjTempMin,
+                humidityPct = rawDailyHumidity
             )
 
-            val rawGustsMax = MountaineeringHelper.normalizeWindSpeed(daily.windGusts10mMax?.getOrNull(i) ?: (rawWindMax * MountaineeringHelper.calculateDynamicGustFactor(null)))
-            val adjWindGustsMax = MountaineeringHelper.adjustWindWithAltitude(
+            val rawWindMax = MountaineeringHelper.normalizeWindSpeed(daily.windSpeed10mMax?.getOrNull(i), windUnit)
+            val adjWindSpeedMax = MountaineeringHelper.adjustWindForAltitudeLayer(
+                referenceWind = rawWindMax,
+                fromAltitudeM = sourceElevationM,
+                toAltitudeM = targetElevationM,
+                referenceHeightM = 10.0
+            )
+
+            val rawGustsMax = MountaineeringHelper.normalizeWindSpeed(
+                daily.windGusts10mMax?.getOrNull(i) ?: (rawWindMax * MountaineeringHelper.calculateDynamicGustFactor(null)),
+                gustUnit
+            )
+            val adjWindGustsMax = MountaineeringHelper.adjustWindForAltitudeLayer(
                 referenceWind = rawGustsMax,
-                referenceElevation = mountain.altitude.toDouble(),
-                targetAltitude = altitude.toDouble(),
-                alpha = null
+                fromAltitudeM = sourceElevationM,
+                toAltitudeM = targetElevationM,
+                referenceHeightM = 10.0
             )
 
             val worstTemp = adjTempMin
             val worstWind = adjWindSpeedMax
 
             val foundIdx = hourly?.time?.indexOfFirst { it.startsWith(dateStr) }?.takeIf { it != -1 } ?: (i * 24)
-            val appMinVal = MountaineeringHelper.calculateWindChill(worstTemp, worstWind)
+            val appMinVal = MountaineeringHelper.calculateApparentTemperature(
+                temp = worstTemp,
+                windSpeed = worstWind,
+                humidity = rawDailyHumidity
+            )
             val rawBaseTempDaily = hourly?.temperature2m?.getOrNull(foundIdx) ?: (daily.temperature2mMin?.getOrNull(i) ?: worstTemp)
             val dailyQnh = hourly?.pressureMsl?.getOrNull(foundIdx) ?: 1013.25
             val adjPressure = MountaineeringHelper.calculateBarometricPressure(
                 basePressure = hourly?.surfacePressure?.getOrNull(foundIdx),
-                baseTemp = MountaineeringHelper.normalizeTemperature(rawBaseTempDaily),
+                baseTemp = MountaineeringHelper.normalizeTemperature(rawBaseTempDaily, tempUnit),
                 baseAltitude = mountain.altitude,
                 targetAltitude = altitude,
                 targetTemp = worstTemp,
                 qnh = dailyQnh
             )
-            val dewPointVal = MountaineeringHelper.calculateDewPoint(worstTemp, 65.0)
+            val dewPointVal = MountaineeringHelper.calculateDewPoint(worstTemp, rawDailyHumidity)
 
             val dailySimulatedCurrent = com.example.data.remote.CurrentWeather(
                 time = dateStr,
                 temperature2m = worstTemp,
-                relativeHumidity2m = 65.0,
+                relativeHumidity2m = rawDailyHumidity,
                 apparentTemperature = appMinVal,
-                precipitation = daily.precipitationSum?.getOrNull(i) ?: 0.0,
-                snowfall = daily.snowfallSum?.getOrNull(i) ?: 0.0,
+                precipitation = dailyPrecipSum,
+                snowfall = dailySnowfallSum,
                 weatherCode = wCode,
                 windSpeed10m = worstWind,
                 windDirection10m = 0.0,
@@ -13315,7 +13423,7 @@ fun DailyForecastSection(
                 soilTemperature0cm = hourly?.soilTemperature0cm?.getOrNull(foundIdx),
                 isDay = 1,
                 dewPoint2m = dewPointVal,
-                cape = hourly?.cape?.getOrNull(foundIdx)
+                cape = hourly?.cape?.getOrNull(foundIdx)?.let { MountaineeringHelper.sanitizeCape(it) }
             )
 
             var finalDailyReport = com.example.ui.util.MountaineeringHelper.evaluateSafety(
@@ -13335,8 +13443,6 @@ fun DailyForecastSection(
             )
 
             val dailyPrecipProbMax = (daily.precipitationProbabilityMax?.getOrNull(i) ?: 0).coerceIn(0, 100)
-            val dailyPrecipSum = daily.precipitationSum?.getOrNull(i) ?: 0.0
-            val dailySnowfallSum = daily.snowfallSum?.getOrNull(i) ?: 0.0
             // Same inputs as the daily detail panel so its UV badge and the daily
             // card share one central risk value.
             val dailyUvSnowCover = dailySnowfallSum > 0.0 ||
@@ -13393,49 +13499,106 @@ fun DailyForecastSection(
                         localTotalCount++
                         val fullTime = hourly.time.getOrNull(absoluteHourIdx) ?: ""
                         
-                        val rawWindSp = hourly.windSpeed80m?.getOrNull(absoluteHourIdx) ?: hourly.windSpeed10m?.getOrNull(absoluteHourIdx) ?: 0.0
-                        val normWindSp = MountaineeringHelper.normalizeWindSpeed(rawWindSp)
                         val rawTempVal = hourly.temperature2m.getOrNull(absoluteHourIdx) ?: 0.0
-                        val normTempVal = MountaineeringHelper.normalizeTemperature(rawTempVal)
-                        val adjTemp = normTempVal + (diff * 0.0065)
-                        
+                        val normTempVal = MountaineeringHelper.normalizeTemperature(rawTempVal, tempUnit)
+                        val adjTemp = normTempVal + lapseOffsetFromSource
+
                         if (adjTemp > adjTempMax) adjTempMax = adjTemp
                         if (adjTemp < adjTempMin) adjTempMin = adjTemp
 
-                        val adjWindSp = MountaineeringHelper.adjustWindWithAltitude(
-                            referenceWind = normWindSp,
-                            referenceElevation = mountain.altitude.toDouble(),
-                            targetAltitude = altitude.toDouble(),
-                            alpha = null
-                        )
+                        val rawWind10 = hourly.windSpeed10m?.getOrNull(absoluteHourIdx)
+                            ?.let { MountaineeringHelper.normalizeWindSpeed(it, windUnit) }
+                        val rawWind80 = hourly.windSpeed80m?.getOrNull(absoluteHourIdx)
+                            ?.let { MountaineeringHelper.normalizeWindSpeed(it, wind80Unit) }
+                        val adjWind10 = if (rawWind10 != null) {
+                            MountaineeringHelper.adjustWindForAltitudeLayer(
+                                referenceWind = rawWind10,
+                                fromAltitudeM = sourceElevationM,
+                                toAltitudeM = targetElevationM,
+                                referenceHeightM = 10.0
+                            )
+                        } else 0.0
+                        val adjWind80 = if (rawWind80 != null) {
+                            MountaineeringHelper.adjustWindForAltitudeLayer(
+                                referenceWind = rawWind80,
+                                fromAltitudeM = sourceElevationM,
+                                toAltitudeM = targetElevationM,
+                                referenceHeightM = 80.0
+                            )
+                        } else adjWind10
+                        val adjWindSp = adjWind80.takeIf { it > 0.0 } ?: adjWind10
+                        val adjWindForChill = adjWind10.takeIf { it > 0.0 } ?: adjWindSp
+
                         val isNightHour2 = hourly.isDay?.getOrNull(absoluteHourIdx) == 0
-                        val adjApparent = com.example.ui.util.MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour2)
-                        val humidityVal = hourly.relativeHumidity2m?.getOrNull(absoluteHourIdx)?.toInt() ?: 60
-                        val rawWindGusts = hourly.windGusts10m?.getOrNull(absoluteHourIdx) ?: (rawWindSp * MountaineeringHelper.calculateDynamicGustFactor(hourly.cape?.getOrNull(absoluteHourIdx)))
-                        val normWindGusts = MountaineeringHelper.normalizeWindSpeed(rawWindGusts)
-                        val adjWindGusts = MountaineeringHelper.adjustWindWithAltitude(
-                            referenceWind = normWindGusts,
-                            referenceElevation = mountain.altitude.toDouble(),
-                            targetAltitude = altitude.toDouble(),
-                            alpha = null
-                        )
-                        val precMm = hourly.precipitation?.getOrNull(absoluteHourIdx) ?: 0.0
-                        val snowfallVal = hourly.snowfall?.getOrNull(absoluteHourIdx) ?: 0.0
-                        val clouds = hourly.cloudCover?.getOrNull(absoluteHourIdx)?.toInt() ?: -1
-                        val freezing = hourly.freezingLevelHeight?.getOrNull(absoluteHourIdx) ?: 0.0
-                        val dewPointValHour = com.example.ui.util.MountaineeringHelper.calculateDewPoint(adjTemp, humidityVal.toDouble())
+                        val baseHumidity = hourly.relativeHumidity2m?.getOrNull(absoluteHourIdx) ?: 60.0
+                        val basePressureHour = hourly.surfacePressure?.getOrNull(absoluteHourIdx)
                         val hourQnh = hourly.pressureMsl?.getOrNull(absoluteHourIdx) ?: 1013.25
-                        val adjPressureHour = com.example.ui.util.MountaineeringHelper.calculateBarometricPressure(hourly.surfacePressure?.getOrNull(absoluteHourIdx), normTempVal, mountain.altitude, altitude, qnh = hourQnh)
+                        val adjPressureHour = MountaineeringHelper.calculateBarometricPressure(
+                            basePressure = basePressureHour,
+                            baseTemp = normTempVal,
+                            baseAltitude = sourceElevationM,
+                            targetAltitude = targetElevationM,
+                            targetTemp = adjTemp,
+                            qnh = hourQnh
+                        )
+                        val adjustedHumidity = if (basePressureHour != null && basePressureHour > 0.0) {
+                            MountaineeringHelper.adjustHumidityWithAltitude(
+                                baseHumidity = baseHumidity,
+                                baseTemp = normTempVal,
+                                basePressure = basePressureHour,
+                                targetTemp = adjTemp,
+                                targetPressure = adjPressureHour
+                            )
+                        } else baseHumidity
+                        val adjApparent = MountaineeringHelper.calculateApparentTemperature(
+                            temp = adjTemp,
+                            windSpeed = adjWindForChill,
+                            humidity = adjustedHumidity
+                        )
+
+                        val capeHour = MountaineeringHelper.sanitizeCape(hourly.cape?.getOrNull(absoluteHourIdx))
+                        val rawWindGusts = hourly.windGusts10m?.getOrNull(absoluteHourIdx)
+                            ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
+                        val adjWindGusts = if (rawWindGusts != null) {
+                            MountaineeringHelper.adjustWindForAltitudeLayer(
+                                referenceWind = rawWindGusts,
+                                fromAltitudeM = sourceElevationM,
+                                toAltitudeM = targetElevationM,
+                                referenceHeightM = 10.0
+                            )
+                        } else {
+                            adjWindSp * MountaineeringHelper.calculateDynamicGustFactor(capeHour)
+                        }
+                        val precMm = MountaineeringHelper.normalizePrecipitation(
+                            hourly.precipitation?.getOrNull(absoluteHourIdx),
+                            precipUnit
+                        )
+                        val snowfallVal = MountaineeringHelper.normalizeSnowfallCm(
+                            hourly.snowfall?.getOrNull(absoluteHourIdx),
+                            snowUnit
+                        )
+                        val clouds = hourly.cloudCover?.getOrNull(absoluteHourIdx)?.toInt() ?: -1
+                        val freezing = hourly.freezingLevelHeight?.getOrNull(absoluteHourIdx)?.takeIf { it.isFinite() && it >= 0.0 }
+                        val dewPointValHour = MountaineeringHelper.calculateDewPoint(adjTemp, adjustedHumidity)
+                        val resolvedHourVisibility = MountaineeringHelper.resolveVisibilityMeters(
+                            hourly.visibility?.getOrNull(absoluteHourIdx)
+                        )
+                        val rawHourCode = hourly.weatherCode?.getOrNull(absoluteHourIdx) ?: 0
+                        val adjustedHourCode = MountaineeringHelper.adjustWeatherCodeForPhase(
+                            weatherCode = rawHourCode,
+                            tempC = adjTemp,
+                            humidityPct = adjustedHumidity
+                        )
 
                         val hourSimulatedCurrent = com.example.data.remote.CurrentWeather(
                             time = fullTime,
                             temperature2m = adjTemp,
-                            relativeHumidity2m = humidityVal.toDouble(),
+                            relativeHumidity2m = adjustedHumidity,
                             apparentTemperature = adjApparent,
                             precipitation = precMm,
                             snowfall = snowfallVal,
-                            weatherCode = hourly.weatherCode.getOrNull(absoluteHourIdx) ?: 0,
-                            windSpeed10m = adjWindSp,
+                            weatherCode = adjustedHourCode,
+                            windSpeed10m = adjWindForChill,
                             windDirection10m = 0.0,
                             windSpeed80m = adjWindSp,
                             windDirection80m = 0.0,
@@ -13443,15 +13606,16 @@ fun DailyForecastSection(
                             pressureMsl = hourQnh,
                             freezingLevelHeight = freezing,
                             windGusts10m = adjWindGusts,
-                            visibility = hourly.visibility?.getOrNull(absoluteHourIdx) ?: -1.0,
-                            cloudCover = if (clouds == -1) -1.0 else clouds.toDouble(),
+                            visibility = resolvedHourVisibility,
+                            cloudCover = if (clouds == -1) null else clouds.toDouble(),
                             cloudCoverLow = hourly.cloudCoverLow?.getOrNull(absoluteHourIdx),
                             cloudCoverMid = hourly.cloudCoverMid?.getOrNull(absoluteHourIdx),
                             cloudCoverHigh = hourly.cloudCoverHigh?.getOrNull(absoluteHourIdx),
                             soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(absoluteHourIdx),
                             isDay = hourly.isDay?.getOrNull(absoluteHourIdx) ?: 1,
                             dewPoint2m = dewPointValHour,
-                            cape = hourly.cape?.getOrNull(absoluteHourIdx)
+                            cape = hourly.cape?.getOrNull(absoluteHourIdx),
+                            snowDepth = hourly.snowDepth?.getOrNull(absoluteHourIdx)
                         )
 
                         val hourReport = com.example.ui.util.MountaineeringHelper.evaluateSafety(
@@ -13476,17 +13640,17 @@ fun DailyForecastSection(
                             windSpeedKmh = adjWindSp,
                             windGustKmh = adjWindGusts,
                             altitudeM = altitude,
-                            humidityPct = humidityVal.toDouble(),
+                            humidityPct = adjustedHumidity,
                             precipitationMm = precMm,
                             precipProbabilityPct = (hourly.precipitationProbability?.getOrNull(absoluteHourIdx) ?: 0).coerceIn(0, 100),
                             snowfallCm = snowfallVal,
-                            visibilityMeters = hourly.visibility?.getOrNull(absoluteHourIdx)?.takeIf { it >= 0.0 },
-                            cloudCoverPct = hourly.cloudCover?.getOrNull(absoluteHourIdx)?.takeIf { it >= 0.0 },
-                            freezingLevelM = hourly.freezingLevelHeight?.getOrNull(absoluteHourIdx)?.takeIf { it >= 0.0 },
+                            visibilityMeters = resolvedHourVisibility,
+                            cloudCoverPct = if (clouds == -1) null else clouds.toDouble(),
+                            freezingLevelM = freezing,
                             uvIndex = resolvedDailyUv,
                             isNight = isNightHour2,
-                            capeJKg = hourly.cape?.getOrNull(absoluteHourIdx) ?: 0.0,
-                            weatherCode = hourly.weatherCode?.getOrNull(absoluteHourIdx) ?: 0,
+                            capeJKg = capeHour,
+                            weatherCode = adjustedHourCode,
                             pressureHpa = adjPressureHour
                         )
                         hourlyWorstRisks = hourlyWorstRisks?.let { mergeDailyRisk(it, hourRisks) }
@@ -13512,12 +13676,12 @@ fun DailyForecastSection(
                             worstStatus = hourReport.status
                             worstReport = hourReport
                             worstHourIsDay = hourSimulatedCurrent.isDay ?: 1
-                            worstHourCode = hourly.weatherCode.getOrNull(absoluteHourIdx)
+                            worstHourCode = adjustedHourCode
                         } else if (scoreWeight == worstWeight) {
                             if (hourReport.riskScore > worstReport.riskScore) {
                                 worstReport = hourReport
                                 worstHourIsDay = hourSimulatedCurrent.isDay ?: 1
-                                worstHourCode = hourly.weatherCode.getOrNull(absoluteHourIdx)
+                                worstHourCode = adjustedHourCode
                             }
                         }
                     }
@@ -13534,8 +13698,8 @@ fun DailyForecastSection(
                 (dailyPrecipSum > 0.0 && adjTempMin <= 0.0) ||
                 WeatherCodeHelper.isSnowOrIcePrecipitation(rawDailyWeatherCode)
 
-            val finalApparentMin = MountaineeringHelper.calculateWindChill(adjTempMin, adjWindSpeedMax)
-            val finalApparentMax = MountaineeringHelper.calculateWindChill(adjTempMax, adjWindSpeedMax)
+            val finalApparentMin = MountaineeringHelper.calculateApparentTemperature(adjTempMin, adjWindSpeedMax, rawDailyHumidity)
+            val finalApparentMax = MountaineeringHelper.calculateApparentTemperature(adjTempMax, adjWindSpeedMax, rawDailyHumidity)
             val dailySummaryRisks = evaluateDailyRisks(
                 tempMaxC = adjTempMax,
                 tempMinC = adjTempMin,
@@ -13547,7 +13711,7 @@ fun DailyForecastSection(
                 precipitationProbabilityMaxPct = dailyPrecipProbMax,
                 precipitationSumMm = dailyPrecipSum,
                 snowfallSumCm = dailySnowfallSum,
-                weatherCode = rawDailyWeatherCode,
+                weatherCode = wCode,
                 uvIndex = resolvedDailyUv
             )
             val dailyRisks = hourlyWorstRisks?.let { mergeDailyRisks(it, dailySummaryRisks) } ?: dailySummaryRisks
@@ -13910,6 +14074,7 @@ fun DailyForecastSection(
                                 index = i,
                                 altitude = altitude,
                                 mountain = mountain,
+                                units = units,
                                 apiUtcOffsetSeconds = apiUtcOffsetSeconds,
                                 item = item
                             )
@@ -13972,41 +14137,74 @@ fun DailyDetailExpandablePanel(
     altitude: Int,
     mountain: com.example.data.local.MountainEntity,
     apiUtcOffsetSeconds: Int? = null,
+    units: com.example.data.remote.WeatherUnits? = null,
     item: CompiledDailyItem
 ) {
-    val stats = remember(daily, index, altitude, mountain, item, apiUtcOffsetSeconds) {
-        val rawWindMax = daily.windSpeed10mMax?.getOrNull(index) ?: 0.0
+    val stats = remember(daily, index, altitude, mountain, item, units, apiUtcOffsetSeconds) {
+        val tempUnit = units?.temperature2m ?: "°C"
+        val windUnit = units?.windSpeed10m ?: "km/h"
+        val gustUnit = units?.windGusts10m ?: windUnit
+        val precipUnit = units?.precipitation ?: "mm"
+        val snowUnit = units?.snowfall ?: "cm"
+        val sourceElevationM = mountain.altitude.toDouble()
+        val targetElevationM = altitude.toDouble()
+        val lapseOffset = (sourceElevationM - targetElevationM) * 0.0065
+
+        val rawWindMax = MountaineeringHelper.normalizeWindSpeed(
+            daily.windSpeed10mMax?.getOrNull(index),
+            windUnit
+        )
         val windDirDegVal = daily.windDirection10mDominant?.getOrNull(index) ?: 0.0
         val windDirStrVal = MountaineeringHelper.getWindDirectionPersian(windDirDegVal)
-        
-        val diff = mountain.altitude - altitude
-        
-        val adjWindSpeedMax = MountaineeringHelper.adjustWindWithAltitude(
+
+        val adjWindSpeedMax = MountaineeringHelper.adjustWindForAltitudeLayer(
             referenceWind = rawWindMax,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = altitude.toDouble(),
-            alpha = null
+            fromAltitudeM = sourceElevationM,
+            toAltitudeM = targetElevationM,
+            referenceHeightM = 10.0
         )
-        val rawGustsMax = daily.windGusts10mMax?.getOrNull(index) ?: (rawWindMax * MountaineeringHelper.calculateDynamicGustFactor(null))
-        val adjWindGustsMax = MountaineeringHelper.adjustWindWithAltitude(
+        val rawGustsMax = daily.windGusts10mMax?.getOrNull(index)
+            ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
+            ?: (rawWindMax * MountaineeringHelper.calculateDynamicGustFactor(null))
+        val adjWindGustsMax = MountaineeringHelper.adjustWindForAltitudeLayer(
             referenceWind = rawGustsMax,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = altitude.toDouble(),
-            alpha = null
+            fromAltitudeM = sourceElevationM,
+            toAltitudeM = targetElevationM,
+            referenceHeightM = 10.0
         )
 
-        val rawTempMax = daily.temperature2mMax.getOrNull(index) ?: 0.0
-        val rawTempMin = daily.temperature2mMin.getOrNull(index) ?: 0.0
-        val adjTempMax = rawTempMax + (diff * 0.0065)
-        val adjTempMin = rawTempMin + (diff * 0.0065)
+        val rawTempMax = MountaineeringHelper.normalizeTemperature(
+            daily.temperature2mMax.getOrNull(index),
+            tempUnit
+        )
+        val rawTempMin = MountaineeringHelper.normalizeTemperature(
+            daily.temperature2mMin.getOrNull(index),
+            tempUnit
+        )
+        val adjTempMax = rawTempMax + lapseOffset
+        val adjTempMin = rawTempMin + lapseOffset
 
-        val appMinVal = MountaineeringHelper.calculateWindChill(adjTempMin, adjWindSpeedMax)
-        val appMaxVal = MountaineeringHelper.calculateWindChill(adjTempMax, adjWindSpeedMax)
+        val dailyHumidity = 65.0
+        val appMinVal = MountaineeringHelper.calculateApparentTemperature(
+            temp = adjTempMin,
+            windSpeed = adjWindSpeedMax,
+            humidity = dailyHumidity
+        )
+        val appMaxVal = MountaineeringHelper.calculateApparentTemperature(
+            temp = adjTempMax,
+            windSpeed = adjWindSpeedMax,
+            humidity = dailyHumidity
+        )
 
-        val precipProbMaxVal = daily.precipitationProbabilityMax?.getOrNull(index) ?: 0
-        val rawUv = daily.uvIndexMax?.getOrNull(index) ?: 0.0
-        val precipSumVal = daily.precipitationSum?.getOrNull(index) ?: 0.0
-        val snowfallSumVal = daily.snowfallSum?.getOrNull(index) ?: 0.0
+        val precipProbMaxVal = (daily.precipitationProbabilityMax?.getOrNull(index) ?: 0).coerceIn(0, 100)
+        val precipSumVal = MountaineeringHelper.normalizePrecipitation(
+            daily.precipitationSum?.getOrNull(index),
+            precipUnit
+        )
+        val snowfallSumVal = MountaineeringHelper.normalizeSnowfallCm(
+            daily.snowfallSum?.getOrNull(index),
+            snowUnit
+        )
         val hasDaySnow = snowfallSumVal > 0.0 || (precipSumVal > 0.0 && adjTempMin <= 0.0)
         val dateStr = daily.time.getOrNull(index) ?: ""
 
@@ -14034,7 +14232,11 @@ fun DailyDetailExpandablePanel(
             offsetHours = peakOffsetHours
         )
 
-        val wCode = daily.weatherCode.getOrNull(index) ?: 0
+        val wCode = MountaineeringHelper.adjustWeatherCodeForPhase(
+            weatherCode = daily.weatherCode.getOrNull(index) ?: 0,
+            tempC = adjTempMin,
+            humidityPct = dailyHumidity
+        )
         val parsedDate = try {
             val parts = dateStr.split("-")
             val yr = parts.getOrNull(0)?.toIntOrNull() ?: 2026

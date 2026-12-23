@@ -5,6 +5,9 @@ import com.example.data.remote.DailyData
 import com.example.data.remote.HourlyData
 import com.example.data.remote.Minutely15Data
 import com.example.data.remote.WeatherUnits
+import com.example.ui.risk.RiskAggregation
+import com.example.ui.risk.RiskLevel
+import com.example.ui.risk.RiskPolicy
 import kotlin.math.*
 
 enum class SafetyStatus {
@@ -23,25 +26,28 @@ data class SafetyReport(
     val riskAssessmentBasics: List<String>,
     val climbingRecommendations: List<String>,
     val alertReasons: List<String>,
-    // ✅ فیلدهای جدید (فاز ۲)
+    // فیلدهای جدید (فاز ۲)
     val lightningRisk: Int,        // 0-100
     val avalancheRisk: Int,        // 0-100
     val whiteoutRisk: Int,         // 0-100
     val windRisk: Int,             // 0-100
     val frostbiteRisk: Int,        // 0-100
     val uvRisk: Int,                // 0-100
-    // ✅ مقادیر تخصصی فیزیکی شاخص‌ها
+    // مقادیر تخصصی فیزیکی شاخص‌ها
     val windSpeedKmH: Double = 0.0,
     val uvIndexValue: Double = 0.0,
-    val visibilityMeters: Double = 10000.0,
+    /** True when the evaluated slot is night (UV value is night-zero, not missing sun). */
+    val isNight: Boolean = false,
+    /** Resolved horizontal visibility in meters; negative values mean unknown. */
+    val visibilityMeters: Double = -1.0,
     val windChillC: Double = 0.0,
     val capeJKg: Double = 0.0,
     val minutelyLightningTrend: String = "بدون تغییر",
     val minutelyPrecipitationIntensity: String = "بدون بارش",
     val immediateRiskLevel: String = "نامشخص",
     val minutelySourceWarning: String? = null,
-    val minutelyConfidencePercent: Int = 92,
-    val minutelyConfidenceLabel: String = "۹۲٪ (پایش مستقیم رادار و ماهواره)",
+    val minutelyConfidencePercent: Int = 80,
+    val minutelyConfidenceLabel: String = "۸۰٪ (درون‌یابی مدل ساعتی Open-Meteo)",
     val minutelyInstantaneousPeakWind: String = "عادی",
     val minutelyInterpolationMethod: String = "حفظ‌کننده شیب Monotone Spline",
     val wetBulb: Double? = null,
@@ -57,19 +63,30 @@ data class SafetyReport(
     val escapePrimaryScenario: String = "STABLE",
     val escapeScenarioTitle: String = "شرایط جوی پایدار",
     val escapeTacticalSteps: List<String> = emptyList(),
-    val environmentalConfidencePercent: Int = 94,
-    val environmentalConfidenceLabel: String = "۹۴٪ (مدلسازی دینامیک ECMWF/ICON و ترازسنجی چندگانه)"
+    val environmentalConfidencePercent: Int = 65,
+    val environmentalConfidenceLabel: String = "۶۵٪ (برون‌یابی از مدل ساعتی Open-Meteo)",
+    /** Severity aligned 1:1 with [environmentalHazards]. */
+    val environmentalHazardLevels: List<RiskLevel> = emptyList(),
+    /** Severity aligned 1:1 with [climbingRecommendations]. */
+    val climbingRecommendationLevels: List<RiskLevel> = emptyList()
 )
 
-data class RecommendationItem(val priority: Int, val text: String)
- 
+data class RecommendationItem(
+    val priority: Int,
+    val text: String,
+    val level: RiskLevel = RiskLevel.SAFE
+)
+
+/** Source-based model confidence shared by the minutely and composite safety engines. */
+data class RiskConfidence(val percent: Int, val label: String)
+
 data class SafetyReportMinutelyRisk(
     val lightningTrend: String,
     val precipitationIntensity: String,
     val immediateRiskLevel: String,
     val sourceWarning: String?,
-    val confidencePercent: Int = 92,
-    val confidenceLabel: String = "۹۲٪ (پایش مستقیم رادار و ماهواره)",
+    val confidencePercent: Int = 80,
+    val confidenceLabel: String = "۸۰٪ (درون‌یابی مدل ساعتی Open-Meteo)",
     val instantaneousPeakWind: String = "عادی",
     val interpolationMethod: String = "حفظ‌کننده شیب Monotone Spline"
 )
@@ -377,12 +394,11 @@ object MountaineeringHelper {
     ): Double {
         val targetIdx = hourlyIndex ?: (if (hourly != null) findHourlyIndexForCurrent(current, hourly, offsetHours) else null)
 
-        // ۱. تشخیص شب
-        val isNight = if (targetIdx != null && targetIdx >= 0) {
-            hourly?.isDay?.getOrNull(targetIdx) == 0
-        } else {
-            current.isDay == 0
-        }
+        // ۱. تشخیص شب — همانند evaluateSafety: اگر اسلات ساعتی isDay نداشت، از current.isDay استفاده کن
+        val hourlyIsDay = if (targetIdx != null && targetIdx >= 0) {
+            hourly?.isDay?.getOrNull(targetIdx)
+        } else null
+        val isNight = if (hourlyIsDay != null) hourlyIsDay == 0 else current.isDay == 0
         if (isNight) return 0.0
 
         // ۲. استخراج ساعت محلی برای محاسبات منحنی خورشیدی
@@ -444,8 +460,8 @@ object MountaineeringHelper {
                 }
 
                 // ضریب تضعیف ابر
-                val cloudCoverPct = if (targetIdx != null && targetIdx >= 0 && hourly?.cloudCover != null) {
-                    hourly.cloudCover.getOrNull(targetIdx)?.toDouble() ?: 0.0
+                val cloudCoverPct = if (targetIdx != null && targetIdx >= 0) {
+                    hourly?.cloudCover?.getOrNull(targetIdx)?.toDouble() ?: current.cloudCover ?: 0.0
                 } else {
                     current.cloudCover ?: 0.0
                 }
@@ -479,6 +495,115 @@ object MountaineeringHelper {
         return 0.0
     }
 
+    /**
+     * Active 15-minute slot for [currentTime], matching the interpolation
+     * contract used by [analyzeMinutely15Risk]. Returns -1 when no slots exist.
+     */
+    fun findActiveMinutelyIndex(minutely15: Minutely15Data?, currentTime: String): Int {
+        val times = minutely15?.time ?: return -1
+        if (times.isEmpty()) return -1
+        val exact = times.indexOf(currentTime)
+        if (exact >= 0) return exact
+        val lastNotAfter = times.indexOfLast { it <= currentTime }
+        return if (lastNotAfter >= 0) lastNotAfter else 0
+    }
+
+    /**
+     * Single visibility fallback contract: current observation first, then the
+     * selected hourly slot. Negative / non-finite sentinels mean "unknown" and
+     * must never be fabricated into 10 km perfect visibility.
+     */
+    fun resolveVisibilityMeters(primary: Double?, fallback: Double? = null): Double? {
+        val validPrimary = primary?.takeIf { it.isFinite() && it >= 0.0 }
+        if (validPrimary != null) return validPrimary
+        return fallback?.takeIf { it.isFinite() && it >= 0.0 }
+    }
+
+    /**
+     * Relative-layer wind adjustment between two elevations (same Hellmann
+     * power-law contract used by [createAdjustedCurrentWeatherForAltitude]).
+     */
+    fun adjustWindForAltitudeLayer(
+        referenceWind: Double,
+        fromAltitudeM: Double,
+        toAltitudeM: Double,
+        referenceHeightM: Double = 80.0
+    ): Double {
+        if (!referenceWind.isFinite() || referenceWind <= 0.0) return 0.0
+        if (!fromAltitudeM.isFinite() || !toAltitudeM.isFinite() || referenceHeightM <= 0.0) return referenceWind
+        val deltaM = toAltitudeM - fromAltitudeM
+        if (abs(deltaM) < 0.001) return referenceWind
+        val alpha = when {
+            maxOf(fromAltitudeM, toAltitudeM) >= 3000.0 -> 0.25
+            maxOf(fromAltitudeM, toAltitudeM) >= 1500.0 -> 0.20
+            else -> 0.15
+        }
+        return adjustWindBetweenElevations(referenceWind, referenceHeightM, deltaM, alpha)
+    }
+
+    /**
+     * Wet-bulb precipitation phase switch shared by the current and hourly
+     * paths: wet-bulb < -1°C -> snow, > +0.5°C -> rain, otherwise keep code.
+     */
+    fun adjustWeatherCodeForPhase(weatherCode: Int, tempC: Double, humidityPct: Double?): Int {
+        val wetBulb = wetBulbTemp(tempC, humidityPct)
+        return when {
+            wetBulb < -1.0 -> when (weatherCode) {
+                51, 61, 80 -> 71
+                53, 63, 81 -> 73
+                55, 65, 82 -> 75
+                else -> weatherCode
+            }
+            wetBulb > 0.5 -> when (weatherCode) {
+                71, 85 -> 61
+                73, 86 -> 63
+                75 -> 65
+                else -> weatherCode
+            }
+            else -> weatherCode
+        }
+    }
+
+    /**
+     * Source-based confidence for the 15-minute layer: native high-resolution
+     * radar coverage 90%, hourly interpolated 80%, missing data 60%.
+     */
+    fun resolveMinutelyConfidence(
+        latitude: Double?,
+        longitude: Double?,
+        hasMinutelyData: Boolean = true
+    ): RiskConfidence {
+        if (!hasMinutelyData) return RiskConfidence(60, "۶۰٪ (تخمین کلی)")
+        val isNative = isMinutely15NativeHighResolution(latitude, longitude)
+        val pct = if (isNative) 90 else 80
+        val p = PersianDateHelper.formatToPersianDigits(pct)
+        val label = if (isNative) {
+            "$p٪ (پایش مستقیم رادار و ماهواره High-Res)"
+        } else {
+            "$p٪ (درون‌یابی مدل ساعتی Open-Meteo)"
+        }
+        return RiskConfidence(pct, label)
+    }
+
+    /** Hourly-only interpolation has one deterministic, source-based confidence. */
+    fun resolveHourlyFallbackConfidence(): RiskConfidence {
+        val pct = 65
+        val p = PersianDateHelper.formatToPersianDigits(pct)
+        return RiskConfidence(pct, "$p٪ (برون‌یابی از مدل ساعتی Open-Meteo)")
+    }
+
+    /** Composite-report confidence derived from the same source contract as minutely. */
+    fun resolveEnvironmentalConfidence(
+        minutely15: Minutely15Data?,
+        latitude: Double?,
+        longitude: Double?
+    ): RiskConfidence {
+        if (minutely15 != null && minutely15.time.isNotEmpty()) {
+            return resolveMinutelyConfidence(latitude, longitude, hasMinutelyData = true)
+        }
+        return resolveHourlyFallbackConfidence()
+    }
+
     fun createAdjustedCurrentWeatherForAltitude(
         cur: com.example.data.remote.CurrentWeather,
         hourly: com.example.data.remote.HourlyData?,
@@ -493,25 +618,24 @@ object MountaineeringHelper {
         val tempAtStep = cur.temperature2m + (diff * 0.0065)
 
         // قانون توان باد با ارتفاع نسبی از سطح محلی (نه ارتفاع مطلق MSL) و مهار تجربی ۰.۶ تا ۱.۸
-        val deltaElevM = (targetAltitude - mountainAltitude).toDouble()
-        val windAlpha = when {
-            maxOf(mountainAltitude, targetAltitude) >= 3000 -> 0.25
-            maxOf(mountainAltitude, targetAltitude) >= 1500 -> 0.20
-            else -> 0.15
-        }
-        val estWind80mAtStep = adjustWindBetweenElevations(
-            referenceWind = cur.windSpeed80m ?: cur.windSpeed10m ?: 0.0,
-            referenceHeightAboveSurfaceM = 80.0,
-            deltaElevationM = deltaElevM,
-            alpha = windAlpha
-        )
-        val adjWind10mAtStep = adjustWindBetweenElevations(
+        val adjWind10mAtStep = adjustWindForAltitudeLayer(
             referenceWind = cur.windSpeed10m ?: 0.0,
-            referenceHeightAboveSurfaceM = 10.0,
-            deltaElevationM = deltaElevM,
-            alpha = windAlpha
+            fromAltitudeM = mountainAltitude.toDouble(),
+            toAltitudeM = targetAltitude.toDouble(),
+            referenceHeightM = 10.0
         )
-        val estApparentAtStep = cur.apparentTemperature?.let { it + (diff * 0.0065) } ?: calculateWindChill(tempAtStep, estWind80mAtStep)
+        val estWind80mAtStep = when {
+            cur.windSpeed80m != null -> adjustWindForAltitudeLayer(
+                referenceWind = cur.windSpeed80m,
+                fromAltitudeM = mountainAltitude.toDouble(),
+                toAltitudeM = targetAltitude.toDouble(),
+                referenceHeightM = 80.0
+            )
+            // اگر باد ۸۰ متری ارسال نشده باشد، باد ۱۰ متری با نیمرخ عمودی توانی
+            // به تراز ۸۰ متر بالای سطح مدل تبدیل می‌شود (نه استفاده از باد ۱۰متری با مرجع ۸۰متری).
+            cur.windSpeed10m > 0.0 -> adjustWindWithAltitude(adjWind10mAtStep, 10.0, 80.0)
+            else -> 0.0
+        }
 
         val qnhVal = cur.pressureMsl ?: 1013.25
         val adjPressure = calculateBarometricPressure(
@@ -531,13 +655,18 @@ object MountaineeringHelper {
             targetPressure = adjPressure
         )
         val adjDewPoint = calculateDewPoint(tempAtStep, adjHumidity)
+        val estApparentAtStep = calculateApparentTemperature(
+            temp = tempAtStep,
+            windSpeed = adjWind10mAtStep,
+            humidity = adjHumidity
+        )
 
         val baseWindGusts = cur.windGusts10m ?: ((cur.windSpeed10m ?: 0.0) * calculateDynamicGustFactor(cur.cape))
-        val adjWindGusts = adjustWindBetweenElevations(
+        val adjWindGusts = adjustWindForAltitudeLayer(
             referenceWind = baseWindGusts,
-            referenceHeightAboveSurfaceM = 80.0,
-            deltaElevationM = deltaElevM,
-            alpha = windAlpha
+            fromAltitudeM = mountainAltitude.toDouble(),
+            toAltitudeM = targetAltitude.toDouble(),
+            referenceHeightM = 10.0
         )
 
         // زنجیرهی آفست استاندارد: متادیتای DST-aware پاسخ Open-Meteo اولویت دارد،
@@ -551,33 +680,14 @@ object MountaineeringHelper {
         val currentHourIdx = findHourlyIndexForCurrent(cur, hourly, offsetHours)
         val fallbackVisibility = hourly?.visibility?.getOrNull(currentHourIdx)
         val fallbackCloudCover = hourly?.cloudCover?.getOrNull(currentHourIdx)?.toDouble()
-        val adjVisibility = cur.visibility ?: fallbackVisibility
+        val adjVisibility = resolveVisibilityMeters(cur.visibility, fallbackVisibility)
         val adjCloudCover = cur.cloudCover ?: fallbackCloudCover
 
         // تفکیک فاز بارش بر اساس دمای مرطوب (Wet-Bulb) مطابق استاندارد WMO به‌جای دمای خشک سطحی:
         // - دمای مرطوب زیر ۱- درجه → بارش جامد (برف)
         // - دمای مرطوب بالای ۰.۵+ درجه → بارش مایع (باران)
         // - بازه میانی (باران یخ‌زده/بارش مخلوط) → کد وضعیت اصلی حفظ می‌شود
-        val wetBulbAtStep = wetBulbTemp(tempAtStep, adjHumidity)
-        var finalWeatherCode = cur.weatherCode
-        when {
-            wetBulbAtStep < -1.0 -> {
-                finalWeatherCode = when (finalWeatherCode) {
-                    51, 61, 80 -> 71
-                    53, 63, 81 -> 73
-                    55, 65, 82 -> 75
-                    else -> finalWeatherCode
-                }
-            }
-            wetBulbAtStep > 0.5 -> {
-                finalWeatherCode = when (finalWeatherCode) {
-                    71, 85 -> 61
-                    73, 86 -> 63
-                    75 -> 65
-                    else -> finalWeatherCode
-                }
-            }
-        }
+        val finalWeatherCode = adjustWeatherCodeForPhase(cur.weatherCode, tempAtStep, adjHumidity)
 
         return cur.copy(
             temperature2m = tempAtStep,
@@ -1008,6 +1118,24 @@ object MountaineeringHelper {
         }
     }
 
+    /**
+     * Central 1..5 avalanche danger level derived from the 0..100 avalanche risk
+     * index. Shared by the factor breakdown and hourly alerts so both always agree.
+     */
+    fun avalancheDangerLevel(risk0to100: Int): Int = when (risk0to100.coerceIn(0, 100)) {
+        in 0..20 -> 1
+        in 21..40 -> 2
+        in 41..60 -> 3
+        in 61..80 -> 4
+        else -> 5
+    }
+
+    /** Removes leading emoji/symbol markers so shared vector icons stay the only iconography. */
+    internal fun stripLeadingEmojiMarkers(text: String): String =
+        text.trimStart { ch ->
+            !ch.isLetterOrDigit() && ch != '[' && ch != '(' && ch != '«' && ch != '"'
+        }
+
     fun estimateFreezingLevel(temp: Double, baseAltitude: Int): Int {
         if (temp <= 0.0) return baseAltitude
         val deltaHeight = temp * 154.0
@@ -1037,7 +1165,7 @@ object MountaineeringHelper {
         return when (code) {
             0 -> "صاف و آفتابی"
             1, 2, 3 -> "کمی تا قسمتی ابری"
-            45, 48 -> "مه متراکم و پدیده rime"
+            45, 48 -> "مه متراکم و پدیده یخ‌نشانی (Rime)"
             51, 53, 55 -> "بارش خفیف نم‌نم باران"
             56, 57 -> "باران یخ‌زده خفیف"
             61, 63, 65 -> "بارش مداوم باران متوسط تا شدید"
@@ -1190,6 +1318,11 @@ object MountaineeringHelper {
         val rawTargetIdx = hourIndexOverride ?: findHourlyIndexForCurrent(current, hourly, offsetHours)
         val targetIdx = if (rawTargetIdx < 0) 0 else rawTargetIdx
         val hourlyIndex = targetIdx
+        val isNightCurrent = if (hourly?.isDay?.getOrNull(hourlyIndex) != null) {
+            hourly.isDay.getOrNull(hourlyIndex) == 0
+        } else {
+            current.isDay == 0
+        }
 
         // ======== تبدیل اجباری واحدها به استاندارد ========
         val tempUnit = units?.temperature2m ?: "°C"
@@ -1200,91 +1333,131 @@ object MountaineeringHelper {
         val snowUnit = units?.snowfall ?: "cm"
 
         val safeTempC = normalizeTemperature(current.temperature2m, tempUnit)
-        val safeApparentTempC = current.apparentTemperature?.let { normalizeTemperature(it, tempUnit) } ?: safeTempC
         val safeWind10m = normalizeWindSpeed(current.windSpeed10m, windUnit)
         val safeWind80m = current.windSpeed80m?.let { normalizeWindSpeed(it, wind80Unit) } 
             ?: adjustWindWithAltitude(safeWind10m, 10.0, 80.0)
         val safeGusts = current.windGusts10m?.let { normalizeWindSpeed(it, gustUnit) }
             ?: (safeWind80m * calculateDynamicGustFactor(current.cape ?: hourly?.cape?.getOrNull(hourlyIndex)))
-        val safePrecipMm = normalizePrecipitation(current.precipitation, precipUnit)
-        val safeSnowfallCm = normalizeSnowfallCm(current.snowfall, snowUnit)
+        val safeApparentTempC = current.apparentTemperature?.let { normalizeTemperature(it, tempUnit) }
+            ?: calculateApparentTemperature(
+                temp = safeTempC,
+                windSpeed = safeWind10m,
+                humidity = current.relativeHumidity2m ?: 50.0,
+                isNight = isNightCurrent
+            )
+        val safePrecipMm = normalizePrecipitation(
+            current.precipitation ?: hourly?.precipitation?.getOrNull(hourlyIndex),
+            precipUnit
+        )
+        val safeSnowfallCm = normalizeSnowfallCm(
+            current.snowfall ?: hourly?.snowfall?.getOrNull(hourlyIndex),
+            snowUnit
+        )
         val safeDewPointC = current.dewPoint2m?.let { normalizeTemperature(it, tempUnit) }
-            ?: (safeTempC - ((100.0 - (current.relativeHumidity2m ?: 60.0)) / 5.0))
+            ?: calculateDewPoint(safeTempC, current.relativeHumidity2m ?: 60.0)
         val safeSoilTempC = current.soilTemperature0cm?.let { normalizeTemperature(it, tempUnit) }
+        val minutelyIndex = findActiveMinutelyIndex(minutely15, current.time)
 
         // ======== داده‌های پایه نرمال‌شده ========
         val windSpeed80m = safeWind80m
         val apparentTemp = safeApparentTempC
-        val weatherCode = current.weatherCode
+        // فاز بارش (باران/برف) بر مبنای دمای مرطوب و واحدهای نرمال‌شده یکسان می‌شود.
+        val weatherCode = adjustWeatherCodeForPhase(current.weatherCode, safeTempC, current.relativeHumidity2m)
         // رطوبت نسبی ممکن است در برخی مدل‌ها/موقعیت‌ها وجود نداشته باشد؛ مقدار null عمداً حفظ می‌شود تا
         // به‌جای نمایش عدد جعلی، در هر مصرف‌کننده به‌صورت صریح با فرض استاندارد محاسبه شود.
         val relativeHumidity = current.relativeHumidity2m
+        val wetBulbVal = wetBulbTemp(safeTempC, relativeHumidity)
         val qnhValCurrent = current.pressureMsl ?: 1013.25
         val surfacePressure = current.surfacePressure ?: calculateBarometricPressure(null, safeTempC, altitude.toDouble(), altitude.toDouble(), qnh = qnhValCurrent)
-        val freezingLevelHeight = minutely15?.freezingLevelHeight?.firstOrNull()
-            ?: current.freezingLevelHeight
+        val oxygenRatio = (surfacePressure / 1013.25) * 100.0
+        val activeMinutelyFreezing = minutely15?.freezingLevelHeight?.getOrNull(minutelyIndex)?.takeIf { it.isFinite() && it >= 0.0 }
+        val freezingLevelHeight = activeMinutelyFreezing
+            ?: current.freezingLevelHeight?.takeIf { it.isFinite() && it >= 0.0 }
             ?: estimateFreezingLevel(safeTempC, altitude).toDouble()
+        val resolvedVisibility = resolveVisibilityMeters(
+            primary = current.visibility,
+            fallback = hourly?.visibility?.getOrNull(hourlyIndex)
+        )
+        val sourceElevationM = summitElevation ?: altitude.toDouble()
+        val lapseOffsetFromSource = (sourceElevationM - altitude.toDouble()) * 0.0065
+        val DANGER_CODES = setOf(56, 57, 66, 67, 75, 82, 86, 95, 96, 99)
+        val CAUTION_CODES = setOf(51, 53, 61, 63, 65, 71, 73, 80, 81, 85)
 
         // داده‌های ساعتی برای محاسبات ۲۴ ساعته
-        val hourlyPrecipitation = hourly?.precipitation?.filterNotNull() ?: emptyList()
-        val hourlySnowfall = hourly?.snowfall?.filterNotNull()?.map { normalizeSnowfallCm(it, snowUnit) } ?: emptyList()
+        val hourlySnowfallAll = hourly?.snowfall?.map { s ->
+            s?.let { normalizeSnowfallCm(it, snowUnit) }
+        }
         val hourlyTemp = hourly?.temperature2m ?: emptyList()
         val hourlyWind = hourly?.windSpeed10m?.filterNotNull() ?: emptyList()
         val hourlyCape = hourly?.cape?.filterNotNull() ?: emptyList()
 
-        // ======== محاسبه برف ۲۴ ساعته و عمق برف با داده استاندارد روزانه Open-Meteo ========
-        val startIdx = max(0, targetIdx - 24)
-        val endIdx = min(targetIdx, hourlyTemp.size)
-
-        val newSnow24h = normalizeSnowfallCm(daily?.snowfallSum?.firstOrNull(), snowUnit)
+        // ======== محاسبه برف ۲۴ ساعته و عمق برف با داده استاندارد Open-Meteo ========
+        // پنجره ۲۴ ساعته شامل ساعت انتخاب‌شده است (targetIdx-23 .. targetIdx).
+        val snowWindowStart = max(0, targetIdx - 23)
+        val hourlySnowWindow = (snowWindowStart..targetIdx)
+            .mapNotNull { hourlySnowfallAll?.getOrNull(it) }
+        val hourlySnowWindowSum = hourlySnowWindow.sum()
+        val currentDate = current.time.substringBefore("T")
+        val dailyIndex = daily?.time?.let { times ->
+            times.indexOf(currentDate).takeIf { it >= 0 } ?: 0
+        } ?: 0
+        val dailySnowCm = normalizeSnowfallCm(daily?.snowfallSum?.getOrNull(dailyIndex), snowUnit)
+        val newSnow24h = when {
+            hourlySnowWindowSum > 0.0 -> hourlySnowWindowSum
+            dailySnowCm > 0.0 -> dailySnowCm
+            targetIdx == 0 && safeSnowfallCm > 0.0 -> safeSnowfallCm
+            else -> 0.0
+        }
 
         // Open-Meteo returns snow_depth in meters by default; normalize with unit check
         val currentSnowDepthUnit = units?.snowDepth ?: "m"
         android.util.Log.d("MountainSafety", "Evaluating snow depth with unit: $currentSnowDepthUnit")
         val rawSnowDepth = current.snowDepth ?: hourly?.snowDepth?.getOrNull(targetIdx)
         val apiSnowDepthCm = rawSnowDepth?.let { normalizeSnowDepthCm(it, currentSnowDepthUnit) }
-        val fallbackHourlyRaw = hourly?.snowDepth?.filterNotNull()?.lastOrNull()
-        val fallbackHourlySnowDepth = fallbackHourlyRaw?.let { normalizeSnowDepthCm(it, currentSnowDepthUnit) }
         val tempNowVal = safeTempC
         val compactionRatio = if (tempNowVal < -5.0) 0.85 else if (tempNowVal < 0.0) 0.70 else 0.55
-        val snowDepth = apiSnowDepthCm ?: fallbackHourlySnowDepth ?: if (hourlySnowfall.isNotEmpty()) {
-            hourlySnowfall.sum() * compactionRatio // Compaction & settling ratio (نشست فیزیکی برف)
-        } else if (daily?.snowfallSum?.isNotEmpty() == true) {
-            normalizeSnowfallCm(daily.snowfallSum.firstOrNull(), snowUnit) * compactionRatio
-        } else {
-            safeSnowfallCm * 24.0 * compactionRatio
-        }
+        val snowDepth = apiSnowDepthCm
+            ?: if (hourlySnowWindowSum > 0.0) {
+                hourlySnowWindowSum * compactionRatio // Compaction & settling ratio (نشست فیزیکی برف)
+            } else if (dailySnowCm > 0.0) {
+                dailySnowCm * compactionRatio
+            } else if (safeSnowfallCm > 0.0) {
+                safeSnowfallCm * 24.0 * compactionRatio
+            } else {
+                0.0
+            }
 
-        val tempChange24h = if (hourlyTemp.isNotEmpty() && endIdx > startIdx && startIdx < hourlyTemp.size) {
-            val tempNow = hourlyTemp.getOrNull(endIdx - 1) ?: safeTempC
-            val tempPast = hourlyTemp.getOrNull(startIdx) ?: safeTempC
-            tempNow - tempPast
+        val tempChange24h = if (hourlyTemp.isNotEmpty() && targetIdx >= 24 && targetIdx < hourlyTemp.size) {
+            val tempPast = hourlyTemp.getOrNull(targetIdx - 24)?.let {
+                normalizeTemperature(it, tempUnit) + lapseOffsetFromSource
+            }
+            if (tempPast != null) safeTempC - tempPast else 0.0
         } else {
             0.0
         }
 
         // ======== CAPE ========
-        val cape = (current.cape ?: hourly?.cape?.getOrNull(hourlyIndex) ?: 0.0).coerceAtLeast(0.0)
-        val maxCapeFuture = hourly?.cape?.filterNotNull()?.drop(hourlyIndex)?.take(24)?.maxOrNull() ?: cape
+        val cape = sanitizeCape(current.cape ?: hourly?.cape?.getOrNull(hourlyIndex) ?: 0.0)
+        val maxCapeFuture = maxOf(
+            cape,
+            hourly?.cape?.drop(hourlyIndex)?.take(24)?.mapNotNull { it?.let(::sanitizeCape) }?.maxOrNull() ?: cape
+        )
+        // Unknown cloud cover stays null for risk policy / display instead of being
+        // fabricated as a clear 0% sky; numeric-only helpers receive a -1 sentinel.
+        val cloudTotalRaw: Double? = current.cloudCover?.takeIf { it.isFinite() && it >= 0.0 }
+            ?: hourly?.cloudCover?.getOrNull(targetIdx)?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 }
+        val cloudTotalVal = cloudTotalRaw ?: 0.0
 
         // ======== شاخص‌های تخصصی ریسک ========
-        val currentHourCape = current.cape ?: if (hourly?.cape != null) {
-            cape
-        } else {
-            when (weatherCode) {
-                95, 96, 99 -> 1500.0
-                80, 81, 82 -> 600.0
-                else -> 0.0
-            }
-        }
-
-        val curLightningPot = minutely15?.lightningPotential?.firstOrNull()
-            ?: currentHourCape.takeIf { it > 0.0 }
+        // CAPE واقعی (بدون تخمین مصنوعی از کد وضعیت)؛ پتانسیل صاعقه فقط از داده صریح minutely15 می‌آید
+        // تا با CAPE اشتباه گرفته نشود (هر دو واحد J/kg دارند اما آستانه‌های متفاوتی دارند).
+        val currentHourCape = cape
+        val curLightningPot = minutely15?.lightningPotential?.getOrNull(minutelyIndex)
 
         var lightningRisk = calculateLightningRisk(
             cape = maxOf(cape, maxCapeFuture * 0.7),
             precipitation = safePrecipMm,
-            cloudCover = current.cloudCover ?: 0.0,
+            cloudCover = cloudTotalVal,
             freezingLevel = freezingLevelHeight,
             summitElevation = summitElevation ?: altitude.toDouble(),
             weatherCode = weatherCode,
@@ -1292,8 +1465,13 @@ object MountaineeringHelper {
         )
 
         val precipProb = hourly?.precipitationProbability?.getOrNull(targetIdx) ?: 0
-        if (precipProb > 60 && cape > 500.0) {
+        // تقویت هم‌افزای احتمال بارش + CAPE با همان آستانه‌های مرکزی RiskPolicy
+        val lightningProbLevel = RiskPolicy.precipitation(probabilityPct = precipProb, amountMm = 0.0)
+        val lightningCapeLevel = RiskPolicy.cape(maxCapeFuture)
+        if (lightningProbLevel == RiskLevel.DANGER && lightningCapeLevel == RiskLevel.DANGER) {
             lightningRisk = maxOf(lightningRisk, 60)
+        } else if (lightningProbLevel != RiskLevel.SAFE && lightningCapeLevel != RiskLevel.SAFE) {
+            lightningRisk = maxOf(lightningRisk, 40)
         }
 
         val soilTempVal = safeSoilTempC ?: hourly?.soilTemperature0cm?.getOrNull(targetIdx)?.let { normalizeTemperature(it, tempUnit) }
@@ -1313,15 +1491,15 @@ object MountaineeringHelper {
             hourlySoilTempAvg = hourlySoilTempAvg
         )
 
-        val lowCloudVal = current.cloudCoverLow ?: hourly?.cloudCoverLow?.getOrNull(targetIdx) ?: current.cloudCover ?: 0.0
+        val lowCloudVal = current.cloudCoverLow ?: hourly?.cloudCoverLow?.getOrNull(targetIdx) ?: cloudTotalRaw ?: -1.0
         val midCloudVal = current.cloudCoverMid ?: hourly?.cloudCoverMid?.getOrNull(targetIdx)
         val highCloudVal = current.cloudCoverHigh ?: hourly?.cloudCoverHigh?.getOrNull(targetIdx)
         val whiteoutRisk = calculateWhiteoutRisk(
-            visibility = current.visibility ?: hourly?.visibility?.getOrNull(hourlyIndex) ?: -1.0,
+            visibility = resolvedVisibility ?: -1.0,
             windSpeed = safeWind80m,
             snowfall = safeSnowfallCm,
             cloudCoverLow = lowCloudVal,
-            cloudCoverTotal = current.cloudCover ?: 0.0,
+            cloudCoverTotal = cloudTotalRaw ?: -1.0,
             weatherCode = weatherCode,
             altitude = altitude,
             cloudCoverMid = midCloudVal,
@@ -1336,14 +1514,9 @@ object MountaineeringHelper {
             altitude = altitude
         )
 
-        val isNightCurrent = if (hourlyIndex != null && hourly?.isDay?.getOrNull(hourlyIndex) != null) {
-            hourly.isDay.getOrNull(hourlyIndex) == 0
-        } else {
-            current.isDay == 0
-        }
         val frostbiteRisk = calculateFrostbiteRisk(safeTempC, safeWind10m, isNight = isNightCurrent)
 
-        val isSnowPresent = safeSnowfallCm > 0.0 || snowDepth > 0.0 || (safePrecipMm > 0.0 && safeTempC <= 0.5)
+        val isSnowPresent = safeSnowfallCm > 0.0 || snowDepth > 0.0 || (safePrecipMm > 0.0 && wetBulbVal <= 0.0)
         val rawUv = calculateResolvedUvIndex(
             current = current,
             hourly = hourly,
@@ -1358,11 +1531,10 @@ object MountaineeringHelper {
         val uvRisk = calculateUvRisk(rawUv)
 
         // ======== شاخص‌های فرعی و پیشرفته بقای فنی کوهستان (فاز ۲ مکمل) ========
-        val wetBulbVal = wetBulbTemp(safeTempC, relativeHumidity)
         val estimatedDewPoint = safeDewPointC
         val humidexVal = humidex(safeTempC, estimatedDewPoint)
         // فرمول استاندارد NWS برای سرمایش باد، باد ارتفاع ۱۰ متر را تعریف می‌کند (نه ۸۰ متر)
-        val windChillVal = calculateWindChill(safeTempC, safeWind10m)
+        val windChillVal = calculateWindChill(safeTempC, safeWind10m, isNight = isNightCurrent)
         val frostbiteMinutesVal = frostbiteTimeMinutes(windChillVal)
 
         val esc = calculateEscapeStrategy(
@@ -1372,7 +1544,8 @@ object MountaineeringHelper {
             minutely15 = minutely15,
             currentElevation = altitude.toDouble(),
             summitElevation = summitElevation ?: altitude.toDouble(),
-            baseElevation = baseElevation ?: (altitude - 1500.0).coerceAtLeast(1000.0)
+            baseElevation = baseElevation ?: (altitude - 1500.0).coerceAtLeast(1000.0),
+            units = units
         )
 
         // ======== شاخص ترکیبی با وزن‌دهی پویا و نمایی (Dynamic Weighting System) ========
@@ -1441,49 +1614,61 @@ object MountaineeringHelper {
         }
 
         // 1-hour & 3-hour time-derivatives for rapid change detection (Rate of Change)
+        // همه مقادیر ساعتی ابتدا نرمال‌سازی واحد و سپس با همان قانون انتقال ارتفاع به تراز هدف تبدیل می‌شوند.
+        fun hourlySourceTempAt(idx: Int): Double? =
+            hourly?.temperature2m?.getOrNull(idx)?.let { normalizeTemperature(it, tempUnit) }
+
+        fun hourlyTargetTempAt(idx: Int): Double? =
+            hourlySourceTempAt(idx)?.plus(lapseOffsetFromSource)
+
+        fun hourlyTargetWind80At(idx: Int): Double? {
+            val w80 = hourly?.windSpeed80m?.getOrNull(idx)?.let { normalizeWindSpeed(it, wind80Unit) }
+            if (w80 != null) return adjustWindForAltitudeLayer(w80, sourceElevationM, altitude.toDouble(), 80.0)
+            val w10 = hourly?.windSpeed10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, windUnit) } ?: return null
+            return adjustWindForAltitudeLayer(w10, sourceElevationM, altitude.toDouble(), 10.0)
+        }
+
+        fun hourlyTargetGustAt(idx: Int, capeForFallback: Double?): Double? {
+            val gust = hourly?.windGusts10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, gustUnit) }
+            if (gust != null) return adjustWindForAltitudeLayer(gust, sourceElevationM, altitude.toDouble(), 10.0)
+            val wind = hourlyTargetWind80At(idx) ?: return null
+            return wind * calculateDynamicGustFactor(capeForFallback)
+        }
+
         val pNow = surfacePressure
-        val p1hAgoRaw = if (hourly?.surfacePressure != null && targetIdx >= 1) {
-            hourly.surfacePressure.getOrNull(targetIdx - 1) ?: pNow
+        val currentAtSourceTemp = safeTempC - lapseOffsetFromSource
+        val temp1hAgoSource = if (targetIdx >= 1) hourlySourceTempAt(targetIdx - 1) ?: currentAtSourceTemp else currentAtSourceTemp
+        val temp3hAgoSource = if (targetIdx >= 3) hourlySourceTempAt(targetIdx - 3) ?: currentAtSourceTemp else currentAtSourceTemp
+        val p1hRaw = if (targetIdx >= 1) hourly?.surfacePressure?.getOrNull(targetIdx - 1) else null
+        val p3hRaw = if (targetIdx >= 3) hourly?.surfacePressure?.getOrNull(targetIdx - 3) else null
+        val p1hAgo = if (p1hRaw != null) {
+            calculateBarometricPressure(p1hRaw, temp1hAgoSource, sourceElevationM, altitude.toDouble())
         } else pNow
-        val p3hAgoRaw = if (hourly?.surfacePressure != null && targetIdx >= 3) {
-            hourly.surfacePressure.getOrNull(targetIdx - 3) ?: pNow
+        val p3hAgo = if (p3hRaw != null) {
+            calculateBarometricPressure(p3hRaw, temp3hAgoSource, sourceElevationM, altitude.toDouble())
         } else pNow
+        val pressureDrop1h = pNow - p1hAgo
+        val pressureDrop3h = pNow - p3hAgo
 
-        val temp1hAgoRaw = if (hourly?.temperature2m != null && targetIdx >= 1) {
-            hourly.temperature2m.getOrNull(targetIdx - 1)?.let { normalizeTemperature(it, tempUnit) } ?: safeTempC
-        } else safeTempC
-        val temp3hAgoRaw = if (hourly?.temperature2m != null && targetIdx >= 3) {
-            hourly.temperature2m.getOrNull(targetIdx - 3)?.let { normalizeTemperature(it, tempUnit) } ?: safeTempC
-        } else safeTempC
-
-        val wind1hAgoRaw = if (hourly?.windSpeed10m != null && targetIdx >= 1) {
-            hourly.windSpeed80m?.getOrNull(targetIdx - 1)?.let { normalizeWindSpeed(it, wind80Unit) }
-                ?: hourly.windSpeed10m?.getOrNull(targetIdx - 1)?.let { normalizeWindSpeed(it, windUnit) }
-                ?: safeWind80m
-        } else safeWind80m
+        val temp1hAgoRaw = temp1hAgoSource + lapseOffsetFromSource
+        val temp3hAgoRaw = temp3hAgoSource + lapseOffsetFromSource
+        val wind1hAgoRaw = if (targetIdx >= 1) hourlyTargetWind80At(targetIdx - 1) ?: safeWind80m else safeWind80m
 
         val capeNowVal = current.cape ?: hourly?.cape?.getOrNull(targetIdx)
         val cape1hAgoVal = hourly?.cape?.getOrNull(targetIdx - 1)
         val cape3hAgoVal = hourly?.cape?.getOrNull(targetIdx - 3)
 
         val gustNow = safeGusts
-        val gust1hAgoRaw = if (hourly?.windGusts10m != null && targetIdx >= 1) {
-            hourly.windGusts10m.getOrNull(targetIdx - 1)?.let { normalizeWindSpeed(it, gustUnit) } ?: (wind1hAgoRaw * calculateDynamicGustFactor(cape1hAgoVal))
+        val gust1hAgoRaw = if (targetIdx >= 1) {
+            hourlyTargetGustAt(targetIdx - 1, cape1hAgoVal) ?: gustNow
         } else gustNow
-        val gust3hAgoRaw = if (hourly?.windGusts10m != null && targetIdx >= 3) {
-            hourly.windGusts10m.getOrNull(targetIdx - 3)?.let { normalizeWindSpeed(it, gustUnit) } ?: ((hourly.windSpeed10m?.getOrNull(targetIdx - 3)?.let { normalizeWindSpeed(it, windUnit) } ?: 0.0) * calculateDynamicGustFactor(cape3hAgoVal))
+        val gust3hAgo = if (targetIdx >= 3) {
+            hourlyTargetGustAt(targetIdx - 3, cape3hAgoVal) ?: gustNow
         } else gustNow
-
-        val p1hAgo = calculateBarometricPressure(p1hAgoRaw, temp1hAgoRaw, summitElevation ?: altitude.toDouble(), altitude.toDouble())
-        val p3hAgo = calculateBarometricPressure(p3hAgoRaw, temp3hAgoRaw, summitElevation ?: altitude.toDouble(), altitude.toDouble())
-        val pressureDrop1h = pNow - p1hAgo
-        val pressureDrop3h = pNow - p3hAgo
 
         val tempDrop1h = safeTempC - temp1hAgoRaw
         val windSurge1h = safeWind80m - wind1hAgoRaw
         val gustSurge1h = gustNow - gust1hAgoRaw
-
-        val gust3hAgo = if (gust3hAgoRaw == gustNow) gustNow else adjustWindWithAltitude(gust3hAgoRaw, summitElevation ?: altitude.toDouble(), altitude.toDouble())
         val gustJump3h = gustNow - gust3hAgo
 
         // ======== تفکیک پویای نوع بارش بر اساس دمای لحظه‌ای (Rain / Snow / Freezing Rain) ========
@@ -1491,75 +1676,107 @@ object MountaineeringHelper {
         val rawPrecip = safePrecipMm
         val rawSnow = safeSnowfallCm
 
+        // فاز بارش با همان قانون دمای مرطوب مسیر جاری/ساعتی یکسان می‌شود.
         val effectiveSnowfall = when {
             rawSnow > 0.0 -> rawSnow
-            curTemp <= 0.5 && rawPrecip > 0.0 -> rawPrecip * 0.8
+            wetBulbVal <= 0.5 && rawPrecip > 0.0 -> rawPrecip * 0.8
             else -> 0.0
         }
-        val effectiveRain = if (curTemp > 1.8) rawPrecip else 0.0
-        val isFreezingRainVerglas = curTemp in -2.5..1.8 && rawPrecip > 0.1 && effectiveSnowfall < 0.2
+        val isFreezingRainVerglas = curTemp in -2.5..1.8 && wetBulbVal <= 0.5 &&
+                rawPrecip > 0.1 && effectiveSnowfall < 0.2
 
         // ======== جریمه‌ها و ضرایب هم‌افزایی خطر مرکب (Multi-Hazard Synergistic Risk) ========
-        var synergyPenalty = 0
+        // همه سطوح از سیاست مرکزی RiskPolicy گرفته می‌شوند تا آستانه‌ها با کارت‌ها یکسان بمانند.
+        val dangerousCodes = DANGER_CODES
+        val cautionaryCodes = CAUTION_CODES
 
-        val isColdWindPrecipRed = curTemp < 1.0 && safeWind80m > 30.0 && (rawPrecip > 0.4 || effectiveSnowfall > 0.2)
-        val isColdWindPrecipYellow = curTemp < 3.0 && safeWind80m > 22.0 && (rawPrecip > 0.1 || effectiveSnowfall > 0.05 || (relativeHumidity ?: 0.0) > 80.0)
+        val temperatureLevel = RiskPolicy.temperature(safeTempC, apparentTemp)
+        val coldApparentLevel = RiskPolicy.coldApparent(apparentTemp)
+        val windLevel = RiskPolicy.windSpeed(safeWind80m, altitude)
+        val windGustLevel = RiskPolicy.windGust(safeGusts, altitude)
+        val precipitationLevel = RiskPolicy.precipitation(
+            probabilityPct = precipProb,
+            amountMm = safePrecipMm,
+            isFreezingRain = isFreezingRainVerglas,
+            period = RiskPolicy.Period.HOURLY,
+            humidityPct = relativeHumidity
+        )
+        val probabilityLevel = RiskPolicy.precipitation(
+            probabilityPct = precipProb,
+            amountMm = 0.0,
+            period = RiskPolicy.Period.HOURLY
+        )
+        val snowfallLevel = RiskPolicy.snowfall(effectiveSnowfall, RiskPolicy.Period.HOURLY)
+        val capeLevel = RiskPolicy.cape(maxCapeFuture)
+        val spreadLevel = RiskPolicy.dewPointSpread(safeTempC - safeDewPointC, safeTempC)
+        val visibilityLevel = RiskPolicy.visibility(resolvedVisibility, cloudTotalRaw)
+        val avalancheIndexLevel = RiskPolicy.hazardIndex(avalancheRisk)
+        val whiteoutIndexLevel = RiskPolicy.hazardIndex(whiteoutRisk)
+        val windIndexLevel = RiskPolicy.hazardIndex(windRisk)
+        val lightningIndexLevel = RiskPolicy.hazardIndex(lightningRisk)
+        val frostbiteIndexLevel = RiskPolicy.hazardIndex(frostbiteRisk)
+        val pressureTrend3hLevel = RiskPolicy.pressureTrend3h(-pressureDrop3h)
+        val snowDailyLevel = RiskPolicy.snowfall(newSnow24h, RiskPolicy.Period.DAILY)
+        val uvLevel = RiskPolicy.uv(rawUv, isNight = isNightCurrent)
+
+        val isSnowRed = snowfallLevel == RiskLevel.DANGER
+        val isSnowYellow = snowfallLevel == RiskLevel.CAUTION
+        val isRainRed = precipitationLevel == RiskLevel.DANGER
+        val isRainYellow = precipitationLevel == RiskLevel.CAUTION
+
+        val windOrGustSevere = windLevel == RiskLevel.DANGER || windGustLevel == RiskLevel.DANGER
+        val windOrGustCaution = windLevel != RiskLevel.SAFE || windGustLevel != RiskLevel.SAFE
+        val wetPrecipPresent = safePrecipMm > 0.0 || effectiveSnowfall > 0.0
+        val isColdWindPrecipRed = safeTempC <= 0.0 && windOrGustSevere &&
+                (safePrecipMm > 0.0 || effectiveSnowfall > 0.0 || (relativeHumidity ?: 0.0) > 85.0)
+        val isColdWindPrecipYellow = safeTempC <= 3.0 && windOrGustCaution &&
+                (wetPrecipPresent || (relativeHumidity ?: 0.0) > 80.0)
+
+        var synergyPenalty = 0
 
         if (isColdWindPrecipRed) synergyPenalty += 35
         else if (isColdWindPrecipYellow) synergyPenalty += 20
 
-        val isRapidChangeRed = pressureDrop1h < -2.0 || pressureDrop3h < -3.5 || tempDrop1h < -3.0 || windSurge1h > 15.0 || gustSurge1h > 22.0
-        val isRapidChangeYellow = pressureDrop1h < -1.2 || pressureDrop3h < -2.0 || tempDrop1h < -1.8 || windSurge1h > 9.0 || gustSurge1h > 14.0
+        val isRapidChangeRed = pressureDrop1h < -2.0 || pressureTrend3hLevel == RiskLevel.DANGER ||
+                tempDrop1h < -3.0 || windSurge1h > 15.0 || gustSurge1h > 22.0
+        val isRapidChangeYellow = pressureDrop1h < -1.2 || pressureTrend3hLevel == RiskLevel.CAUTION ||
+                tempDrop1h < -1.8 || windSurge1h > 9.0 || gustSurge1h > 14.0
 
         if (isRapidChangeRed) synergyPenalty += 30
         else if (isRapidChangeYellow) synergyPenalty += 15
 
-        val isFreezingRainRed = isFreezingRainVerglas && rawPrecip > 0.8
-        val isFreezingRainYellow = isFreezingRainVerglas && rawPrecip in 0.2..0.8
+        val isFreezingRainRed = isFreezingRainVerglas && safePrecipMm >= 0.8
+        val isFreezingRainYellow = isFreezingRainVerglas && safePrecipMm >= 0.2
 
         if (isFreezingRainRed) synergyPenalty += 35
         else if (isFreezingRainYellow) synergyPenalty += 20
 
-        if (effectiveSnowfall > 0.2 && safeWind80m > 30.0) {
+        if (effectiveSnowfall > 0.2 && windOrGustCaution) {
             synergyPenalty += 25
         }
 
         // تشدید هم‌افزایی مخاطرات چندگانه (Multi-Hazard Synergies)
-        val isWindWhiteoutSynergy = windRisk >= 30 && whiteoutRisk >= 30
-        val isAvalancheWindSnowSynergy = avalancheRisk >= 35 && (newSnow24h > 15.0 || windRisk >= 30)
-        val isLightningWindSynergy = lightningRisk >= 30 && windRisk >= 30
+        val isWindWhiteoutSynergy = windIndexLevel != RiskLevel.SAFE && whiteoutIndexLevel != RiskLevel.SAFE
+        val isAvalancheWindSnowSynergy = avalancheIndexLevel != RiskLevel.SAFE &&
+                (snowDailyLevel != RiskLevel.SAFE || windIndexLevel != RiskLevel.SAFE)
+        val isLightningWindSynergy = lightningIndexLevel != RiskLevel.SAFE && windIndexLevel != RiskLevel.SAFE
 
         if (isWindWhiteoutSynergy) synergyPenalty += 20
         if (isAvalancheWindSnowSynergy) synergyPenalty += 15
         if (isLightningWindSynergy) synergyPenalty += 15
 
         // ======== تعیین وضعیت نهایی ایمنی ========
-        val dangerousCodes = listOf(56, 57, 66, 67, 75, 82, 86, 95, 96, 99)
-        val cautionaryCodes = listOf(51, 53, 61, 63, 65, 71, 73, 80, 81, 85)
-
-        val windRedThresh = when {
-            altitude > 3500 -> 35.0
-            altitude > 2000 -> 45.0
-            else -> 55.0
-        }
-        val windYellowThresh = when {
-            altitude > 3500 -> 25.0
-            altitude > 2000 -> 30.0
-            else -> 40.0
-        }
-
-        val isSnowRed = effectiveSnowfall > 1.2
-        val isSnowYellow = effectiveSnowfall in 0.2..1.2
-        val isRainRed = effectiveRain > 12.0
-        val isRainYellow = effectiveRain in 2.0..12.0
-
         val soilTemp = safeSoilTempC ?: hourly?.soilTemperature0cm?.getOrNull(targetIdx)?.let { normalizeTemperature(it, tempUnit) }
         val isVerglasRed = soilTemp != null && soilTemp <= 0.0 && safePrecipMm >= 2.0
         val isVerglasYellow = soilTemp != null && soilTemp <= 0.0 && safePrecipMm > 0.0
         val isGroundFreezeYellow = soilTemp != null && soilTemp <= 0.0 && safePrecipMm == 0.0 && (relativeHumidity ?: 0.0) >= 70.0
+        val oxygenLevel = RiskPolicy.oxygen(oxygenRatio)
 
-        val forcedRed = safeWind80m > windRedThresh ||
-                apparentTemp < -18.0 ||
+        val forcedRed = windLevel == RiskLevel.DANGER ||
+                windGustLevel == RiskLevel.DANGER ||
+                temperatureLevel == RiskLevel.DANGER ||
+                uvLevel == RiskLevel.DANGER ||
+                oxygenLevel == RiskLevel.DANGER ||
                 weatherCode in dangerousCodes ||
                 isRainRed ||
                 isSnowRed ||
@@ -1567,16 +1784,22 @@ object MountaineeringHelper {
                 isColdWindPrecipRed ||
                 isRapidChangeRed ||
                 isVerglasRed ||
-                maxCapeFuture > 1000.0 ||
-                lightningRisk >= 80 ||
-                avalancheRisk >= 80 ||
-                whiteoutRisk >= 80 ||
-                windRisk >= 80 ||
-                frostbiteRisk >= 80
+                capeLevel == RiskLevel.DANGER ||
+                visibilityLevel == RiskLevel.DANGER ||
+                snowDailyLevel == RiskLevel.DANGER ||
+                pressureTrend3hLevel == RiskLevel.DANGER ||
+                lightningIndexLevel == RiskLevel.DANGER ||
+                avalancheIndexLevel == RiskLevel.DANGER ||
+                whiteoutIndexLevel == RiskLevel.DANGER ||
+                windIndexLevel == RiskLevel.DANGER ||
+                frostbiteIndexLevel == RiskLevel.DANGER
 
         val forcedYellow = !forcedRed && (
-                safeWind80m in windYellowThresh..windRedThresh ||
-                        apparentTemp in -18.0..-5.0 ||
+                windLevel == RiskLevel.CAUTION ||
+                        windGustLevel == RiskLevel.CAUTION ||
+                        temperatureLevel == RiskLevel.CAUTION ||
+                        uvLevel == RiskLevel.CAUTION ||
+                        oxygenLevel == RiskLevel.CAUTION ||
                         weatherCode in cautionaryCodes ||
                         isRainYellow ||
                         isSnowYellow ||
@@ -1585,13 +1808,16 @@ object MountaineeringHelper {
                         isRapidChangeYellow ||
                         isVerglasYellow ||
                         isGroundFreezeYellow ||
-                        maxCapeFuture > 400.0 ||
-                        (safeTempC - safeDewPointC) < 2.0 ||
-                        lightningRisk >= 50 ||
-                        avalancheRisk >= 50 ||
-                        whiteoutRisk >= 50 ||
-                        windRisk >= 50 ||
-                        frostbiteRisk >= 50
+                        capeLevel == RiskLevel.CAUTION ||
+                        visibilityLevel == RiskLevel.CAUTION ||
+                        snowDailyLevel == RiskLevel.CAUTION ||
+                        pressureTrend3hLevel == RiskLevel.CAUTION ||
+                        spreadLevel != RiskLevel.SAFE ||
+                        lightningIndexLevel == RiskLevel.CAUTION ||
+                        avalancheIndexLevel == RiskLevel.CAUTION ||
+                        whiteoutIndexLevel == RiskLevel.CAUTION ||
+                        windIndexLevel == RiskLevel.CAUTION ||
+                        frostbiteIndexLevel == RiskLevel.CAUTION
                 )
 
         val maxIndividualRisk = maxOf(lightningRisk, avalancheRisk, whiteoutRisk, windRisk, frostbiteRisk, uvRisk)
@@ -1610,9 +1836,10 @@ object MountaineeringHelper {
 
         val effectiveComposite = totalRiskCalc.coerceIn(0.0, 100.0).toInt()
 
+        val compositeLevel = RiskPolicy.hazardIndex(effectiveComposite)
         val finalStatus = when {
-            forcedRed || effectiveComposite >= 60 -> SafetyStatus.RED
-            forcedYellow || effectiveComposite >= 30 -> SafetyStatus.YELLOW
+            forcedRed || compositeLevel == RiskLevel.DANGER -> SafetyStatus.RED
+            forcedYellow || compositeLevel == RiskLevel.CAUTION -> SafetyStatus.YELLOW
             else -> SafetyStatus.GREEN
         }
 
@@ -1621,7 +1848,8 @@ object MountaineeringHelper {
 
         // ======== تطبیق و هماهنگ‌سازی استراتژی فرار با وضعیت نهایی ایمنی ========
         val finalEsc = when {
-            finalStatus == SafetyStatus.RED && esc.action == "CONTINUE" -> {
+            finalStatus == SafetyStatus.RED &&
+                    esc.action != "DESCEND_IMMEDIATELY" && esc.action != "HOLD_POSITION" -> {
                 val summit = summitElevation ?: altitude.toDouble()
                 val base = baseElevation ?: (altitude - 1500.0).coerceAtLeast(1000.0)
                 val midPoint = (summit + base) / 2.0
@@ -1651,33 +1879,76 @@ object MountaineeringHelper {
 
         // ======== تولید لیست‌های پویا (بر اساس شاخص‌ها و تراز دقیق ارتفاعی) ========
         val environmentalHazards = mutableListOf<String>()
+        val environmentalHazardLevels = mutableListOf<RiskLevel>()
         val riskAssessmentBasics = mutableListOf<String>()
         val recommendationItems = mutableListOf<RecommendationItem>()
-        val visMeters = current.visibility ?: 10000.0
+        fun addHazard(level: RiskLevel, text: String) {
+            environmentalHazards.add(stripLeadingEmojiMarkers(text))
+            environmentalHazardLevels.add(level)
+        }
+        fun addRecommendation(priority: Int, level: RiskLevel, text: String) {
+            recommendationItems.add(RecommendationItem(priority, stripLeadingEmojiMarkers(text), level))
+        }
+        fun formatVisibilityText(vis: Double?): String = when {
+            vis == null -> "نامشخص (داده دید افقی در دسترس نیست)"
+            vis >= 1000.0 -> "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", vis / 1000.0))} کیلومتر"
+            else -> "${PersianDateHelper.formatToPersianDigits(vis.toInt())} متر"
+        }
+        val visibilityMeters = resolvedVisibility
         val elevFormatted = PersianDateHelper.formatToPersianDigits(altitude)
         val elevTag = "[تراز ${elevFormatted}m]"
 
         // ======== موتور تصمیم‌گیری زمان بازگشت اجباری (Dynamic Turnaround Time Engine) ========
-        val currentIdx = hourIndexOverride ?: 0
+        val currentIdx = targetIdx.coerceIn(0, (hourly?.time?.size?.minus(1) ?: 0))
         var hazardHourStr: String? = null
         var safeWindowHours = 0
         var hazardReason: String? = null
 
-        if (hourly != null && hourly.time != null && currentIdx < hourly.time.size) {
+        if (hourly != null && currentIdx < hourly.time.size) {
             val searchEnd = (currentIdx + 12).coerceAtMost(hourly.time.size)
             for (i in currentIdx until searchEnd) {
-                val hWindRaw = hourly.windSpeed80m?.getOrNull(i) ?: hourly.windSpeed10m?.getOrNull(i) ?: 0.0
-                // باد ۸۰م دادهی ساعتی در تراز قله (جای fetch مدل) است؛ انتقال به تراز فعلی
-                // کاربر با همان قانون توان MSL که بقیه سنجشگرها استفاده میکنند.
-                // (مرجع قبلی ۸۰ متر سطحی، نسبت ۷۰ برابری ساختگی میساخت و باد را تا ۸۰٪
-                // قوی‌تر از واقعیت میخواند؛ در تراز پایه همواره هشدارهای کاذب میزد)
-                val hWind = adjustWindWithAltitude(hWindRaw, summitElevation ?: altitude.toDouble(), altitude.toDouble())
-                val hPrecip = hourly.precipitation?.getOrNull(i) ?: 0.0
-                val hCode = hourly.weatherCode?.getOrNull(i) ?: 0
-                val hCape = hourly.cape?.getOrNull(i) ?: 0.0
-                val hVis = hourly.visibility?.getOrNull(i) ?: 10000.0
+                val hTempSource = normalizeTemperature(hourly.temperature2m?.getOrNull(i), tempUnit)
+                val hTemp = hTempSource + lapseOffsetFromSource
+                val hWind80Norm = hourly.windSpeed80m?.getOrNull(i)?.let { normalizeWindSpeed(it, wind80Unit) }
+                val hWind10Norm = hourly.windSpeed10m?.getOrNull(i)?.let { normalizeWindSpeed(it, windUnit) }
+                val hWind80Target = hWind80Norm?.let {
+                    adjustWindForAltitudeLayer(it, sourceElevationM, altitude.toDouble(), 80.0)
+                }
+                val hWind10Target = hWind10Norm?.let {
+                    adjustWindForAltitudeLayer(it, sourceElevationM, altitude.toDouble(), 10.0)
+                }
+                val hWind = hWind80Target ?: hWind10Target ?: 0.0
+                val hGustFactor = calculateDynamicGustFactor(hourly.cape?.getOrNull(i))
+                val hGustExplicit = hourly.windGusts10m?.getOrNull(i)?.let { normalizeWindSpeed(it, gustUnit) }
+                val hGust = if (hGustExplicit != null) {
+                    adjustWindForAltitudeLayer(hGustExplicit, sourceElevationM, altitude.toDouble(), 10.0)
+                } else {
+                    (hWind80Target ?: hWind10Target ?: 0.0) * hGustFactor
+                }
+                val hPrecip = normalizePrecipitation(hourly.precipitation?.getOrNull(i), precipUnit)
+                val hProb = hourly.precipitationProbability?.getOrNull(i)
+                val hHumidity = hourly.relativeHumidity2m?.getOrNull(i)
+                val rawHCode = hourly.weatherCode?.getOrNull(i) ?: 0
+                val hCode = adjustWeatherCodeForPhase(rawHCode, hTemp, hHumidity)
+                val hCape = sanitizeCape(hourly.cape?.getOrNull(i))
+                val hVisRaw = hourly.visibility?.getOrNull(i)?.takeIf { it.isFinite() && it >= 0.0 }
+                val hVisHazard = hVisRaw != null && RiskPolicy.visibility(hVisRaw, null)?.isAtLeast(RiskLevel.CAUTION) == true
+                val hWindLevel = RiskPolicy.windSpeed(hWind, altitude)
+                val hGustLevel = RiskPolicy.windGust(hGust, altitude)
+                val hPrecipLevel = RiskPolicy.precipitation(
+                    probabilityPct = hProb,
+                    amountMm = hPrecip,
+                    period = RiskPolicy.Period.HOURLY,
+                    humidityPct = hHumidity
+                )
+                val hCapeLevel = RiskPolicy.cape(hCape)
 
-                val isHazard = hWind >= 45.0 || hPrecip >= 1.5 || hCode in dangerousCodes || hCape >= 500.0 || hVis < 800.0
+                val isHazard = hWindLevel != RiskLevel.SAFE ||
+                    hGustLevel != RiskLevel.SAFE ||
+                    hPrecipLevel != RiskLevel.SAFE ||
+                    hCode in dangerousCodes ||
+                    hCapeLevel != RiskLevel.SAFE ||
+                    hVisHazard
                 if (isHazard) {
                     val tStr = hourly.time.getOrNull(i)
                     if (tStr != null && tStr.contains("T")) {
@@ -1686,10 +1957,11 @@ object MountaineeringHelper {
                     }
                     safeWindowHours = (i - currentIdx).coerceAtLeast(0)
                     hazardReason = when {
-                        hWind >= 45.0 -> "ورود باد طوفانی (${PersianDateHelper.formatToPersianDigits(hWind.toInt())} ک.م/س)"
-                        hCape >= 500.0 -> "افزایش شدید شارژ الکتریکی و خطر صاعقه"
-                        hVis < 800.0 -> "افت شدید دید افقی (وایت‌اوت)"
-                        hPrecip >= 1.5 -> "آغاز بارش‌های تهاجمی"
+                        hWindLevel != RiskLevel.SAFE || hGustLevel != RiskLevel.SAFE ->
+                            "ورود باد طوفانی (${PersianDateHelper.formatToPersianDigits(maxOf(hWind, hGust).toInt())} ک.م/س)"
+                        hCapeLevel != RiskLevel.SAFE -> "افزایش شدید شارژ الکتریکی و خطر صاعقه"
+                        hVisHazard -> "افت شدید دید افقی (وایت‌اوت)"
+                        hPrecipLevel != RiskLevel.SAFE -> "آغاز بارش‌های تهاجمی"
                         else -> "ناپایداری شدید جوی"
                     }
                     break
@@ -1698,179 +1970,196 @@ object MountaineeringHelper {
         }
 
         if (finalEsc.action == "DESCEND_IMMEDIATELY" || finalEsc.action == "HOLD_POSITION") {
-            recommendationItems.add(RecommendationItem(0, "🚨 اقدام فرار تاکتیکی فوری: ${finalEsc.reason}"))
-            recommendationItems.add(RecommendationItem(0, "🛑 زمان بازگشت اجباری (Turnaround Time): [هم‌اکنون - بی‌درنگ] — شرایط در تراز جاری فوق‌بحرانی است، زمان صعود پایان یافته و فرود اضطراری الزامی است."))
+            addRecommendation(0, RiskLevel.DANGER, "اقدام فرار تاکتیکی فوری: ${finalEsc.reason}")
+            addRecommendation(0, RiskLevel.DANGER, "زمان بازگشت اجباری (Turnaround Time): [هم‌اکنون - بی‌درنگ] — شرایط در تراز جاری فوق‌بحرانی است، زمان صعود پایان یافته و فرود اضطراری الزامی است.")
         } else if (hazardHourStr != null) {
             if (safeWindowHours == 0) {
-                recommendationItems.add(RecommendationItem(0, "🛑 زمان بازگشت اجباری (Turnaround Time): [هم‌اکنون - بی‌درنگ] — $hazardReason؛ صعود خاتمه یافته و فرود سریع الزامی است."))
+                addRecommendation(0, RiskLevel.DANGER, "زمان بازگشت اجباری (Turnaround Time): [هم‌اکنون - بی‌درنگ] — $hazardReason؛ صعود خاتمه یافته و فرود سریع الزامی است.")
             } else {
                 val safeWinStr = PersianDateHelper.formatToPersianDigits(safeWindowHours)
-                recommendationItems.add(RecommendationItem(0, "🛑 زمان بازگشت اجباری (Turnaround Time): [ساعت $hazardHourStr] — چرخش قطعی به سمت فرود صرف‌نظر از موقعیت به دلیل $hazardReason (پنجره زمان امن باقی‌مانده: $safeWinStr ساعت)."))
+                addRecommendation(0, RiskLevel.DANGER, "زمان بازگشت اجباری (Turnaround Time): [ساعت $hazardHourStr] — چرخش قطعی به سمت فرود صرف‌نظر از موقعیت به دلیل $hazardReason (پنجره زمان امن باقی‌مانده: $safeWinStr ساعت).")
             }
         } else {
-            recommendationItems.add(RecommendationItem(4, "🛑 قانون زمان بازگشت (Turnaround Time): تعیین ساعت قطعی چرخش به سمت فرود (حداکثر ۱۳:۰۰) صرف‌نظر از فاصله باقی‌مانده تا قله، جهت جلوگیری از برخورد به تاریکی و طوفان‌های عصرگاهی."))
+            addRecommendation(4, RiskLevel.DANGER, "قانون زمان بازگشت (Turnaround Time): تعیین ساعت قطعی چرخش به سمت فرود (حداکثر ۱۳:۰۰) صرف‌نظر از فاصله باقی‌مانده تا قله، جهت جلوگیری از برخورد به تاریکی و طوفان‌های عصرگاهی.")
         }
 
         if (finalEsc.action == "CAUTION") {
-            recommendationItems.add(RecommendationItem(1, "⚠️ احتیاط تاکتیکی صعود: ${finalEsc.reason}"))
+            addRecommendation(1, RiskLevel.CAUTION, "احتیاط تاکتیکی صعود: ${finalEsc.reason}")
         }
 
-        // ۱. هیپوکسی و ارتفاع‌زدگی (تطبیق ۱۰۰٪ با لایه‌های ارتفاعی و عدم تناقض با استراحت)
-        val oxygenRatio = (surfacePressure / 1013.25) * 100
+        // ۱. هیپوکسی و ارتفاع‌زدگی (تطبیق ۱۰۰٪ با لایه‌های ارتفاعی و سیاست مرکزی اکسیژن)
         val oxStr = PersianDateHelper.formatToPersianDigits(oxygenRatio.toInt())
-        if (altitude >= 4500) {
-            environmentalHazards.add("🚨 $elevTag ریسک حیاتی هیپوکسی زون مرگ: غلظت اکسیژن موثر $oxStr٪. خطر قطعی ادم ریوی (HAPE) و مغزی (HACE)!")
-            recommendationItems.add(RecommendationItem(1, "🚨 پروتکل صعود در زون مرگ (تراز بالای ۴۵۰۰m - اکسیژن موثر $oxStr٪): توقف حداکثر ۱۰ تا ۱۵ دقیقه در قله! پرهیز قاطع از استراحت طولانی و خوابیدن به دلیل خطر HAPE/HACE؛ فرود فوری پس از لمس قله."))
-        } else if (altitude >= 3500 && oxygenRatio < 68.0) {
-            environmentalHazards.add("🚨 $elevTag ریسک شدید کوه‌زدگی حاد (AMS) و هیپوکسی: اکسیژن موثر $oxStr٪. احتمال سرگیجه، اختلال تنفس و ادم ریوی.")
-            recommendationItems.add(RecommendationItem(2, "⚠️ پروتکل ارتفاع بالا (تراز ۳۵۰۰m تا ۴۵۰۰m - اکسیژن موثر $oxStr٪): گام‌برداری یکنواخت، تنفس عمیق شکمی، نوشیدن زیاد مایعات و کاهش ۵۰۰ متری ارتفاع در صورت مشاهده سردرد شدید یا سرفه خشک."))
-        } else if (altitude >= 2500 && oxygenRatio < 76.0) {
-            environmentalHazards.add("⚠️ $elevTag ریسک متوسط کوه‌زدگی (AMS): غلظت اکسیژن موثر $oxStr٪. احتمال سردرد خفیف و کاهش توان هوازی.")
-            recommendationItems.add(RecommendationItem(3, "⚠️ پروتکل ارتفاع متوسط (تراز ۲۵۰۰m تا ۳۵۰۰m - اکسیژن موثر $oxStr٪): گام‌برداری همپا، کنترل تنفس شکمی و استراحت‌های کوتاه ۵ دقیقه‌ای در هر ساعت صعود."))
+        val highAltitudeZoneDanger = altitude >= 4500 || oxygenLevel == RiskLevel.DANGER
+        val highAltitudeZoneCaution = altitude >= 3500 || oxygenLevel == RiskLevel.CAUTION
+        if (highAltitudeZoneDanger) {
+            addHazard(RiskLevel.DANGER, "$elevTag ریسک حیاتی هیپوکسی در ارتفاع بسیار بالا: غلظت اکسیژن موثر $oxStr٪. خطر جدی ادم ریوی (HAPE) و مغزی (HACE)؛ کاهش فوری ارتفاع در نخستین نشانه‌ها الزامی است.")
+            addRecommendation(1, RiskLevel.DANGER, "پروتکل صعود در ارتفاع بسیار بالا (تراز بالای ۴۵۰۰m - اکسیژن موثر $oxStr٪): توقف کوتاه و هدفمند در قله (حداکثر ۱۰ تا ۱۵ دقیقه)، پرهیز از خواب و استراحت طولانی، پایش تنفس و تعادل و فرود فوری پس از لمس قله.")
+        } else if (highAltitudeZoneCaution) {
+            if (altitude >= 3500) {
+                addHazard(RiskLevel.DANGER, "$elevTag ریسک شدید کوه‌زدگی حاد (AMS) و هیپوکسی: اکسیژن موثر $oxStr٪. احتمال سرگیجه، تنگی نفس و در صورت صعود سریع، ادم ریوی (HAPE).")
+                addRecommendation(2, RiskLevel.DANGER, "پروتکل ارتفاع بالا (تراز ۳۵۰۰m تا ۴۵۰۰m - اکسیژن موثر $oxStr٪): گام‌برداری یکنواخت، تنفس عمیق شکمی، نوشیدن زیاد مایعات و کاهش ۵۰۰ متری ارتفاع در صورت مشاهده سردرد شدید یا سرفه خشک.")
+            } else {
+                addHazard(RiskLevel.CAUTION, "$elevTag ریسک متوسط کوه‌زدگی (AMS): غلظت اکسیژن موثر $oxStr٪. احتمال سردرد خفیف و کاهش توان هوازی.")
+                addRecommendation(3, RiskLevel.CAUTION, "پروتکل ارتفاع متوسط (تراز ۲۵۰۰m تا ۳۵۰۰m - اکسیژن موثر $oxStr٪): گام‌برداری همپا، کنترل تنفس شکمی و استراحت‌های کوتاه ۵ دقیقه‌ای در هر ساعت صعود.")
+            }
+        } else if (altitude >= 2500) {
+            addHazard(RiskLevel.CAUTION, "$elevTag ریسک متوسط کوه‌زدگی (AMS): غلظت اکسیژن موثر $oxStr٪. احتمال سردرد خفیف و کاهش توان هوازی.")
+            addRecommendation(3, RiskLevel.CAUTION, "پروتکل ارتفاع متوسط (تراز ۲۵۰۰m تا ۳۵۰۰m - اکسیژن موثر $oxStr٪): گام‌برداری همپا، کنترل تنفس شکمی و استراحت‌های کوتاه ۵ دقیقه‌ای در هر ساعت صعود.")
         }
 
         // ۲. ریسک ریزش سنگ و ذوب/انجماد متناوب صخره‌ها
-        val temp2m = current.temperature2m
+        val temp2m = safeTempC
         val isFreezeThawRange = temp2m in -3.5..4.5
         val tempStr = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", temp2m))
-        if (altitude >= 1800 && isFreezeThawRange && (rawUv > 4.0 || (current.precipitation ?: 0.0) > 0.1 || (current.cloudCover ?: 0.0) < 50)) {
-            environmentalHazards.add("⚠️ $elevTag ریسک ریزش سنگ و سنگ‌پرانی: چرخه متناوب انجماد و ذوب یخ صخره‌ها در دمای $tempStr°C (خطر سقوط سنگ در دهلیزها و دیواره‌ها).")
-            recommendationItems.add(RecommendationItem(3, "⚠️ پروتکل عبور از معابر ریزشی (چرخه انجماد/ذوب در دمای $tempStr°C): بستن اجباری کلاه کاسک (Helmet)، عبور سریع و تک‌به‌تک از دهلیزها و پرهیز از توقف زیر دیواره‌های آفتاب‌گیر."))
+        if (altitude >= 1800 && isFreezeThawRange && (rawUv > 4.0 || safePrecipMm > 0.1 || (cloudTotalRaw != null && cloudTotalRaw < 50.0))) {
+            addHazard(RiskLevel.CAUTION, "$elevTag ریسک ریزش سنگ و سنگ‌پرانی: چرخه متناوب انجماد و ذوب یخ صخره‌ها در دمای $tempStr°C (خطر سقوط سنگ در دهلیزها و دیواره‌ها).")
+            addRecommendation(3, RiskLevel.CAUTION, "پروتکل عبور از معابر ریزشی (چرخه انجماد/ذوب در دمای $tempStr°C): بستن اجباری کلاه کاسک (Helmet)، عبور سریع و تک‌به‌تک از دهلیزها و پرهیز از توقف زیر دیواره‌های آفتاب‌گیر.")
         }
 
         // ۳. تشکیل لایه یخی و یخ شیشه‌ای (Verglas / Black Ice)
-        if (isVerglasRed || isVerglasYellow || isFreezingRainVerglas || (current.precipitation ?: 0.0 > 0.0 && kotlin.math.abs(altitude - freezingLevelHeight) < 400.0 && temp2m <= 1.0)) {
-            environmentalHazards.add("🧊 $elevTag خطر باران یخ‌زده و تشکیل لایه یخی شیشه‌ای (Verglas) روی صخره‌ها در تراز صعود.")
-            recommendationItems.add(RecommendationItem(3, "🧊 پروتکل عبور از یخ شیشه‌ای (Verglas): بستن اجباری کرامپون ۱۲ شاخه و استفاده از کلنگ در عبور از صخره‌های $elevTag جهت جلوگیری از سقوط."))
+        val verglasHazardLevel: RiskLevel? = when {
+            isVerglasRed || isFreezingRainRed -> RiskLevel.DANGER
+            isVerglasYellow || isFreezingRainVerglas ||
+                    (safePrecipMm > 0.0 && kotlin.math.abs(altitude - freezingLevelHeight) < 400.0 && temp2m <= 1.0) -> RiskLevel.CAUTION
+            else -> null
+        }
+        if (verglasHazardLevel != null) {
+            addHazard(verglasHazardLevel, "$elevTag خطر باران یخ‌زده و تشکیل لایه یخی شیشه‌ای (Verglas) روی صخره‌ها در تراز صعود.")
+            addRecommendation(3, verglasHazardLevel, "پروتکل عبور از یخ شیشه‌ای (Verglas): بستن اجباری کرامپون ۱۲ شاخه و استفاده از کلنگ در عبور از صخره‌های $elevTag جهت جلوگیری از سقوط.")
         } else if (soilTemp != null && soilTemp <= 0.0) {
             val soilTempStr = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", soilTemp))
-            environmentalHazards.add("🧊 $elevTag خطر انجماد سطح خاک و صخره‌های مسیر (Black Ice): دمای سطح زمین $soilTempStr°C و سطح مسیر کاملاً لغزنده است.")
-            recommendationItems.add(RecommendationItem(3, "🧊 پروتکل گام‌برداری روی زمین و سنگ‌های یخ‌زده (دمای سطح خاک $soilTempStr°C): احتیاط شدید در عبور از دهلیزها و سنگ‌های سایه‌گیر، استفاده از کرامپون/یخ‌شکن و جفت باتوم."))
+            addHazard(RiskLevel.CAUTION, "$elevTag خطر انجماد سطح خاک و صخره‌های مسیر (Black Ice): دمای سطح زمین $soilTempStr°C و سطح مسیر کاملاً لغزنده است.")
+            addRecommendation(3, RiskLevel.CAUTION, "پروتکل گام‌برداری روی زمین و سنگ‌های یخ‌زده (دمای سطح خاک $soilTempStr°C): احتیاط شدید در عبور از دهلیزها و سنگ‌های سایه‌گیر، استفاده از کرامپون/یخ‌شکن و جفت باتوم.")
         }
 
         // ۴. سرمازدگی و سوزباد
         val appTempStr = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", apparentTemp))
-        if (frostbiteRisk > 60 || apparentTemp < -15.0) {
+        if (frostbiteIndexLevel == RiskLevel.DANGER || coldApparentLevel == RiskLevel.DANGER) {
             val fbMStr = if (frostbiteMinutesVal != null) PersianDateHelper.formatToPersianDigits(frostbiteMinutesVal) else "۱۵"
-            environmentalHazards.add("🚨 $elevTag سوزباد شدید و خطر سرمازدگی آنی پوست: دمای محسوس $appTempStr°C و سوزباد طوفانی.")
-            recommendationItems.add(RecommendationItem(2, "🥶 پروتکل پوشش سوزباد (دمای محسوس ${appTempStr}°C، خطر سرمازدگی پوست در $fbMStr دقیقه): لایه‌بندی سه‌گانه سنگین (بیس گرمایی، پر/پلار ضخیم، هاردشل گورتکس) + بالاکلاوا، عینک طوفان کت ۴ و دستکش رزرو."))
-        } else if (frostbiteRisk > 30 || apparentTemp < 0.0) {
-            environmentalHazards.add("⚠️ $elevTag سوزباد و برودت هوا: دمای محسوس $appTempStr°C و رطوبت سرد در تراز خط‌الرأس.")
-            recommendationItems.add(RecommendationItem(4, "⚠️ پروتکل لایه‌بندی برودت (دمای محسوس ${appTempStr}°C): استفاده از کاپشن گورتکس بادگیر، دستکش گرم و پوشش عایق صورت."))
+            addHazard(RiskLevel.DANGER, "$elevTag سوزباد شدید و خطر سرمازدگی آنی پوست: دمای محسوس $appTempStr°C و سوزباد طوفانی.")
+            addRecommendation(2, RiskLevel.DANGER, "پروتکل پوشش سوزباد (دمای محسوس ${appTempStr}°C، خطر سرمازدگی پوست در $fbMStr دقیقه): لایه‌بندی سه‌گانه سنگین (بیس گرمایی، پر/پلار ضخیم، هاردشل گورتکس) + بالاکلاوا، عینک طوفان کت ۴ و دستکش رزرو.")
+        } else if (frostbiteIndexLevel == RiskLevel.CAUTION || coldApparentLevel == RiskLevel.CAUTION) {
+            addHazard(RiskLevel.CAUTION, "$elevTag سوزباد و برودت هوا: دمای محسوس $appTempStr°C و رطوبت سرد در تراز خط‌الرأس.")
+            addRecommendation(4, RiskLevel.CAUTION, "پروتکل لایه‌بندی برودت (دمای محسوس ${appTempStr}°C): استفاده از کاپشن گورتکس بادگیر، دستکش گرم و پوشش عایق صورت.")
         }
 
         // ۵. باد و گرده‌نوردی
         val windStr = PersianDateHelper.formatToPersianDigits(windSpeed80m.toInt())
         val gustStr = PersianDateHelper.formatToPersianDigits(gustNow.toInt())
-        if (windRisk > 60 || windSpeed80m > 50.0) {
-            environmentalHazards.add("🚨 $elevTag بادهای طوفانی خط‌الرأس ($windStr ک.م/س): خطر سقوط و برهم خوردن تعادل روی تیغه‌ها.")
-            recommendationItems.add(RecommendationItem(1, "🚨 پروتکل پیمایش باد طوفانی (باد ${windStr}km/h، تندباد ${gustStr}km/h): پرهیز قطعی از صعود روی گرده‌های سنگی باریک و تیغه‌ها؛ کاهش مرکز ثقل و اتکا به جفت باتوم قفل‌شده."))
-        } else if (windRisk > 25 || windSpeed80m > 25.0) {
-            environmentalHazards.add("⚠️ $elevTag جریانات شدید باد سطحی ($windStr ک.م/س): نیاز به تثبیت تجهیزات و کاهش مرکز ثقل.")
+        if (windOrGustSevere) {
+            addHazard(RiskLevel.DANGER, "$elevTag بادهای طوفانی خط‌الرأس ($windStr ک.م/س): خطر سقوط و برهم خوردن تعادل روی تیغه‌ها.")
+            addRecommendation(1, RiskLevel.DANGER, "پروتکل پیمایش باد طوفانی (باد ${windStr}km/h، تندباد ${gustStr}km/h): پرهیز قطعی از صعود روی گرده‌های سنگی باریک و تیغه‌ها؛ کاهش مرکز ثقل و اتکا به جفت باتوم قفل‌شده.")
+        } else if (windOrGustCaution) {
+            addHazard(RiskLevel.CAUTION, "$elevTag جریانات شدید باد سطحی ($windStr ک.م/س): نیاز به تثبیت تجهیزات و کاهش مرکز ثقل.")
         }
 
         // ۶. رعدوبرق و صاعقه
         if (hourly == null || hourly.time.isNullOrEmpty()) {
-            environmentalHazards.add("⚠️ $elevTag عدم دریافت کامل داده‌های ساعتی سرور (عدم قطعیت در پیش‌بینی ساعتی روند جوی).")
+            addHazard(RiskLevel.CAUTION, "$elevTag عدم دریافت کامل داده‌های ساعتی سرور (عدم قطعیت در پیش‌بینی ساعتی روند جوی).")
         }
         val capeStr = PersianDateHelper.formatToPersianDigits(maxCapeFuture.toInt())
-        if (lightningRisk > 60 || maxCapeFuture > 1000.0) {
-            environmentalHazards.add("⚡ $elevTag ناپایداری همرفتی اتمسفر (CAPE $capeStr J/kg): خطر قاطع صاعقه و تخلیه الکتریکی بر روی قله.")
-            recommendationItems.add(RecommendationItem(1, "⚡ پروتکل صاعقه همرفتی (CAPE $capeStr J/kg - ناپایداری شدید): تخلیه فوری خط‌الرأس و تیغه‌ها، دور کردن ابزار فلزی (کلنگ و باتوم به ۱۰ متری) و نشستن چمباتمه روی زیرانداز عایق."))
-        } else if (lightningRisk > 30 || maxCapeFuture > 300.0) {
-            environmentalHazards.add("⚠️ $elevTag پتانسیل صاعقه موضعی: شارژ الکتریکی اتمسفر و خطر برخورد آذرخش در ارتفاعات.")
+        if (lightningIndexLevel == RiskLevel.DANGER || capeLevel == RiskLevel.DANGER) {
+            addHazard(RiskLevel.DANGER, "$elevTag ناپایداری همرفتی اتمسفر (CAPE $capeStr J/kg): خطر قاطع صاعقه و تخلیه الکتریکی بر روی قله.")
+            addRecommendation(1, RiskLevel.DANGER, "پروتکل صاعقه همرفتی (CAPE $capeStr J/kg - ناپایداری شدید): تخلیه فوری خط‌الرأس و تیغه‌ها، دور کردن ابزار فلزی (کلنگ و باتوم به ۱۰ متری) و نشستن چمباتمه روی زیرانداز عایق.")
+        } else if (lightningIndexLevel == RiskLevel.CAUTION || capeLevel == RiskLevel.CAUTION) {
+            addHazard(RiskLevel.CAUTION, "$elevTag پتانسیل صاعقه موضعی: شارژ الکتریکی اتمسفر و خطر برخورد آذرخش در ارتفاعات.")
         }
 
         // ۶.۱. هشدار احتمال بارش و همرفت (Precipitation Probability & Convective Alert)
-        if (precipProb > 60 && cape > 500.0) {
+        if (probabilityLevel == RiskLevel.DANGER && capeLevel != RiskLevel.SAFE) {
             val probPStr = PersianDateHelper.formatToPersianDigits(precipProb)
-            environmentalHazards.add("⚠️ $elevTag هشدار: احتمال بالای بارش همرفتی ($probPStr٪) همراه با CAPE بالا - خطر صاعقه قابل‌توجه!")
+            addHazard(RiskLevel.DANGER, "$elevTag هشدار: احتمال بالای بارش همرفتی ($probPStr٪) همراه با CAPE بالا - خطر صاعقه قابل‌توجه!")
         }
-        if (precipProb > 70) {
+        if (probabilityLevel == RiskLevel.DANGER) {
             val probPStr = PersianDateHelper.formatToPersianDigits(precipProb)
-            environmentalHazards.add("🌧️ $elevTag هشدار فوری: احتمال بارش شدید ($probPStr٪) در ساعت آینده - آماده‌باش پوشش ضدباران!")
-            recommendationItems.add(RecommendationItem(2, "🌧️ احتمال بارش $probPStr٪ - پوشش ضدآب و عایق‌بندی کوله‌پشتی الزامی است."))
-        } else if (precipProb >= 60) {
+            addHazard(RiskLevel.DANGER, "$elevTag هشدار فوری: احتمال بارش شدید ($probPStr٪) در ساعت آینده - آماده‌باش پوشش ضدباران!")
+            addRecommendation(2, RiskLevel.DANGER, "احتمال بارش $probPStr٪ - پوشش ضدآب و عایق‌بندی کوله‌پشتی الزامی است.")
+        } else if (probabilityLevel == RiskLevel.CAUTION) {
             val probPStr = PersianDateHelper.formatToPersianDigits(precipProb)
-            environmentalHazards.add("🌧️ $elevTag هشدار فوری احتمال بارش نزدیک ($probPStr٪): احتمال بالای بارش/رگبار در بازه کوتاه‌مدت پیش‌رو.")
-            recommendationItems.add(RecommendationItem(2, "🌧️ پروتکل پیشگیری بارش فوری (احتمال بارش $probPStr٪): پوشیدن سریع لایه ضدآب (کاپشن گورتکس/پانچو) و عایق‌بندی کوله‌پشتی قبل از خیس شدن لایه‌های گرمایشی."))
+            addHazard(RiskLevel.CAUTION, "$elevTag هشدار فوری احتمال بارش نزدیک ($probPStr٪): احتمال بالای بارش/رگبار در بازه کوتاه‌مدت پیش‌رو.")
+            addRecommendation(2, RiskLevel.CAUTION, "پروتکل پیشگیری بارش فوری (احتمال بارش $probPStr٪): پوشیدن سریع لایه ضدآب (کاپشن گورتکس/پانچو) و عایق‌بندی کوله‌پشتی قبل از خیس شدن لایه‌های گرمایشی.")
         }
 
         // ۷. وایت‌اوت و دید صفر
-        val visStr = if (visMeters >= 1000.0) "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", visMeters / 1000.0))} ک.م" else "${PersianDateHelper.formatToPersianDigits(visMeters.toInt())} م"
-        if (whiteoutRisk > 60 || visMeters < 500.0) {
-            environmentalHazards.add("🚨 $elevTag مه یخ‌بندان متراکم و وایت‌اوت (دید $visStr): خطر گم‌شدگی کامل و سقوط از پرتگاه.")
-            recommendationItems.add(RecommendationItem(1, "🚨 پروتکل مسیریابی دید صفر (وایت‌اوت - دید $visStr): توقف حرکت بدون تراک GPS آنلاین/آفلاین کالیبره‌شده؛ انطباق گام‌به‌گام روی گرای قطب‌نما جهت جلوگیری از سقوط."))
-        } else if (whiteoutRisk > 30 || visMeters < 2000.0) {
-            environmentalHazards.add("⚠️ $elevTag کاهش شدید دید افقی ($visStr) و اشباع رطوبتی تراز قله.")
+        val visStr = formatVisibilityText(visibilityMeters)
+        if (whiteoutIndexLevel == RiskLevel.DANGER || visibilityLevel == RiskLevel.DANGER) {
+            addHazard(RiskLevel.DANGER, "$elevTag مه یخ‌بندان متراکم و وایت‌اوت (دید $visStr): خطر گم‌شدگی کامل و سقوط از پرتگاه.")
+            addRecommendation(1, RiskLevel.DANGER, "پروتکل مسیریابی دید صفر (وایت‌اوت - دید $visStr): توقف حرکت بدون تراک GPS آنلاین/آفلاین کالیبره‌شده؛ انطباق گام‌به‌گام روی گرای قطب‌نما جهت جلوگیری از سقوط.")
+        } else if (whiteoutIndexLevel == RiskLevel.CAUTION || visibilityLevel == RiskLevel.CAUTION) {
+            addHazard(RiskLevel.CAUTION, "$elevTag کاهش شدید دید افقی ($visStr) و اشباع رطوبتی تراز قله.")
         }
 
         // ۸. بهمن و پایداری برف
         val snowStr = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", newSnow24h))
-        if (avalancheRisk > 60 || newSnow24h > 30.0) {
-            environmentalHazards.add("❄️ $elevTag خطر بهمن تخته‌ای: نشست $snowStr سانتی‌متر برف تازه روی شیب‌های ۳۰ تا ۴۵ درجه.")
-            recommendationItems.add(RecommendationItem(2, "❄️ پروتکل پایداری برف و بهمن (نشست $snowStr cm برف تازه): همراه داشتن و تست اجباری تجهیزات سه‌گانه نجات بهمن (بیپ/فرستنده ARTVA فعال، میل گمانه و بیل برف)."))
-        } else if (avalancheRisk > 30 || newSnow24h > 10.0) {
-            environmentalHazards.add("⚠️ $elevTag ریسک بهمن متوسط: عدم پایداری لایه‌های برف تازه در شیب‌های زیر باد.")
-        } else if (tempChange24h > 5.0 && (newSnow24h > 5.0 || snowDepth > 0)) {
-            environmentalHazards.add("🏔️ $elevTag ریسک بهمن برفی مرطوب (Wet Avalanche): ذوب ناگهانی برف به دلیل افزایش دما.")
+        if (avalancheIndexLevel == RiskLevel.DANGER || snowDailyLevel == RiskLevel.DANGER) {
+            addHazard(RiskLevel.DANGER, "$elevTag خطر بهمن تخته‌ای: نشست $snowStr سانتی‌متر برف تازه روی شیب‌های ۳۰ تا ۴۵ درجه.")
+            addRecommendation(2, RiskLevel.DANGER, "پروتکل پایداری برف و بهمن (نشست $snowStr cm برف تازه): همراه داشتن و تست اجباری تجهیزات سه‌گانه نجات بهمن (بیپ/فرستنده ARTVA فعال، میل گمانه و بیل برف).")
+        } else if (avalancheIndexLevel == RiskLevel.CAUTION || snowDailyLevel == RiskLevel.CAUTION) {
+            addHazard(RiskLevel.CAUTION, "$elevTag ریسک بهمن متوسط: عدم پایداری لایه‌های برف تازه در شیب‌های زیر باد.")
+        } else if (tempChange24h > 5.0 && (snowDailyLevel != RiskLevel.SAFE || snowDepth > 0)) {
+            addHazard(RiskLevel.CAUTION, "$elevTag ریسک بهمن برفی مرطوب (Wet Avalanche): ذوب ناگهانی برف به دلیل افزایش دما.")
         }
 
         // ۹. تغییرات ناگهانی جوی (Rapid Barometric Drop & Temp Drop)
-        if (pressureDrop1h < -1.5 || pressureDrop3h < -3.0) {
+        val rapidPressureDrop = pressureTrend3hLevel == RiskLevel.DANGER || pressureDrop1h < -1.5
+        if (rapidPressureDrop) {
             val pDropVal = if (pressureDrop1h < -1.5) abs(pressureDrop1h) else abs(pressureDrop3h)
             val pDropPeriod = if (pressureDrop1h < -1.5) "۱ ساعت" else "۳ ساعت"
             val pDropStr = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", pDropVal))
-            environmentalHazards.add("🚨 $elevTag افت شدید فشار بارومتریک (-$pDropStr hPa در $pDropPeriod): نشانه حتمی ورود طوفان سهمگین کوهستان!")
-            recommendationItems.add(RecommendationItem(1, "🚨 اجرای پروتکل فرار بارومتریک (افت فشار -$pDropStr hPa در $pDropPeriod): ورود حتمی طوفان سهمگین کوهستان؛ آماده‌باش کامل و اقدام بی‌درنگ جهت فرود یا صعود به اولین جان‌پناه امن."))
+            addHazard(RiskLevel.DANGER, "$elevTag افت شدید فشار بارومتریک (-$pDropStr hPa در $pDropPeriod): نشانه حتمی ورود طوفان سهمگین کوهستان!")
+            addRecommendation(1, RiskLevel.DANGER, "اجرای پروتکل فرار بارومتریک (افت فشار -$pDropStr hPa در $pDropPeriod): ورود حتمی طوفان سهمگین کوهستان؛ آماده‌باش کامل و اقدام بی‌درنگ جهت فرود یا صعود به اولین جان‌پناه امن.")
+        } else if (pressureTrend3hLevel == RiskLevel.CAUTION) {
+            addHazard(RiskLevel.CAUTION, "$elevTag روند کاهشی فشار بارومتریک: احتمال ورود جبهه ناپایدار جوی در ساعات آینده.")
         }
         if (tempDrop1h < -2.5) {
             val tDropStr = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", abs(tempDrop1h)))
-            environmentalHazards.add("🌡️ $elevTag سقوط ناگهانی دما (-$tDropStr°C در ۱ ساعت): عبور جبهه سرد و خطر هیپوترمی آنی!")
+            addHazard(RiskLevel.CAUTION, "$elevTag سقوط ناگهانی دما (-$tDropStr°C در ۱ ساعت): عبور جبهه سرد و خطر هیپوترمی آنی!")
         }
 
         // ۱۰. ترکیب کشنده و مخاطرات هم‌افزا
         if (isWindWhiteoutSynergy) {
-            environmentalHazards.add("🚨 $elevTag ترکیب پرخطر باد و وایت‌اوت: برهم خوردن تعادل همزمان با از دست رفتن دید افقی (خطر سقوط تصاعدی از تیغه‌ها)!")
-            recommendationItems.add(RecommendationItem(1, "🚨 پروتکل هم‌افزایی باد و وایت‌اوت: پرهیز مطلق از ادامه مسیر روی تیغه‌ها؛ توقف در پناهگاه یا بازگشت با تکیه بر GPS و طناب حمایت."))
+            addHazard(RiskLevel.DANGER, "$elevTag ترکیب پرخطر باد و وایت‌اوت: برهم خوردن تعادل همزمان با از دست رفتن دید افقی (خطر سقوط تصاعدی از تیغه‌ها)!")
+            addRecommendation(1, RiskLevel.DANGER, "پروتکل هم‌افزایی باد و وایت‌اوت: پرهیز مطلق از ادامه مسیر روی تیغه‌ها؛ توقف در پناهگاه یا بازگشت با تکیه بر GPS و طناب حمایت.")
         }
 
         if (isColdWindPrecipRed) {
-            environmentalHazards.add("🚨 $elevTag ترکیب کشنده سوزباد، رطوبت و سرما: خطر شدید هیپوترمی و یخ‌زدگی تجهیزات!")
+            addHazard(RiskLevel.DANGER, "$elevTag ترکیب کشنده سوزباد، رطوبت و سرما: خطر شدید هیپوترمی و یخ‌زدگی تجهیزات!")
         } else if (isColdWindPrecipYellow) {
-            environmentalHazards.add("⚠️ $elevTag ترکیب مخاطره‌آمیز باد و رطوبت: لزوم استفاده از پوشش کامل ضدآب و ضدباد.")
+            addHazard(RiskLevel.CAUTION, "$elevTag ترکیب مخاطره‌آمیز باد و رطوبت: لزوم استفاده از پوشش کامل ضدآب و ضدباد.")
         }
 
-        if (uvRisk >= 60) {
-            environmentalHazards.add("⚠️ $elevTag تابش شدید فرابنفش فیلترنشده: افزایش ریسک برف‌کوری و سوختگی پوست.")
-            recommendationItems.add(RecommendationItem(3, "☀️ پروتکل محافظت فرابنفش (UVI بسیار زیاد): استفاده اجباری از عینک کوهنوردی Cat 3/4، کرم ضدآفتاب SPF 50+ و پوشش کامل پوست جهت جلوگیری از برف‌کوری و سوختگی ارتفاع."))
+        if (uvLevel == RiskLevel.DANGER) {
+            addHazard(RiskLevel.DANGER, "$elevTag تابش شدید فرابنفش فیلترنشده: افزایش ریسک برف‌کوری و سوختگی پوست.")
+            addRecommendation(3, RiskLevel.DANGER, "پروتکل محافظت فرابنفش (UVI بسیار زیاد): استفاده اجباری از عینک کوهنوردی Cat 3/4، کرم ضدآفتاب SPF 50+ و پوشش کامل پوست جهت جلوگیری از برف‌کوری و سوختگی ارتفاع.")
+        } else if (uvLevel == RiskLevel.CAUTION) {
+            addHazard(RiskLevel.CAUTION, "$elevTag تابش فرابنفش متوسط تا بالا: نیاز به محافظت پوست و چشم در ارتفاع.")
+            addRecommendation(4, RiskLevel.CAUTION, "پروتکل محافظت فرابنفش: عینک کوهنوردی، کرم ضدآفتاب و پوشش پوست در ساعات اوج تابش.")
         }
 
         // بارش و کد وضعیت
         val weatherDesc = getWeatherCodeDescriptionPersian(weatherCode)
         if (weatherCode in dangerousCodes) {
-            environmentalHazards.add("🚨 $elevTag بارش تهاجمی سنگین یا کولاک برف ($weatherDesc).")
-            recommendationItems.add(RecommendationItem(1, "🚨 پروتکل کولاک و طوفان ($weatherDesc): تخلیه هرچه سریع‌تر خط‌الرأس به سمت اولین جان‌پناه یا کمپ‌های کم‌ارتفاع."))
+            addHazard(RiskLevel.DANGER, "$elevTag بارش تهاجمی سنگین یا کولاک برف ($weatherDesc).")
+            addRecommendation(1, RiskLevel.DANGER, "پروتکل کولاک و طوفان ($weatherDesc): تخلیه هرچه سریع‌تر خط‌الرأس به سمت اولین جان‌پناه یا کمپ‌های کم‌ارتفاع.")
         } else if (weatherCode == 77) {
-            environmentalHazards.add("❄️ $elevTag بارش دانه‌های ریز برف (Snow grains) - کاهش شدید دید افقی!")
-            recommendationItems.add(RecommendationItem(3, "❄️ بارش دانه‌های ریز برف - استفاده از عینک طوفان و کاهش سرعت حرکت الزامی است."))
+            addHazard(RiskLevel.CAUTION, "$elevTag بارش دانه‌های ریز برف (Snow grains) - کاهش شدید دید افقی!")
+            addRecommendation(3, RiskLevel.CAUTION, "بارش دانه‌های ریز برف - استفاده از عینک طوفان و کاهش سرعت حرکت الزامی است.")
         } else if (weatherCode in cautionaryCodes) {
-            environmentalHazards.add("⚠️ $elevTag مه صعودی متراکم یا ریزش باران ($weatherDesc).")
+            addHazard(RiskLevel.CAUTION, "$elevTag مه صعودی متراکم یا ریزش باران ($weatherDesc).")
         }
 
         // چک‌لیست بقای فنی
-        recommendationItems.add(RecommendationItem(5, "🎒 چک‌لیست بقای فنی: همراه داشتن پتو نجات مایلار فلزی، کیسه بیواک اضطراری، هدلامپ پرنور با باتری رزرو مقاوم به سرما و سوت اعلام وضعیت اضطراری (SOS)."))
+        addRecommendation(5, RiskLevel.SAFE, "چک‌لیست بقای فنی: همراه داشتن پتو نجات مایلار فلزی، کیسه بیواک اضطراری، هدلامپ پرنور با باتری رزرو مقاوم به سرما و سوت اعلام وضعیت اضطراری (SOS).")
 
 
         // مبانی ارزیابی ریسک و سنسورهای جوی
-        val precipMm = current.precipitation ?: 0.0
         val snowLineOffset = when {
             wetBulbVal <= -1.0 -> 350.0
             wetBulbVal <= 0.5 -> 250.0
             else -> 150.0
         }
         val snowLineElevation = (freezingLevelHeight - snowLineOffset).coerceAtLeast(0.0)
-        val visText = if (visMeters >= 1000.0) "${String.format(java.util.Locale.US, "%.1f", visMeters / 1000.0)} کیلومتر" else "${visMeters.toInt()} متر"
+        val visText = formatVisibilityText(visibilityMeters)
         val baseElev = baseElevation ?: (altitude - 1500.0).coerceAtLeast(1000.0)
         val lapseTempDrop = 0.0065 * (altitude - baseElev)
 
@@ -1886,55 +2175,56 @@ object MountaineeringHelper {
         val hSign = if (humidexVal < 0) "-" else ""
 
         riskAssessmentBasics.add("باد تراز صعود: جریانات فشرده با سرعت ${PersianDateHelper.formatToPersianDigits(windSpeed80m.toInt())} ک.م/س (تندبادهای لحظه‌ای: ${PersianDateHelper.formatToPersianDigits(gustNow.toInt())} ک.م/س).")
-        riskAssessmentBasics.add("حس حرارتی سوزباد (Wind Chill): حس سرمایی بدن حدود \u200E$appTempSign$appTempAbs°C است.")
+        val apparentLabel = if (safeTempC <= 10.0) "حس حرارتی سوزباد (Wind Chill)" else "دمای محسوس (Apparent Temperature)"
+        riskAssessmentBasics.add("$apparentLabel: حس دمایی بدن حدود \u200E$appTempSign$appTempAbs°C است.")
         riskAssessmentBasics.add("افت حرارتی ارتفاع (Lapse Rate): کاهش \u200E$lapseDropSign$lapseDropAbs°C دما در صعود از تراز پایه (${PersianDateHelper.formatToPersianDigits(baseElev.toInt())}م) به تراز صعود (${PersianDateHelper.formatToPersianDigits(altitude)}م).")
         val oxRatioInt = oxygenRatio.toInt()
         val oxStatusLabel = when {
-            oxRatioInt < 58 || altitude >= 4500 -> "🚨 زون مرگ و خطر حیاتی HAPE/HACE"
-            oxRatioInt < 68 || altitude >= 3500 -> "⚠️ ارتفاع بالا و ریسک شدید AMS"
-            oxRatioInt < 76 || altitude >= 2500 -> "⚠️ ارتفاع متوسط و ریسک AMS خفیف"
-            else -> "✅ تراز اکسیژن نرمال و ایمن"
+            highAltitudeZoneDanger -> "ارتفاع بسیار بالا و خطر جدی HAPE/HACE"
+            altitude >= 3500 -> "ارتفاع بالا و ریسک شدید AMS"
+            highAltitudeZoneCaution || altitude >= 2500 -> "ارتفاع متوسط و ریسک AMS خفیف"
+            else -> "تراز اکسیژن نرمال و ایمن"
         }
         val oxRatioStr = PersianDateHelper.formatToPersianDigits(oxRatioInt)
         riskAssessmentBasics.add("اکسیژن موثر اتمسفر: غلظت نسبی اکسیژن حدود $oxRatioStr٪ جو مرجع تراز دریا است ($oxStatusLabel).")
 
-        val isaRatio = (1.0 - 0.0000225577 * altitude).coerceAtLeast(0.1)
-        val derivedQnh = (surfacePressure / isaRatio.pow(5.25588)).coerceIn(850.0, 1080.0)
-        val qnhStr = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", derivedQnh))
-
-        riskAssessmentBasics.add("فرمول هایپسومتریک هوانوردی ICAO/WMO: محاسبه دقیق فشار/ارتفاع با لایه حرارتی T_mean و نمای نمایی ۵.۲۵۵۸۸ جهت حذف خطای ۵۰ متری ارتفاعات بالای ۳۰۰۰m.")
-        riskAssessmentBasics.add("کالیبراسیون پویای سنسور (Auto-QNH): همگام‌سازی لحظه‌ای مرجع سطح دریا (QNH=$qnhStr hPa) با MSLP داده‌های Open-Meteo جهت تفکیک افت فشار ناگهانی طوفان از تغییر ارتفاع.")
-        riskAssessmentBasics.add("پرتو فرابنفش خورشید (UV Index): شاخص تابش ${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", rawUv))} UVI (تعدیل‌شده برای ارتفاع ${PersianDateHelper.formatToPersianDigits(altitude)}م و بازتاب برف).")
+        if (isNightCurrent) {
+            riskAssessmentBasics.add("پرتو فرابنفش خورشید (UV Index): شب — بدون تابش خورشیدی مؤثر در تراز ${PersianDateHelper.formatToPersianDigits(altitude)}م.")
+        } else {
+            riskAssessmentBasics.add("پرتو فرابنفش خورشید (UV Index): شاخص تابش ${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", rawUv))} UVI (تعدیل‌شده برای ارتفاع ${PersianDateHelper.formatToPersianDigits(altitude)}م و بازتاب برف).")
+        }
         riskAssessmentBasics.add("شاخص خط انجماد (Freezing Level): مرز صفر درجه حرارت در ارتفاع ${PersianDateHelper.formatToPersianDigits(freezingLevelHeight.toInt())} متر از سطح دریا است.")
         riskAssessmentBasics.add("مرز ارتفاعی برف (Snow Line): تراز شروع بارش و انباشت برف حدود ${PersianDateHelper.formatToPersianDigits(snowLineElevation.toInt())} متر از سطح دریا است.")
         riskAssessmentBasics.add("انرژی ناپایداری صاعقه (CAPE): بیشینه پتانسیل همرفتی اتمسفر ${PersianDateHelper.formatToPersianDigits(maxCapeFuture.toInt())} ژول بر کیلوگرم.")
         riskAssessmentBasics.add("سنسور فشار بارومتریک: فشار سطح ${PersianDateHelper.formatToPersianDigits(surfacePressure.toInt())} هکتوپاسکال با روند تغییرات ۳ ساعته \u200E$pDropSign$pDropAbs هکتوپاسکال.")
-        riskAssessmentBasics.add("عمق دید افقی (Visibility): حدود ${PersianDateHelper.formatToPersianDigits(visText)} (پوشش ابر اتمسفر ${PersianDateHelper.formatToPersianDigits((current.cloudCover ?: 0.0).toInt())}٪).")
-        
-        val dewPointVal = current.dewPoint2m ?: current.temperature2m
-        val spreadVal = current.temperature2m - dewPointVal
+        val cloudText = cloudTotalRaw?.let {
+            "${PersianDateHelper.formatToPersianDigits(it.toInt())}٪"
+        } ?: "نامشخص"
+        riskAssessmentBasics.add("عمق دید افقی (Visibility): $visText (پوشش ابر اتمسفر $cloudText).")
+
+        val spreadVal = safeTempC - safeDewPointC
         val spreadText = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", spreadVal))
         val spreadNote = if (spreadVal < 2.0) " (اشباع کامل و خطر مه غلیظ)" else if (spreadVal < 4.0) " (احتمال تشکیل مه)" else ""
         riskAssessmentBasics.add("شاخص اشباع مه (Spread): اختلاف دمایی محیط و نقطه شبنم $spreadText°C است$spreadNote.")
-        
+
         riskAssessmentBasics.add("دمای مرطوب (Wet Bulb): حدود \u200E$wbSign$wbAbs°C (مرز انجماد تبخیری و سنجش ظرفیت خنک‌سازی).")
-        if (current.temperature2m >= 15.0) {
+        if (safeTempC >= 15.0) {
             riskAssessmentBasics.add("شاخص گرما (Humidex): حدود \u200E$hSign$hAbs°C (استرس حرارتی گرمایی).")
         }
 
         if (frostbiteMinutesVal != null) {
             val fbMStr = PersianDateHelper.formatToPersianDigits(frostbiteMinutesVal)
             riskAssessmentBasics.add("زمان تا یخ‌زدگی بافت پوست: حدود $fbMStr دقیقه در معرض سوزباد مستقیم!")
-            // فقط وقتی هشدار شدید قبلی (🚨) صادر نشده؛ وگرنه ردیف تکراری در UI میسازد
+            // فقط وقتی هشدار شدید قبلی () صادر نشده؛ وگرنه ردیف تکراری در UI میسازد
             if (frostbiteRisk <= 60 && apparentTemp >= -15.0) {
-                environmentalHazards.add("🥶 $elevTag هشدار سرمازدگی آنی: زمان تخریب بافت پوست تحت باد سرد حدود $fbMStr دقیقه است!")
+                addHazard(RiskLevel.CAUTION, "$elevTag هشدار سرمازدگی آنی: زمان تخریب بافت پوست تحت باد سرد حدود $fbMStr دقیقه است!")
             }
         } else {
             riskAssessmentBasics.add("زمان تا یخ‌زدگی پوست: ریسک ناچیز سرمازدگی سریع تحت شرایط جوی جاری.")
         }
 
         if (finalEsc.action == "DESCEND_IMMEDIATELY" || finalEsc.action == "HOLD_POSITION") {
-            environmentalHazards.add("🚨 $elevTag پروتکل فرار اضطراری: ${finalEsc.reason}")
+            addHazard(RiskLevel.DANGER, "$elevTag پروتکل فرار اضطراری: ${finalEsc.reason}")
         } else if (finalEsc.action == "CAUTION") {
             riskAssessmentBasics.add("استراتژی فرار (Storm Escape): صعود مشروط با رعایت کامل الزامات ایمنی.")
         } else {
@@ -1942,16 +2232,22 @@ object MountaineeringHelper {
         }
 
         // استخراج و اولویت‌بندی آبشاری اقدامات نجات‌بخش (Prioritized Life-Saving Action Cascade)
-        val climbingRecommendations = recommendationItems
+        // سطوح شدت هم‌طول لیست نهایی حفظ می‌شوند (جای distinct روی متن خام).
+        val climbingRecommendationItems = recommendationItems
             .sortedBy { it.priority }
-            .map { it.text }
-            .distinct()
+            .distinctBy { it.text }
+        val climbingRecommendations = climbingRecommendationItems.map { it.text }
+        val climbingRecommendationLevels = climbingRecommendationItems.map { it.level }
 
         if (environmentalHazards.isEmpty()) {
-            environmentalHazards.add("✅ $elevTag عدم شناسایی ریسک‌های محیطی حاد و بحران‌های جوی در تراز صعود (پایداری کامل جوی و دید افقی مناسب)")
+            addHazard(RiskLevel.SAFE, "$elevTag عدم شناسایی ریسک‌های محیطی حاد و بحران‌های جوی در تراز صعود (پایداری نسبی جوی)")
         }
 
-        val alertReasons = if (environmentalHazards.isNotEmpty()) environmentalHazards else listOf("شرایط کاملاً پایدار و دید افقی نامحدود")
+        val alertReasons = if (environmentalHazards.isNotEmpty()) {
+            environmentalHazards
+        } else {
+            listOf("شرایط پایدار جوی در تراز انتخابی بدون هشدار فعال")
+        }
 
         // ======== تعیین عنوان، توضیحات و رنگ ========
         val title = when (finalStatus) {
@@ -1961,16 +2257,15 @@ object MountaineeringHelper {
         }
 
         val description = when (finalStatus) {
-            SafetyStatus.RED -> "شرایط اقلیمی قله به شدت ناپایدار و فراتر از آستانه تحمل بدن انسان تشخیص داده شده است. حضور در ارتفاعات بالای گرده‌ها با ریسک‌های غیرقابل مدیریت همراه بوده و فاقد هرگونه ضریب ایمنی است. از حرکت به سمت قله قاطعانه اجتناب کنید."
-            SafetyStatus.YELLOW -> "جبهه هوای ارتفاعات تحت توده مه‌آلود یا باد خنک سنگین قرار دارد. انجام صعود فقط در صورت داشتن سرپرست مجرب، پوشش گورتکس، تجهیزات مسیریابی فعال و آمادگی بدنی لازم مجاز است و در غیر این صورت بازگشت توصیه می‌شود."
-            SafetyStatus.GREEN -> "سرعت جریانات هوایی در دامنه و خط‌الراس ملایم است. ثبات چگالی اکسیژن اتمسفر، تابش بهینه خورشیدی و عدم تمرکز ابرهای بارشی صعودی، پنجره صعود همواری را فراهم آورده است."
+            SafetyStatus.RED -> "شرایط اقلیمی تراز انتخابی به شدت ناپایدار و فراتر از آستانه تحمل بدن انسان تشخیص داده شده است. حضور در این تراز با ریسک‌های غیرقابل مدیریت همراه بوده و فاقد ضریب ایمنی کافی است. از حرکت به سمت قله قاطعانه اجتناب کنید."
+            SafetyStatus.YELLOW -> "شرایط جوی تراز انتخابی نیازمند احتیاط و تجهیزات ایمنی است. انجام صعود فقط با پوشش مناسب، تجهیزات مسیریابی فعال و پایش مستمر شرایط مجاز است؛ در غیر این صورت بازگشت توصیه می‌شود."
+            SafetyStatus.GREEN -> "شاخص‌های جوی پایش‌شده در تراز انتخابی در محدوده ایمن قرار دارند و هشدار فعالی شناسایی نشده است. پایش مستمر شرایط و رعایت زمان بازگشت همچنان الزامی است."
         }
 
         val riskCategory = when {
-            finalRiskScore >= 80 -> "خطر مرگبار / صعود فوق‌بحرانی"
-            finalRiskScore >= 65 -> "ریسک بسیار بالا / ممنوعیت شدید"
-            finalRiskScore >= 50 -> "ریسک متوسط به بالا / هشدارهای جدی"
-            finalRiskScore >= 35 -> "ریسک کم به متوسط / نیازمند مراقبت"
+            finalStatus == SafetyStatus.RED && finalRiskScore >= 80 -> "خطر مرگبار / صعود فوق‌بحرانی"
+            finalStatus == SafetyStatus.RED -> "ریسک بسیار بالا / ممنوعیت شدید"
+            finalStatus == SafetyStatus.YELLOW -> "ریسک کم به متوسط / نیازمند مراقبت"
             else -> "حداقل ریسک / محیط بسیار مساعد صعود"
         }
 
@@ -1985,22 +2280,11 @@ object MountaineeringHelper {
             maxIndividualRisk = maxIndividualRisk,
             latitude = latitude,
             longitude = longitude,
-            peakElevation = summitElevation
+            peakElevation = summitElevation,
+            units = units
         )
 
-        val isNativeHighRes = isMinutely15NativeHighResolution(latitude, longitude)
-        val envConfPercent = if (minutely15 != null && minutely15.time.isNotEmpty()) {
-            if (isNativeHighRes) 96 else 92
-        } else 90
-        val envConfLabel = if (minutely15 != null && minutely15.time.isNotEmpty()) {
-            if (isNativeHighRes) {
-                "۹۶٪ (پایش مستقیم رادار ۱۵ دقیقه‌ای، ECMWF و مدل زمینی)"
-            } else {
-                "۹۲٪ (درون‌یابی مدل ساعتی ECMWF/ICON و ترازسنجی چندگانه)"
-            }
-        } else {
-            "۹۰٪ (مدلسازی دینامیک ECMWF/ICON و ترازسنجی چندگانه)"
-        }
+        val envConfidence = resolveEnvironmentalConfidence(minutely15, latitude, longitude)
 
         return SafetyReport(
             status = finalStatus,
@@ -2008,11 +2292,13 @@ object MountaineeringHelper {
             description = description,
             riskScore = finalRiskScore,
             riskCategory = riskCategory,
-            environmentalHazards = environmentalHazards,
+            environmentalHazards = environmentalHazards.toList(),
+            environmentalHazardLevels = environmentalHazardLevels.toList(),
             riskAssessmentBasics = riskAssessmentBasics,
-            climbingRecommendations = climbingRecommendations.distinct(),
+            climbingRecommendations = climbingRecommendations,
+            climbingRecommendationLevels = climbingRecommendationLevels,
             alertReasons = alertReasons,
-            // ✅ فیلدهای جدید
+            // فیلدهای جدید
             lightningRisk = lightningRisk,
             avalancheRisk = avalancheRisk,
             whiteoutRisk = whiteoutRisk,
@@ -2021,7 +2307,8 @@ object MountaineeringHelper {
             uvRisk = uvRisk,
             windSpeedKmH = windSpeed80m,
             uvIndexValue = rawUv,
-            visibilityMeters = current.visibility ?: 10000.0,
+            isNight = isNightCurrent,
+            visibilityMeters = resolvedVisibility ?: -1.0,
             windChillC = windChillVal,
             capeJKg = currentHourCape,
             minutelyLightningTrend = minutelyRisk.lightningTrend,
@@ -2045,8 +2332,8 @@ object MountaineeringHelper {
             escapePrimaryScenario = finalEsc.primaryScenario,
             escapeScenarioTitle = finalEsc.scenarioTitle,
             escapeTacticalSteps = finalEsc.tacticalSteps,
-            environmentalConfidencePercent = envConfPercent,
-            environmentalConfidenceLabel = envConfLabel
+            environmentalConfidencePercent = envConfidence.percent,
+            environmentalConfidenceLabel = envConfidence.label
         )
     }
 
@@ -2099,32 +2386,32 @@ object MountaineeringHelper {
         maxIndividualRisk: Int = 0,
         latitude: Double? = null,
         longitude: Double? = null,
-        peakElevation: Double? = null
+        peakElevation: Double? = null,
+        units: WeatherUnits? = null
     ): SafetyReportMinutelyRisk {
+        val precipUnit = units?.precipitation ?: "mm"
+        val windUnit = units?.windSpeed10m ?: "km/h"
+        val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+        val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
         val times = minutely15?.time
         if (!times.isNullOrEmpty()) {
-            // Find closest index in minutely15 to currentTime
-            var idx = times.indexOf(currentTime)
-            if (idx == -1) {
-                val matchingIndex = times.indexOfLast { it <= currentTime }
-                idx = if (matchingIndex != -1) matchingIndex else 0
-            }
-            val activeIdx = idx.coerceIn(0, (times.size - 1).coerceAtLeast(0))
+            val activeIdx = findActiveMinutelyIndex(minutely15, currentTime)
+                .coerceIn(0, (times.size - 1).coerceAtLeast(0))
             
             // 1. Slope-Preserving Convective Interpolation for Precipitation & Probability
-            val precNow = minutely15.precipitation?.getOrNull(activeIdx) ?: 0.0
-            val precNext = minutely15.precipitation?.getOrNull(activeIdx + 1) ?: precNow
-            val precNext2 = minutely15.precipitation?.getOrNull(activeIdx + 2) ?: precNext
+            val precNow = normalizePrecipitation(minutely15.precipitation?.getOrNull(activeIdx), precipUnit)
+            val precNext = normalizePrecipitation(minutely15.precipitation?.getOrNull(activeIdx + 1), precipUnit)
+                .takeIf { minutely15.precipitation?.getOrNull(activeIdx + 1) != null } ?: precNow
             val interpPrec = slopePreservingInterpolate(precNow, precNow, precNext, 0.5, isConvective = true)
             val maxPrec = max(max(precNow, precNext), interpPrec)
             val peakPrecipHourlyRate = maxPrec * 4.0
             
-            val probNow = hourly?.precipitationProbability?.getOrNull(activeIdx / 4) // Approximate from hourly
+            val probNow = hourly?.precipitationProbability?.getOrNull((activeIdx / 4).coerceIn(0, (hourly.precipitationProbability?.size ?: 1) - 1)) // Approximate from hourly
             val probStr = if (probNow != null && probNow > 0) " (احتمال ${PersianDateHelper.formatToPersianDigits(probNow)}٪)" else ""
 
             val precipIntensity = when {
-                maxPrec >= 1.0 || peakPrecipHourlyRate >= 4.0 -> "شدید (رگبار لحظه‌ای)$probStr"
-                maxPrec >= 0.25 || peakPrecipHourlyRate >= 1.0 -> "متوسط$probStr"
+                peakPrecipHourlyRate >= 5.0 -> "شدید (رگبار لحظه‌ای)$probStr"
+                peakPrecipHourlyRate >= 1.0 -> "متوسط$probStr"
                 maxPrec > 0.0 -> "ضعیف$probStr"
                 probNow != null && probNow >= 30 -> "بدون بارش فعال$probStr"
                 else -> "بدون بارش"
@@ -2193,19 +2480,21 @@ object MountaineeringHelper {
 
             // 4. Instantaneous Peak Wind Gusts (Dynamic gust multiplier based on CAPE convective turbulence)
             val gustFactor = if (capeNow > 500.0) 1.8 else if (capeNow > 200.0) 1.6 else 1.35
+            val windNowRaw = normalizeWindSpeed(minutely15.windSpeed10m?.getOrNull(activeIdx), windUnit)
+            val windNextRaw = minutely15.windSpeed10m?.getOrNull(activeIdx + 1)
+                ?.let { normalizeWindSpeed(it, windUnit) } ?: windNowRaw
             val gustNowRaw = minutely15.windGusts10m?.getOrNull(activeIdx)
-                ?: ((minutely15.windSpeed10m?.getOrNull(activeIdx) ?: 0.0) * gustFactor)
+                ?.let { normalizeWindSpeed(it, gustUnit) }
+                ?: (windNowRaw * gustFactor)
             val gustNextRaw = minutely15.windGusts10m?.getOrNull(activeIdx + 1)
-                ?: ((minutely15.windSpeed10m?.getOrNull(activeIdx + 1) ?: gustNowRaw) * gustFactor)
-            // تصحیح ارتفاع تندباد به تراز انتخابی کاربر: دادهی minutely15 در تراز
-            // دریافت مدل (= قله) تولید شده است؛ اگر تراز فعلی متفاوت است، با همان
-            // قانون توان MSL انتقال مییابد. بدون peakElevation (مرجع = تراز فعلی)
-            // تغییری لازم نیست.
+                ?.let { normalizeWindSpeed(it, gustUnit) }
+                ?: (windNextRaw * gustFactor)
+            // تصحیح ارتفاع تندباد به تراز انتخابی کاربر با همان قانون لایه نسبی
             val gustNow = if (peakElevation != null && peakElevation > 0.0 && peakElevation != altitude.toDouble()) {
-                adjustWindWithAltitude(gustNowRaw, peakElevation, altitude.toDouble())
+                adjustWindForAltitudeLayer(gustNowRaw, peakElevation, altitude.toDouble(), 10.0)
             } else gustNowRaw
             val gustNext = if (peakElevation != null && peakElevation > 0.0 && peakElevation != altitude.toDouble()) {
-                adjustWindWithAltitude(gustNextRaw, peakElevation, altitude.toDouble())
+                adjustWindForAltitudeLayer(gustNextRaw, peakElevation, altitude.toDouble(), 10.0)
             } else gustNextRaw
             val peakWindGust = max(gustNow, gustNext)
             
@@ -2217,77 +2506,45 @@ object MountaineeringHelper {
                 "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س (ملایم)"
             }
             
-            // 5. Peak-Sensitive Instantaneous Risk Level Evaluation across upcoming 4 slots (1 hour)
-            // توجه: lightning_potential در Open-Meteo بر حسب J/kg است؛ آستانه‌های جزیی (>0.02..>0.7)
-            // فقط برای شاخه سنتزشده با مقیاس ۰..۱ معتبرند. برای داده صریح API از آستانه‌های J/kg استفاده می‌شود.
+            // 5. Peak-Sensitive Instantaneous Risk Level Evaluation (central RiskPolicy)
+            // lightning_potential in Open-Meteo is J/kg; synthetic LP uses 0..1 only when missing.
             val maxCapeFuture = minutely15.cape?.drop(activeIdx)?.take(4)?.filterNotNull()?.maxOrNull() ?: capeNow
             val maxWcFuture = minutely15.weatherCode?.drop(activeIdx)?.take(4)?.filterNotNull()?.maxOrNull() ?: wCodeNow
-            val maxLpFuture: Double = if (hasExplicitLp) {
-                // مقیاس J/kg (استاندارد Open-Meteo): ۱۰ J/kg شروع فعالیت رعدوبرق، ~۵۰ قابل توجه، ~۱۵۰ شدید
-                val lpMax = minutely15.lightningPotential?.drop(activeIdx)?.take(4)?.filterNotNull()?.maxOrNull() ?: (lpNow ?: 0.0)
-                when {
-                    lpMax >= 150.0 -> 0.80
-                    lpMax >= 50.0 -> 0.50
-                    lpMax >= 10.0 -> 0.25
-                    lpMax > 0.0 -> 0.05
-                    else -> 0.0
-                }
-            } else {
-                when {
-                    maxWcFuture in listOf(95, 96, 99) -> 0.80
-                    maxCapeFuture > 1000.0 -> 0.65
-                    maxCapeFuture > 500.0 -> 0.38
-                    maxCapeFuture > 200.0 && maxPrec > 0.0 -> 0.18
-                    maxCapeFuture > 80.0 && maxPrec > 0.0 -> 0.06
-                    else -> lpNow ?: 0.0
-                }
-            }
             val maxProbVal = probNow ?: 0
+            val lpMaxJkg: Double? = if (hasExplicitLp) {
+                minutely15.lightningPotential?.drop(activeIdx)?.take(4)?.filterNotNull()?.maxOrNull()
+                    ?: lpNow
+            } else null
 
-            val rawRiskLevel = when {
-                altitude >= 4000 -> {
-                    when {
-                        maxCapeFuture > 300.0 || maxLpFuture > 0.2 || maxPrec >= 0.5 || peakWindGust >= 55.0 || maxProbVal >= 80 -> "بسیار بالا"
-                        maxCapeFuture > 100.0 || maxLpFuture > 0.08 || maxPrec >= 0.2 || peakWindGust >= 40.0 || maxProbVal >= 50 -> "بالا"
-                        maxCapeFuture > 30.0 || maxLpFuture > 0.02 || maxPrec > 0.0 || peakWindGust >= 25.0 || maxProbVal >= 30 -> "متوسط"
-                        else -> "عادی"
-                    }
-                }
-                altitude >= 3000 -> {
-                    when {
-                        maxCapeFuture > 600.0 || maxLpFuture > 0.4 || maxPrec >= 1.0 || peakWindGust >= 65.0 || maxProbVal >= 85 -> "بسیار بالا"
-                        maxCapeFuture > 250.0 || maxLpFuture > 0.18 || maxPrec >= 0.3 || peakWindGust >= 45.0 || maxProbVal >= 60 -> "بالا"
-                        maxCapeFuture > 50.0 || maxLpFuture > 0.05 || maxPrec > 0.0 || peakWindGust >= 30.0 || maxProbVal >= 35 -> "متوسط"
-                        else -> "عادی"
-                    }
-                }
-                else -> {
-                    when {
-                        maxCapeFuture > 1000.0 || maxLpFuture > 0.7 || maxPrec >= 2.0 || peakWindGust >= 75.0 || maxProbVal >= 90 -> "بسیار بالا"
-                        maxCapeFuture > 400.0 || maxLpFuture > 0.3 || maxPrec >= 0.5 || peakWindGust >= 55.0 || maxProbVal >= 70 -> "بالا"
-                        maxCapeFuture > 100.0 || maxLpFuture > 0.1 || maxPrec > 0.0 || peakWindGust >= 35.0 || maxProbVal >= 40 -> "متوسط"
-                        else -> "عادی"
-                    }
-                }
-            }
+            val minutelyPrecipLevel = RiskPolicy.precipitation(
+                probabilityPct = probNow,
+                amountMm = peakPrecipHourlyRate,
+                period = RiskPolicy.Period.HOURLY
+            )
+            val minutelyGustLevel = RiskPolicy.windGust(peakWindGust, altitude)
+            val minutelyCapeLevel = RiskPolicy.cape(maxCapeFuture)
+            val minutelyThunderLevel = RiskPolicy.thunder(maxWcFuture)
+            val minutelyLightningLevel = lpMaxJkg?.let { RiskPolicy.lightningPotential(it) } ?: RiskLevel.SAFE
+            val rawLevel = RiskAggregation.worstOf(
+                minutelyPrecipLevel,
+                minutelyGustLevel,
+                minutelyCapeLevel,
+                minutelyThunderLevel,
+                minutelyLightningLevel
+            ) ?: RiskLevel.SAFE
 
             val riskLevel = when {
-                overallStatus == SafetyStatus.RED || maxIndividualRisk >= 80 -> "بسیار بالا"
-                overallStatus == SafetyStatus.YELLOW && rawRiskLevel == "عادی" -> if (maxIndividualRisk >= 50) "بالا" else "متوسط"
-                else -> rawRiskLevel
+                overallStatus == SafetyStatus.RED || maxIndividualRisk >= 80 || rawLevel == RiskLevel.DANGER -> "بسیار بالا"
+                overallStatus == SafetyStatus.YELLOW && maxIndividualRisk >= 50 -> "بالا"
+                rawLevel == RiskLevel.CAUTION || overallStatus == SafetyStatus.YELLOW -> "متوسط"
+                else -> "عادی"
             }
             
-            // 6. Confidence Index — فقط بر اساس «منبع داده»، نه یک منحنی ساختگی وابسته به
-            // ایندکس اسلات. مناطق رادار مستقیم: ۹۰٪؛ درون‌یابی ساعتی: ۸۰٪ (طبق §7 اسکیل:
-            // خارج از پوشش رادار، داده ۱۵دقیقهای فقط درون‌یابی است و اعتماد واقعی کمتر است).
+            // 6. Confidence Index — فقط بر اساس «منبع داده» با سیاست یکسان در کل برنامه.
             val isNativeHighRes = isMinutely15NativeHighResolution(latitude, longitude)
-            val confidencePct = if (isNativeHighRes) 90 else 80
-            val pConf = PersianDateHelper.formatToPersianDigits(confidencePct)
-            val confLabel = if (isNativeHighRes) {
-                "$pConf٪ (پایش مستقیم رادار و ماهواره High-Res)"
-            } else {
-                "$pConf٪ (درون‌یابی مدل ساعتی Open-Meteo)"
-            }
+            val confidence = resolveMinutelyConfidence(latitude, longitude, hasMinutelyData = true)
+            val confidencePct = confidence.percent
+            val confLabel = confidence.label
             val interpMethodStr = if (isNativeHighRes) {
                 "رادار مستقیم + Spline حفظ شیب"
             } else {
@@ -2295,14 +2552,14 @@ object MountaineeringHelper {
             }
             
             val probWarningStr = if (maxProbVal >= 50) " (احتمال بارش نزدیک: ${PersianDateHelper.formatToPersianDigits(maxProbVal)}٪)" else ""
-            val altitudeWarning = if (altitude >= 3000 && (maxCapeFuture > 50.0 || maxLpFuture > 0.05 || maxPrec > 0.0 || peakWindGust >= 40.0 || maxProbVal >= 50)) {
-                "⚠️ هشدار تراز ارتفاعی (${PersianDateHelper.formatToPersianDigits(altitude)} متر)$probWarningStr: به دلیل صعود بالاتر از مرز درختان و افزایش پتانسیل تندبادهای لحظه‌ای و صاعقه، آستانه خطر سیستم مانیتورینگ بر اساس احتمال بارش ۱۵ دقیقه‌ای و پیک‌های لحظه‌ای محاسبه شد."
+            val altitudeWarning = if (altitude >= 3000 && (rawLevel != RiskLevel.SAFE || maxPrec > 0.0 || maxProbVal >= 40)) {
+                "هشدار تراز ارتفاعی (${PersianDateHelper.formatToPersianDigits(altitude)} متر)$probWarningStr: به دلیل صعود بالاتر از مرز درختان و افزایش پتانسیل تندبادهای لحظه‌ای و صاعقه، آستانه خطر سیستم مانیتورینگ بر اساس احتمال بارش ۱۵ دقیقه‌ای و پیک‌های لحظه‌ای محاسبه شد."
             } else {
                 null
             }
 
             val interpolationWarning = if (!isNativeHighRes) {
-                "ℹ️ توجه: داده‌های ۱۵ دقیقه‌ای برای این منطقه به دلیل عدم پوشش مستقیم رادار محلی، به صورت درون‌یابی‌شده (Interpolated) از مدل‌های جهانی Open-Meteo تولید شده‌اند."
+                "توجه: داده‌های ۱۵ دقیقه‌ای برای این منطقه به دلیل عدم پوشش مستقیم رادار محلی، به صورت درون‌یابی‌شده (Interpolated) از مدل‌های جهانی Open-Meteo تولید شده‌اند."
             } else null
 
             val warning = when {
@@ -2329,84 +2586,103 @@ object MountaineeringHelper {
             )
         } else {
             // Fallback to Slope-Preserving Hourly Interpolation
-            if (hourly != null && hourlyIndex != -1) {
-                val precNow = hourly.precipitation?.getOrNull(hourlyIndex) ?: 0.0
-                val precNext = hourly.precipitation?.getOrNull(hourlyIndex + 1) ?: precNow
-                val precPrev = hourly.precipitation?.getOrNull((hourlyIndex - 1).coerceAtLeast(0)) ?: precNow
-                
-                val interpolatedPrec15 = slopePreservingInterpolate(precPrev, precNow, precNext, 0.25, isConvective = true)
-                val maxPrec = max(precNow, interpolatedPrec15)
-                
+            val hasUsableHourly = hourly != null && hourlyIndex in 0 until hourly.time.size
+            if (hourly != null && hasUsableHourly) {
+                val tempUnit = units?.temperature2m ?: "°C"
+                val precNow = normalizePrecipitation(hourly.precipitation?.getOrNull(hourlyIndex), precipUnit)
+                val nextIdx = (hourlyIndex + 1).takeIf { it < hourly.time.size }
+                val precNext = nextIdx?.let { normalizePrecipitation(hourly.precipitation?.getOrNull(it), precipUnit) } ?: precNow
+                val maxPrecipHourlyRate = maxOf(precNow, precNext)
+
                 val precipIntensity = when {
-                    maxPrec >= 4.0 -> "شدید (برون‌یابی ساعتی)"
-                    maxPrec >= 1.0 -> "متوسط"
-                    maxPrec > 0.0 -> "ضعیف"
+                    maxPrecipHourlyRate >= 5.0 -> "شدید (برون‌یابی ساعتی)"
+                    maxPrecipHourlyRate >= 1.0 -> "متوسط"
+                    maxPrecipHourlyRate > 0.0 -> "ضعیف"
                     else -> "بدون بارش"
                 }
-                
-                val capeNow = hourly.cape?.getOrNull(hourlyIndex) ?: 0.0
-                val capeNext = hourly.cape?.getOrNull(hourlyIndex + 1) ?: capeNow
-                val capePrev = hourly.cape?.getOrNull((hourlyIndex - 1).coerceAtLeast(0)) ?: capeNow
+
+                val capeNow = sanitizeCape(hourly.cape?.getOrNull(hourlyIndex))
+                val capeNext = sanitizeCape(nextIdx?.let { hourly.cape?.getOrNull(it) } ?: capeNow)
+                val capePrev = sanitizeCape(hourly.cape?.getOrNull((hourlyIndex - 1).coerceAtLeast(0)))
                 val interpCape15 = slopePreservingInterpolate(capePrev, capeNow, capeNext, 0.25, isConvective = true)
-                val peakCape = max(capeNow, interpCape15)
-                
+                val peakCape = max(max(capeNow, capeNext), interpCape15)
+
                 val capeTrend = when {
                     capeNext - capeNow > 100.0 -> "افزایش ناگهانی (شیب تند)"
                     capeNext - capeNow > 20.0 -> "روند افزایشی ساعتی"
                     capeNext - capeNow < -20.0 -> "روند کاهشی ساعتی"
                     else -> "پایدار ساعتی"
                 }
-                
-                val windNow = hourly.windSpeed80m?.getOrNull(hourlyIndex) ?: hourly.windSpeed10m?.getOrNull(hourlyIndex) ?: 0.0
-                val gustNow = hourly.windGusts10m?.getOrNull(hourlyIndex) ?: (windNow * 1.4)
-                val peakWindGust = gustNow
-                
-                val instantaneousWindLabel = if (peakWindGust >= 35.0) {
+
+                val sourceElevationM = peakElevation?.takeIf { it.isFinite() && it > 0.0 } ?: altitude.toDouble()
+                fun hourlyTargetTemp(idx: Int): Double {
+                    val raw = normalizeTemperature(hourly.temperature2m?.getOrNull(idx), tempUnit)
+                    return raw + (sourceElevationM - altitude.toDouble()) * 0.0065
+                }
+                fun hourlyTargetWind(idx: Int): Double {
+                    val w80 = hourly.windSpeed80m?.getOrNull(idx)?.let { normalizeWindSpeed(it, wind80Unit) }
+                    if (w80 != null) return adjustWindForAltitudeLayer(w80, sourceElevationM, altitude.toDouble(), 80.0)
+                    val w10 = hourly.windSpeed10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, windUnit) } ?: 0.0
+                    return adjustWindForAltitudeLayer(w10, sourceElevationM, altitude.toDouble(), 10.0)
+                }
+                fun hourlyTargetGust(idx: Int): Double {
+                    val gust = hourly.windGusts10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, gustUnit) }
+                    if (gust != null) return adjustWindForAltitudeLayer(gust, sourceElevationM, altitude.toDouble(), 10.0)
+                    val cape = sanitizeCape(hourly.cape?.getOrNull(idx))
+                    return hourlyTargetWind(idx) * calculateDynamicGustFactor(cape)
+                }
+                val peakWind = maxOf(hourlyTargetWind(hourlyIndex), nextIdx?.let { hourlyTargetWind(it) } ?: 0.0)
+                val peakWindGust = maxOf(hourlyTargetGust(hourlyIndex), nextIdx?.let { hourlyTargetGust(it) } ?: 0.0)
+
+                val instantaneousWindLabel = if (RiskPolicy.windGust(peakWindGust, altitude) != RiskLevel.SAFE) {
                     "تندباد ساعتی: ${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
                 } else {
                     "پایدار (${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س)"
                 }
-                
-                val rawRiskLevel = when {
-                    altitude >= 4000 -> {
-                        when {
-                            peakCape > 300.0 || maxPrec >= 1.0 || peakWindGust >= 50.0 -> "بسیار بالا"
-                            peakCape > 100.0 || maxPrec >= 0.3 || peakWindGust >= 35.0 -> "بالا"
-                            peakCape > 30.0 || maxPrec > 0.0 || peakWindGust >= 20.0 -> "متوسط"
-                            else -> "عادی"
-                        }
-                    }
-                    altitude >= 3000 -> {
-                        when {
-                            peakCape > 600.0 || maxPrec >= 2.0 || peakWindGust >= 60.0 -> "بسیار بالا"
-                            peakCape > 250.0 || maxPrec >= 0.5 || peakWindGust >= 40.0 -> "بالا"
-                            peakCape > 50.0 || maxPrec > 0.0 || peakWindGust >= 25.0 -> "متوسط"
-                            else -> "عادی"
-                        }
-                    }
-                    else -> {
-                        when {
-                            peakCape > 1000.0 || maxPrec >= 4.0 || peakWindGust >= 70.0 -> "بسیار بالا"
-                            peakCape > 400.0 || maxPrec >= 1.0 || peakWindGust >= 50.0 -> "بالا"
-                            peakCape > 100.0 || maxPrec > 0.0 || peakWindGust >= 30.0 -> "متوسط"
-                            else -> "عادی"
-                        }
-                    }
-                }
+
+                val maxProb = listOfNotNull(
+                    hourly.precipitationProbability?.getOrNull(hourlyIndex),
+                    nextIdx?.let { hourly.precipitationProbability?.getOrNull(it) }
+                ).maxOrNull()
+                val phaseNow = adjustWeatherCodeForPhase(
+                    weatherCode = hourly.weatherCode?.getOrNull(hourlyIndex) ?: 0,
+                    tempC = hourlyTargetTemp(hourlyIndex),
+                    humidityPct = hourly.relativeHumidity2m?.getOrNull(hourlyIndex)
+                )
+                val phaseNext = nextIdx?.let {
+                    adjustWeatherCodeForPhase(
+                        weatherCode = hourly.weatherCode?.getOrNull(it) ?: 0,
+                        tempC = hourlyTargetTemp(it),
+                        humidityPct = hourly.relativeHumidity2m?.getOrNull(it)
+                    )
+                } ?: phaseNow
+                val maxPhaseCode = maxOf(phaseNow, phaseNext)
+
+                val rawLevel = RiskAggregation.worstOf(
+                    RiskPolicy.precipitation(
+                        probabilityPct = maxProb,
+                        amountMm = maxPrecipHourlyRate,
+                        period = RiskPolicy.Period.HOURLY
+                    ),
+                    RiskPolicy.wind(peakWind, peakWindGust, altitude),
+                    RiskPolicy.cape(peakCape),
+                    RiskPolicy.thunder(maxPhaseCode)
+                ) ?: RiskLevel.SAFE
 
                 val riskLevel = when {
-                    overallStatus == SafetyStatus.RED || maxIndividualRisk >= 80 -> "بسیار بالا"
-                    overallStatus == SafetyStatus.YELLOW && rawRiskLevel == "عادی" -> if (maxIndividualRisk >= 50) "بالا" else "متوسط"
-                    else -> rawRiskLevel
+                    overallStatus == SafetyStatus.RED || maxIndividualRisk >= 80 || rawLevel == RiskLevel.DANGER -> "بسیار بالا"
+                    overallStatus == SafetyStatus.YELLOW && maxIndividualRisk >= 50 -> "بالا"
+                    rawLevel == RiskLevel.CAUTION || overallStatus == SafetyStatus.YELLOW -> "متوسط"
+                    else -> "عادی"
                 }
                 
-                val confidencePct = (84 - (hourlyIndex % 6) * 2).coerceIn(72, 84)
-                val pConf = PersianDateHelper.formatToPersianDigits(confidencePct)
-                val confLabel = "$pConf٪ (درونیابی هرمیت حفظ‌کننده شیب)"
+                val confidence = resolveHourlyFallbackConfidence()
+                val confidencePct = confidence.percent
+                val confLabel = confidence.label
                 val interpMethodStr = "برون‌یابی هرمیت پیشرفته (Monotone Spline)"
 
                 val warning = if (altitude >= 3000) {
-                    "⚠️ هشدار ارتفاع (${PersianDateHelper.formatToPersianDigits(altitude)} متر): داده‌های مستقیم ۱۵ دقیقه‌ای در دسترس نیست؛ برون‌یابی هرمیت حفظ‌کننده شیب با حساسیت پیک لحظه‌ای فعال شد."
+                    "هشدار ارتفاع (${PersianDateHelper.formatToPersianDigits(altitude)} متر): داده‌های مستقیم ۱۵ دقیقه‌ای در دسترس نیست؛ برون‌یابی هرمیت حفظ‌کننده شیب با حساسیت پیک لحظه‌ای فعال شد."
                 } else {
                     "داده‌های مستمر ۱۵ دقیقه‌ای در دسترس نیست؛ از برون‌یابی هرمیت حفظ‌کننده شیب استفاده شد."
                 }
@@ -2422,6 +2698,7 @@ object MountaineeringHelper {
                     interpolationMethod = interpMethodStr
                 )
             } else {
+                val noDataConfidence = resolveMinutelyConfidence(latitude, longitude, hasMinutelyData = false)
                 return SafetyReportMinutelyRisk(
                     lightningTrend = "نامشخص",
                     precipitationIntensity = "نامشخص",
@@ -2431,8 +2708,8 @@ object MountaineeringHelper {
                         SafetyStatus.GREEN -> "نامشخص"
                     },
                     sourceWarning = "داده‌های کوتاه‌مدت در دسترس نیست.",
-                    confidencePercent = 60,
-                    confidenceLabel = "۶۰٪ (تخمین کلی)",
+                    confidencePercent = noDataConfidence.percent,
+                    confidenceLabel = noDataConfidence.label,
                     instantaneousPeakWind = "نامشخص",
                     interpolationMethod = "تخمین خطی ساده"
                 )
@@ -2533,13 +2810,14 @@ object MountaineeringHelper {
         minutely15: Minutely15Data?,
         currentElevation: Double,
         summitElevation: Double,
-        baseElevation: Double
+        baseElevation: Double,
+        units: WeatherUnits? = null
     ): EscapeStrategy {
         val windDeg = current?.windDirection80m ?: current?.windDirection10m ?: 0.0
         val windDirStr = getWindDirectionText(windDeg)
         val shelterDirStr = getLeeSideShelterDirectionText(windDeg)
 
-        if (hourly == null || hourlyIndex < 0) {
+        if (hourly == null || hourlyIndex < 0 || hourly.time.isEmpty() || hourlyIndex >= hourly.time.size) {
             return EscapeStrategy(
                 action = "CONTINUE",
                 targetElevation = summitElevation,
@@ -2547,8 +2825,39 @@ object MountaineeringHelper {
                 windDirectionText = windDirStr,
                 shelterDirectionText = shelterDirStr,
                 primaryScenario = "STABLE",
-                scenarioTitle = "✅ شرایط جوی پایدار"
+                scenarioTitle = "شرایط جوی پایدار"
             )
+        }
+
+        val tempUnit = units?.temperature2m ?: "°C"
+        val windUnit = units?.windSpeed10m ?: "km/h"
+        val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+        val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+        val precipUnit = units?.precipitation ?: "mm"
+        val snowUnit = units?.snowfall ?: "cm"
+
+        val targetElevM = currentElevation.takeIf { it.isFinite() && it > 0.0 } ?: summitElevation
+        val sourceElevM = summitElevation.takeIf { it.isFinite() && it > 0.0 } ?: targetElevM
+        val altitudeInt = targetElevM.toInt()
+        val lapseOffset = (sourceElevM - targetElevM) * 0.0065
+
+        fun hourlyTempAt(idx: Int): Double? =
+            hourly.temperature2m?.getOrNull(idx)?.let { normalizeTemperature(it, tempUnit) }?.plus(lapseOffset)
+
+        fun hourlyWindAt(idx: Int): Double {
+            val w80 = hourly.windSpeed80m?.getOrNull(idx)?.let { normalizeWindSpeed(it, wind80Unit) }
+            if (w80 != null) return adjustWindForAltitudeLayer(w80, sourceElevM, targetElevM, 80.0)
+            val w10 = hourly.windSpeed10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, windUnit) } ?: return 0.0
+            return adjustWindForAltitudeLayer(w10, sourceElevM, targetElevM, 10.0)
+        }
+
+        fun hourlyGustAt(idx: Int, windTarget: Double, capeForFallback: Double): Double {
+            val explicitGust = hourly.windGusts10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, gustUnit) }
+            return if (explicitGust != null) {
+                adjustWindForAltitudeLayer(explicitGust, sourceElevM, targetElevM, 10.0)
+            } else {
+                windTarget * calculateDynamicGustFactor(capeForFallback)
+            }
         }
 
         val next3HoursIndex = hourlyIndex until min(hourlyIndex + 3, hourly.time.size)
@@ -2559,23 +2868,58 @@ object MountaineeringHelper {
         var maxPrecip = 0.0
         var maxSnowfall = 0.0
         var maxCape = 0.0
+        var lightningDanger = false
+        var windDanger = false
+        var whiteoutDanger = false
+        var frostbiteDanger = false
 
         var earliestImpactMin: Int? = null
 
-        // ۱. بررسی داده‌های ۱۵ دقیقه‌ای برای ۱ ساعت آینده
+        // ۱. بررسی داده‌های ۱۵ دقیقه‌ای از اسلات فعال تا ۱ ساعت آینده
         val minutelyPrecip = minutely15?.precipitation
-        if (!minutelyPrecip.isNullOrEmpty()) {
-            val checkLimit = min(4, minutelyPrecip.size)
-            for (k in 0 until checkLimit) {
-                val mCape = minutely15.cape?.getOrNull(k) ?: 0.0
-                // lightning_potential بر حسب J/kg است؛ آستانه ۸ J/kg معادل شروع فعالیت الکتریکی قابل توجه
-                val mLight = minutely15.lightningPotential?.getOrNull(k) ?: 0.0
-                val mWind = minutely15.windGusts10m?.getOrNull(k) ?: minutely15.windSpeed10m?.getOrNull(k) ?: 0.0
-                val mPrecip = minutelyPrecip.getOrNull(k) ?: 0.0
-                val mProb = 0 // Removed from 15min data
+        val minutelyTime = current?.time?.takeIf { it.isNotBlank() }
+            ?: hourly.time.getOrNull(hourlyIndex)
+            ?: ""
+        val activeMinIndex = findActiveMinutelyIndex(minutely15, minutelyTime)
+        if (!minutelyPrecip.isNullOrEmpty() && activeMinIndex >= 0) {
+            val kEnd = min(activeMinIndex + 4, minutelyPrecip.size)
+            for (k in activeMinIndex until kEnd) {
+                val mCape = sanitizeCape(minutely15.cape?.getOrNull(k))
+                // lightning_potential در Open-Meteo بر حسب J/kg است.
+                val mLight = minutely15.lightningPotential?.getOrNull(k)
+                    ?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                val mTemp = minutely15.temperature2m?.getOrNull(k)
+                    ?.let { normalizeTemperature(it, tempUnit) }?.plus(lapseOffset)
+                    ?: hourlyTempAt(hourlyIndex) ?: 0.0
+                val mWindRaw = minutely15.windSpeed10m?.getOrNull(k)
+                    ?.let { normalizeWindSpeed(it, windUnit) }
+                val mWind = adjustWindForAltitudeLayer(mWindRaw ?: 0.0, sourceElevM, targetElevM, 10.0)
+                val mGustRaw = minutely15.windGusts10m?.getOrNull(k)?.let { normalizeWindSpeed(it, gustUnit) }
+                    ?: ((mWindRaw ?: 0.0) * calculateDynamicGustFactor(mCape))
+                val mGust = adjustWindForAltitudeLayer(mGustRaw, sourceElevM, targetElevM, 10.0)
+                val mWindLevel = RiskPolicy.wind(mWind, mGust, altitudeInt)
+                // نرخ ۱۵ دقیقه‌ایی به نرخ ساعتی معادل تبدیل می‌شود تا با سیاست بارش ساعتی مقایسه شود.
+                val mPrecipRateMmH = normalizePrecipitation(minutelyPrecip.getOrNull(k), precipUnit) * 4.0
+                val mPrecipLevel = RiskPolicy.precipitation(
+                    probabilityPct = null,
+                    amountMm = mPrecipRateMmH,
+                    period = RiskPolicy.Period.HOURLY
+                )
+                val mCapeLevel = RiskPolicy.cape(mCape)
+                val mCodeRaw = minutely15.weatherCode?.getOrNull(k) ?: 0
+                val mCode = adjustWeatherCodeForPhase(mCodeRaw, mTemp, hourly.relativeHumidity2m?.getOrNull(hourlyIndex))
+                val mVisibility = resolveVisibilityMeters(minutely15.visibility?.getOrNull(k))
+                val mVisibilityLevel = mVisibility?.let { RiskPolicy.visibility(it, null) }
 
-                if (mCape > 400.0 || mLight > 8.0 || mWind > 45.0 || mPrecip > 2.0 || mProb >= 70) {
-                    val offsetMins = (k + 1) * 15
+                val mHazardDanger = mWindLevel == RiskLevel.DANGER ||
+                        mPrecipLevel == RiskLevel.DANGER ||
+                        mCapeLevel == RiskLevel.DANGER ||
+                        mVisibilityLevel == RiskLevel.DANGER ||
+                        RiskPolicy.thunder(mCode) == RiskLevel.DANGER ||
+                        RiskPolicy.lightningPotential(mLight) != RiskLevel.SAFE
+
+                if (mHazardDanger) {
+                    val offsetMins = ((k - activeMinIndex) + 1) * 15
                     if (earliestImpactMin == null || offsetMins < earliestImpactMin) {
                         earliestImpactMin = offsetMins
                     }
@@ -2583,65 +2927,86 @@ object MountaineeringHelper {
             }
         }
 
-        // ۲. بررسی اسلات‌های ساعتی تا ۳ ساعت آینده
+        // ۲. بررسی اسلات‌های ساعتی تا ۳ ساعت آینده (همه نرمال‌سازی‌شده و منتقل‌شده به تراز فعلی)
         for ((stepCount, i) in next3HoursIndex.withIndex()) {
-            val cape = hourly.cape?.getOrNull(i) ?: 0.0
+            val cape = sanitizeCape(hourly.cape?.getOrNull(i))
             if (cape > maxCape) maxCape = cape
+            val capeLevel = RiskPolicy.cape(cape)
 
-            val precip = hourly.precipitation?.getOrNull(i) ?: 0.0
+            val precip = normalizePrecipitation(hourly.precipitation?.getOrNull(i), precipUnit)
             if (precip > maxPrecip) maxPrecip = precip
 
-            val snow = normalizeSnowfallCm(hourly.snowfall?.getOrNull(i))
+            val snow = normalizeSnowfallCm(hourly.snowfall?.getOrNull(i), snowUnit)
             if (snow > maxSnowfall) maxSnowfall = snow
 
-            val cloud = hourly.cloudCover?.getOrNull(i) ?: 0.0
-            val freezing = hourly.freezingLevelHeight?.getOrNull(i) ?: 0.0
-            val code = hourly.weatherCode?.getOrNull(i) ?: 0
+            val cloud = hourly.cloudCover?.getOrNull(i)
+                ?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0) ?: 0.0
+            val rawCode = hourly.weatherCode?.getOrNull(i) ?: 0
+            val temp = hourlyTempAt(i) ?: 0.0
+            val humidity = hourly.relativeHumidity2m?.getOrNull(i)
+            val code = adjustWeatherCodeForPhase(rawCode, temp, humidity)
+            val freezing = hourly.freezingLevelHeight?.getOrNull(i)
+                ?.takeIf { it.isFinite() && it >= 0.0 }
+                ?: estimateFreezingLevel(temp, altitudeInt).toDouble()
 
-            val lightningPot = null // Migrated from hourly to minutely_15, not available here
+            val lightningPot = null // در داده ساعتی موجود نیست؛ پتانسیل از CAPE/کد وضعیت برآورد می‌شود
             val lRisk = calculateLightningRisk(
                 cape = cape,
                 precipitation = precip,
                 cloudCover = cloud,
                 freezingLevel = freezing,
-                summitElevation = summitElevation,
+                summitElevation = targetElevM,
                 weatherCode = code,
                 lightningPotential = lightningPot
             )
             if (lRisk > maxLightning) maxLightning = lRisk
+            val lightningNowDanger = RiskPolicy.hazardIndex(lRisk) == RiskLevel.DANGER ||
+                    capeLevel == RiskLevel.DANGER
+            if (lightningNowDanger) lightningDanger = true
 
-            val windSpeed = hourly.windSpeed80m?.getOrNull(i) ?: hourly.windSpeed10m?.getOrNull(i) ?: 0.0
-            val windGusts = hourly.windGusts10m?.getOrNull(i) ?: (windSpeed * calculateDynamicGustFactor(cape))
+            val windSpeed = hourlyWindAt(i)
+            val windGusts = hourlyGustAt(i, windSpeed, cape)
             val wRisk = calculateWindRisk(
                 windSpeed = windSpeed,
                 windGusts = windGusts,
-                altitude = summitElevation.toInt()
+                altitude = altitudeInt
             )
             if (wRisk > maxWindRisk) maxWindRisk = wRisk
+            val windNowDanger = RiskPolicy.wind(windSpeed, windGusts, altitudeInt) == RiskLevel.DANGER ||
+                    RiskPolicy.hazardIndex(wRisk) == RiskLevel.DANGER
+            if (windNowDanger) windDanger = true
 
-            val vis = hourly.visibility?.getOrNull(i) ?: -1.0
-            val lowCloud = hourly.cloudCoverLow?.getOrNull(i)?.toDouble() ?: cloud
-            val midCloud = hourly.cloudCoverMid?.getOrNull(i)?.toDouble()
-            val highCloud = hourly.cloudCoverHigh?.getOrNull(i)?.toDouble()
+            val vis = resolveVisibilityMeters(hourly.visibility?.getOrNull(i))
+            val lowCloud = hourly.cloudCoverLow?.getOrNull(i)
+                ?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0) ?: cloud
+            val midCloud = hourly.cloudCoverMid?.getOrNull(i)
+                ?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)
+            val highCloud = hourly.cloudCoverHigh?.getOrNull(i)
+                ?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)
             val whiteRisk = calculateWhiteoutRisk(
-                visibility = vis,
+                visibility = vis ?: -1.0,
                 windSpeed = windSpeed,
                 snowfall = snow,
                 cloudCoverLow = lowCloud,
                 cloudCoverTotal = cloud,
                 weatherCode = code,
-                altitude = summitElevation.toInt(),
+                altitude = altitudeInt,
                 cloudCoverMid = midCloud,
                 cloudCoverHigh = highCloud
             )
             if (whiteRisk > maxWhiteoutRisk) maxWhiteoutRisk = whiteRisk
+            val whiteoutNowDanger = RiskPolicy.hazardIndex(whiteRisk) == RiskLevel.DANGER ||
+                    vis?.let { RiskPolicy.visibility(it, cloud) } == RiskLevel.DANGER
+            if (whiteoutNowDanger) whiteoutDanger = true
 
-            val temp = hourly.temperature2m?.getOrNull(i) ?: 0.0
             val isNightHour = hourly.isDay?.getOrNull(i) == 0
             val fRisk = calculateFrostbiteRisk(temp, windSpeed, isNight = isNightHour)
             if (fRisk > maxFrostbiteRisk) maxFrostbiteRisk = fRisk
+            val frostbiteNowDanger = RiskPolicy.hazardIndex(fRisk) == RiskLevel.DANGER
+            if (frostbiteNowDanger) frostbiteDanger = true
 
-            if (lRisk > 50 || wRisk > 55 || whiteRisk > 55 || fRisk > 65 || cape > 400.0) {
+            if (lightningNowDanger || windNowDanger || whiteoutNowDanger ||
+                frostbiteNowDanger || capeLevel == RiskLevel.CAUTION) {
                 val offsetMins = (stepCount + 1) * 60
                 if (earliestImpactMin == null || offsetMins < earliestImpactMin) {
                     earliestImpactMin = offsetMins
@@ -2650,50 +3015,58 @@ object MountaineeringHelper {
         }
 
         // ۳. بررسی افت فشار بارومتریک
-        val pStart = hourly.surfacePressure?.getOrNull(hourlyIndex) ?: 0.0
-        val pEndIndex = min(hourlyIndex + 3, (hourly.time.size) - 1)
-        val pEnd = hourly.surfacePressure?.getOrNull(pEndIndex) ?: 0.0
-        val pressureDrop = if (pStart > 0 && pEnd > 0) pStart - pEnd else 0.0
+        val pStart = hourly.surfacePressure?.getOrNull(hourlyIndex)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        val pEndIndex = min(hourlyIndex + 3, hourly.time.size - 1)
+        val pEnd = hourly.surfacePressure?.getOrNull(pEndIndex)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        val pressureDrop = if (pStart > 0.0 && pEnd > 0.0) pStart - pEnd else 0.0
+        val pressureDanger = RiskPolicy.pressureTrend3h(pressureDrop) == RiskLevel.DANGER
 
-        if (pressureDrop >= 2.5 && earliestImpactMin == null) {
+        if (pressureDanger && earliestImpactMin == null) {
             earliestImpactMin = 45
         }
 
         // ۴. تفکیک سناریوی تخصصی اصلی
+        val maxCapeLevel = RiskPolicy.cape(maxCape)
+        val maxSnowLevel = RiskPolicy.snowfall(maxSnowfall, RiskPolicy.Period.HOURLY)
+        val maxPrecipLevel = RiskPolicy.precipitation(
+            probabilityPct = null,
+            amountMm = maxPrecip,
+            period = RiskPolicy.Period.HOURLY
+        )
         val primaryScenario: String
         val scenarioTitle: String
 
         when {
-            maxLightning > 50 || maxCape > 400.0 -> {
+            lightningDanger || maxCapeLevel == RiskLevel.DANGER -> {
                 primaryScenario = "LIGHTNING"
-                scenarioTitle = "⚡ صاعقه و تخلیه الکتریکی همرفتی"
+                scenarioTitle = "صاعقه و تخلیه الکتریکی همرفتی"
             }
-            maxSnowfall >= 1.0 || maxWhiteoutRisk > 55 || maxFrostbiteRisk > 65 -> {
+            maxSnowLevel != RiskLevel.SAFE || whiteoutDanger || frostbiteDanger -> {
                 primaryScenario = "BLIZZARD"
-                scenarioTitle = "❄️ کولاک برفی، وایت‌اوت و سوزباد"
+                scenarioTitle = "کولاک برفی، وایت‌اوت و سوزباد"
             }
-            maxWindRisk > 55 -> {
+            windDanger -> {
                 primaryScenario = "GALE_WIND"
-                scenarioTitle = "💨 تندباد سهمگین و طوفان خط‌الرأس"
+                scenarioTitle = "تندباد سهمگین و طوفان خط‌الرأس"
             }
-            maxPrecip >= 6.0 -> {
+            maxPrecipLevel == RiskLevel.DANGER -> {
                 primaryScenario = "FLASH_FLOOD"
-                scenarioTitle = "🌊 بارش رگباری شدید و سیلاب کوهستان"
+                scenarioTitle = "بارش رگباری شدید و سیلاب کوهستان"
             }
             else -> {
                 primaryScenario = "STABLE"
-                scenarioTitle = "✅ شرایط جوی پایدار"
+                scenarioTitle = "شرایط جوی پایدار"
             }
         }
 
         val hazardTriggers = mutableListOf<String>()
-        if (maxLightning > 50 || maxCape > 400.0) hazardTriggers.add("صاعقه شدید و ناپایداری همرفتی")
-        if (maxWindRisk > 55) hazardTriggers.add("توفان باد سهمگین")
-        if (maxWhiteoutRisk > 55) hazardTriggers.add("وایت‌اوت و دید نامشخص")
-        if (maxFrostbiteRisk > 65) hazardTriggers.add("سوزباد و سرمازدگی آنی")
-        if (pressureDrop >= 2.5) hazardTriggers.add("افت شدید فشار بارومتریک (${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", pressureDrop))} هکتوپاسکال)")
-        if (maxSnowfall >= 1.0 && maxWindRisk > 35) hazardTriggers.add("کولاک سنگین برف")
-        else if (maxPrecip >= 6.0) hazardTriggers.add("بارش رگباری شدید")
+        if (lightningDanger || maxCapeLevel == RiskLevel.DANGER) hazardTriggers.add("صاعقه شدید و ناپایداری همرفتی")
+        if (windDanger) hazardTriggers.add("توفان باد سهمگین")
+        if (whiteoutDanger || RiskPolicy.hazardIndex(maxWhiteoutRisk) == RiskLevel.DANGER) hazardTriggers.add("وایت‌اوت و دید نامشخص")
+        if (frostbiteDanger || RiskPolicy.hazardIndex(maxFrostbiteRisk) == RiskLevel.DANGER) hazardTriggers.add("سوزباد و سرمازدگی آنی")
+        if (pressureDanger) hazardTriggers.add("افت شدید فشار بارومتریک (${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", pressureDrop))} هکتوپاسکال)")
+        if (maxSnowLevel != RiskLevel.SAFE && windDanger) hazardTriggers.add("کولاک سنگین برف")
+        else if (maxPrecipLevel == RiskLevel.DANGER) hazardTriggers.add("بارش رگباری شدید")
 
         if (hazardTriggers.isNotEmpty()) {
             val hazardText = hazardTriggers.joinToString("، ")
@@ -2721,30 +3094,30 @@ object MountaineeringHelper {
 
             val tacticalSteps = when (primaryScenario) {
                 "LIGHTNING" -> listOf(
-                    "📍 ۱. خروج فوری از خط‌الرأس و قله (ارتفاع فعلی ${PersianDateHelper.formatToPersianDigits(currentElevation.toInt())}م) به سمت تراز ${PersianDateHelper.formatToPersianDigits(targetElev.toInt())}م.",
-                    "🎒 ۲. تخلیه تجهیزات فلزی: قرار دادن باتون، کلنگ و کرامپون حداقل ۱۵ تا ۲۰ متر دورتر از محل استقرار.",
-                    "🧘 ۳. وضعیت چمباتمه صاعقه (Lightning Position): نشستن روی عایق خشک (کوله‌پشتی/مت)، چسباندن پاها به‌هم و عدم تماس دست با زمین.",
-                    "👥 ۴. فاصله‌گذاری تیمی: حفظ حداقل ۵ تا ۱۰ متر فاصله بین اعضای تیم در حین فرود و پناه‌گیری.",
-                    "🛡️ ۵. جهت پناه‌گیری: دیواره‌های سنگی جبهه $shelterDirStr (پشت به باد $windDirStr) - پرهیز از غارهای کوچک و تک‌درختان."
+                    "۱. خروج فوری از خط‌الرأس و قله (ارتفاع فعلی ${PersianDateHelper.formatToPersianDigits(currentElevation.toInt())}م) به سمت تراز ${PersianDateHelper.formatToPersianDigits(targetElev.toInt())}م.",
+                    "۲. تخلیه تجهیزات فلزی: قرار دادن باتون، کلنگ و کرامپون حداقل ۱۵ تا ۲۰ متر دورتر از محل استقرار.",
+                    "۳. وضعیت چمباتمه صاعقه (Lightning Position): نشستن روی عایق خشک (کوله‌پشتی/مت)، چسباندن پاها به‌هم و عدم تماس دست با زمین.",
+                    "۴. فاصله‌گذاری تیمی: حفظ حداقل ۵ تا ۱۰ متر فاصله بین اعضای تیم در حین فرود و پناه‌گیری.",
+                    "۵. جهت پناه‌گیری: دیواره‌های سنگی جبهه $shelterDirStr (پشت به باد $windDirStr) - پرهیز از غارهای کوچک و تک‌درختان."
                 )
                 "BLIZZARD" -> listOf(
-                    "🧥 ۱. پوشش ۱۰۰٪ پوست بدون درز: عینک طوفان، بالاکلاوا، ۲ لایه دستکش خشک و کاپشن هاردشل گورتکس.",
-                    "🏕️ ۲. ساخت پناهگاه برفی: حفر دیواره برفی (Snow Wall) یا برفچال اضطراری در جبهه $shelterDirStr پشت به وزش باد $windDirStr.",
-                    "🧭 ۳. پیمایش کور آفلاین: اتکای ۱۰۰٪ به قطب‌نما و ترک GPS ذخیره‌شده (عدم اتکا به دید بصری مخدوش).",
-                    "🔥 ۴. پایش سرمازدگی: مصرف مایعات گرم قندی و بررسی مداوم لکه‌های سفید روی صورت هم‌نوردان."
+                    "۱. پوشش ۱۰۰٪ پوست بدون درز: عینک طوفان، بالاکلاوا، ۲ لایه دستکش خشک و کاپشن هاردشل گورتکس.",
+                    "۲. ساخت پناهگاه برفی: حفر دیواره برفی (Snow Wall) یا برفچال اضطراری در جبهه $shelterDirStr پشت به وزش باد $windDirStr.",
+                    "۳. پیمایش کور آفلاین: اتکای ۱۰۰٪ به قطب‌نما و ترک GPS ذخیره‌شده (عدم اتکا به دید بصری مخدوش).",
+                    "۴. پایش سرمازدگی: مصرف مایعات گرم قندی و بررسی مداوم لکه‌های سفید روی صورت هم‌نوردان."
                 )
                 "GALE_WIND" -> listOf(
-                    "⬇️ ۱. کاهش مرکز ثقل بدن: حرکت کمین‌کرده یا سینه خیز در تیغه‌های باریک برای جلوگیری از پرت شدن.",
-                    "🧗 ۲. خروج فوری از خط‌الرأس بادگیر $windDirStr به سمت دیواره‌های پناه‌گرفته جبهه $shelterDirStr.",
-                    "🎒 ۳. جمع‌آوری و تثبیت کامل پوشاک، کلاه ایمنی و بند کوله‌پشتی."
+                    "۱. کاهش مرکز ثقل بدن: حرکت کمین‌کرده یا سینه خیز در تیغه‌های باریک برای جلوگیری از پرت شدن.",
+                    "۲. خروج فوری از خط‌الرأس بادگیر $windDirStr به سمت دیواره‌های پناه‌گرفته جبهه $shelterDirStr.",
+                    "۳. جمع‌آوری و تثبیت کامل پوشاک، کلاه ایمنی و بند کوله‌پشتی."
                 )
                 "FLASH_FLOOD" -> listOf(
-                    "⛰️ ۱. خروج فوری از بستر دره‌ها، مسیل‌ها و آبراه‌های پایینی به سمت خط‌الرأس‌های فرعی.",
-                    "🌊 ۲. پرهیز قطعی از عبور از رودخانه‌های خروشان و دره‌های تنگ (Gullies)."
+                    "۱. خروج فوری از بستر دره‌ها، مسیل‌ها و آبراه‌های پایینی به سمت خط‌الرأس‌های فرعی.",
+                    "۲. پرهیز قطعی از عبور از رودخانه‌های خروشان و دره‌های تنگ (Gullies)."
                 )
                 else -> listOf(
-                    "🚨 ۱. توقف صعود و فرود فوری به ارتفاع پایه.",
-                    "🛡️ ۲. پناه‌گیری در جبهه $shelterDirStr پشت به باد $windDirStr ($treelineContextStr)"
+                    "۱. توقف صعود و فرود فوری به ارتفاع پایه.",
+                    "۲. پناه‌گیری در جبهه $shelterDirStr پشت به باد $windDirStr ($treelineContextStr)"
                 )
             }
 
@@ -2768,8 +3141,8 @@ object MountaineeringHelper {
                 windDirectionText = windDirStr,
                 shelterDirectionText = shelterDirStr,
                 primaryScenario = "STABLE",
-                scenarioTitle = "✅ شرایط جوی پایدار",
-                tacticalSteps = listOf("🚩 ادامه صعود طبق برنامه زمانی با رعایت قانون ساعت چرخش (Turnaround Time).")
+                scenarioTitle = "شرایط جوی پایدار",
+                tacticalSteps = listOf("ادامه صعود طبق برنامه زمانی با رعایت قانون ساعت چرخش (Turnaround Time).")
             )
         }
     }

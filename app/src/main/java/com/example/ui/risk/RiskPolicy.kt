@@ -86,6 +86,8 @@ object RiskPolicy {
     // ---------- CAPE / thunder ----------
     private const val CAPE_CAUTION_JKG = 400.0
     private const val CAPE_DANGER_JKG = 1000.0
+    private const val LIGHTNING_POTENTIAL_CAUTION_JKG = 10.0
+    private const val LIGHTNING_POTENTIAL_DANGER_JKG = 150.0
     private val THUNDER_CODES = 95..99
 
     // ---------- Freezing level ----------
@@ -323,6 +325,17 @@ object RiskPolicy {
     /** WMO weather code thunderstorm risk. */
     fun thunder(weatherCode: Int): RiskLevel =
         if (weatherCode in THUNDER_CODES) RiskLevel.DANGER else RiskLevel.SAFE
+
+    /**
+     * Open-Meteo `lightning_potential` (J/kg). 10 J/kg marks the onset of
+     * significant charge separation and 150 J/kg severe convective potential.
+     */
+    fun lightningPotential(lightningPotentialJKg: Double): RiskLevel = when {
+        !lightningPotentialJKg.isFinite() -> RiskLevel.SAFE
+        lightningPotentialJKg >= LIGHTNING_POTENTIAL_DANGER_JKG -> RiskLevel.DANGER
+        lightningPotentialJKg >= LIGHTNING_POTENTIAL_CAUTION_JKG -> RiskLevel.CAUTION
+        else -> RiskLevel.SAFE
+    }
 
     /**
      * Freezing level risk at the climb altitude.
