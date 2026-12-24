@@ -617,6 +617,9 @@ object MountaineeringHelper {
      * paths: wet-bulb < -1°C -> snow, > +0.5°C -> rain, otherwise keep code.
      */
     fun adjustWeatherCodeForPhase(weatherCode: Int, tempC: Double, humidityPct: Double?): Int {
+        // Wet-bulb phase conversion is undefined without a humidity observation;
+        // keep the explicit WMO weather code instead of assuming 50% RH.
+        if (humidityPct == null || !humidityPct.isFinite()) return weatherCode
         val wetBulb = wetBulbTemp(tempC, humidityPct)
         return when {
             wetBulb < -1.0 -> when (weatherCode) {
@@ -883,20 +886,22 @@ object MountaineeringHelper {
 
     // ۲.۱ ریسک رعد و برق (Lightning Risk Index) - طبق الگوریتم ناپایداری همرفتی اتمسفر (NOAA/CAPE)
     fun calculateLightningRisk(
-        cape: Double,
-        precipitation: Double,
-        cloudCover: Double,
-        freezingLevel: Double,
+        cape: Double?,
+        precipitation: Double?,
+        cloudCover: Double?,
+        freezingLevel: Double?,
         summitElevation: Double,
-        weatherCode: Int = 0,
+        weatherCode: Int? = 0,
         lightningPotential: Double? = null
     ): Int {
-        val sCape = sanitizeCape(cape)
-        val sPrecip = sanitizePrecipitation(precipitation)
-        val sCloud = sanitizeHumidity(cloudCover) // 0..100%
+        val sCape = cape?.takeIf { it.isFinite() }?.let { sanitizeCape(it) }
+        val sPrecip = precipitation?.takeIf { it.isFinite() }?.let { sanitizePrecipitation(it) }
+        val sCloud = sanitizeCloudCover(cloudCover)
         val sLightning = lightningPotential?.let { sanitizeCape(it) } ?: 0.0
 
-        val hasConvectiveInstability = sCape >= 100.0 || sLightning > 0.0 || sCloud > 60.0 || weatherCode in listOf(95, 96, 99)
+        val isThunderCode = weatherCode == 95 || weatherCode == 96 || weatherCode == 99
+        val hasConvectiveInstability = (sCape != null && sCape >= 100.0) ||
+            sLightning > 0.0 || (sCloud != null && sCloud > 60.0) || isThunderCode
 
         // اگر هیچ ناپایداری جوی همرفتی وجود نداشته باشد (ابر/بارش پوششی عادی)، ریسک صاعقه صفر است
         if (!hasConvectiveInstability) {
@@ -918,32 +923,40 @@ object MountaineeringHelper {
             }
         }
 
-        // ۱. انرژی پتانسیل همرفتی اتمسفر (CAPE J/kg)
-        risk += when {
-            sCape < 100.0 -> 0
-            sCape < 500.0 -> 15
-            sCape < 1000.0 -> 30
-            sCape < 2500.0 -> 50
-            else -> 70
+        // ۱. انرژی پتانسیل همرفتی اتمسفر (CAPE J/kg) — داده غایب هیچ سهمی نمی‌گیرد
+        if (sCape != null) {
+            risk += when {
+                sCape < 100.0 -> 0
+                sCape < 500.0 -> 15
+                sCape < 1000.0 -> 30
+                sCape < 2500.0 -> 50
+                else -> 70
+            }
         }
 
-        // ۲. شدت بارش همرفتی (Precipitation mm)
-        risk += when {
-            sPrecip > 5.0 -> 25
-            sPrecip > 2.0 -> 15
-            sPrecip > 0.5 -> 8
-            else -> 0
+        // ۲. شدت بارش همرفتی (Precipitation mm) — داده غایب هیچ سهمی نمی‌گیرد
+        if (sPrecip != null) {
+            risk += when {
+                sPrecip > 5.0 -> 25
+                sPrecip > 2.0 -> 15
+                sPrecip > 0.5 -> 8
+                else -> 0
+            }
         }
 
-        // ۳. پوشش ابر (Cloud Cover %)
-        risk += when {
-            sCloud > 85.0 -> 10
-            sCloud > 60.0 -> 5
-            else -> 0
+        // ۳. پوشش ابر (Cloud Cover %) — داده غایب هیچ سهمی نمی‌گیرد
+        if (sCloud != null) {
+            risk += when {
+                sCloud > 85.0 -> 10
+                sCloud > 60.0 -> 5
+                else -> 0
+            }
         }
 
         // ۴. موقعیت تراز انجماد نسبت به قله (تراکم بار الکتریکی در ابرها)
-        if (summitElevation > freezingLevel && sCloud > 50.0) {
+        if (freezingLevel != null && freezingLevel.isFinite() &&
+            summitElevation > freezingLevel && sCloud != null && sCloud > 50.0
+        ) {
             risk += 10
         }
 
@@ -955,13 +968,15 @@ object MountaineeringHelper {
 
         // ۶. قانون ایمنی و Fallback برای صاعقه خشک در مناطق غیر اروپایی/آسیایی:
         // اگر CAPE و پوشش ابر بالا است و قله بالاتراز تراز انجماد است حتی بدون داده lightning_potential
-        if (sCape > 500.0 && sCloud > 70.0 && summitElevation > freezingLevel) {
+        if (sCape != null && sCape > 500.0 && sCloud != null && sCloud > 70.0 &&
+            freezingLevel != null && freezingLevel.isFinite() && summitElevation > freezingLevel
+        ) {
             risk = maxOf(risk, 40)
         }
-        if (sCape > 1000.0 && sCloud > 60.0) {
+        if (sCape != null && sCape > 1000.0 && sCloud != null && sCloud > 60.0) {
             risk = maxOf(risk, 45)
         }
-        if (sCape > 2000.0) {
+        if (sCape != null && sCape > 2000.0) {
             risk = maxOf(risk, 60)
         }
 
@@ -1300,8 +1315,10 @@ object MountaineeringHelper {
         }
     }
 
-    fun getWindDirectionPersian(degree: Double): String {
-        val deg = (degree + 22.5) % 360
+    fun getWindDirectionPersian(degree: Double?): String {
+        if (degree == null || !degree.isFinite()) return "نامشخص"
+        val normalized = ((degree % 360.0) + 360.0) % 360.0
+        val deg = (normalized + 22.5) % 360.0
         return when {
             deg < 45.0 -> "شمال"
             deg < 90.0 -> "شمال‌شرق"
