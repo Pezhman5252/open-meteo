@@ -449,7 +449,34 @@ object MountaineeringHelper {
         hourlyIndex: Int? = null,
         daily: DailyData? = null,
         offsetHours: Double? = null
-    ): Double {
+    ): Double = calculateResolvedUvIndexOrNull(
+        current = current,
+        hourly = hourly,
+        altitude = altitude,
+        mountainAltitude = mountainAltitude,
+        snowCover = snowCover,
+        snowfallRate = snowfallRate,
+        hourlyIndex = hourlyIndex,
+        daily = daily,
+        offsetHours = offsetHours
+    ) ?: 0.0
+
+    /**
+     * Resolves UV index while preserving missing observations as `null`.
+     * A known night returns 0.0; without daily UV, hourly shortwave radiation
+     * or a known night the UV exposure is unknown rather than a fabricated 0.
+     */
+    fun calculateResolvedUvIndexOrNull(
+        current: CurrentWeather,
+        hourly: HourlyData?,
+        altitude: Int,
+        mountainAltitude: Int = altitude,
+        snowCover: Boolean = false,
+        snowfallRate: Double? = null,
+        hourlyIndex: Int? = null,
+        daily: DailyData? = null,
+        offsetHours: Double? = null
+    ): Double? {
         val targetIdx = hourlyIndex ?: (if (hourly != null) findHourlyIndexForCurrent(current, hourly, offsetHours) else null)
 
         // ۱. تشخیص شب — همانند evaluateSafety: اگر اسلات ساعتی isDay نداشت، از current.isDay استفاده کن
@@ -490,6 +517,7 @@ object MountaineeringHelper {
             (snowDepthAtTarget ?: 0.0) > 0.0
 
         // ۳. سطح ۱ (اولویت اول و اصلی): استفاده از داده رسمی و استاندارد Open-Meteo (daily.uvIndexMax) + منحنی تابش روزانه
+        var hasDailyUvObservation = false
         if (daily?.uvIndexMax != null && daily.uvIndexMax.isNotEmpty()) {
             // Match the evaluated local date against daily.time instead of assuming
             // the hourly array starts at index 0 of today (past_hours shifts it).
@@ -500,55 +528,62 @@ object MountaineeringHelper {
                 }
                 else -> 0
             }.coerceIn(0, daily.uvIndexMax.lastIndex)
-            var uv = daily.uvIndexMax.getOrNull(dayIndex) ?: 0.0
-            if (uv > 0.0) {
-                // منحنی سینوسی متناسب با زمان روز؛ در صورت موجود بودن، طلوع و غروب واقعی خورشید از داده
-                // روزانه Open-Meteo (daily.sunrise/daily.sunset) استفاده می‌شود تا برای عرض‌های جغرافیایی
-                // بالا (مانند قطب‌ها) و فصل‌های مختلف دقیق بماند. در غیر این صورت، بازه پیش‌فرض ۰۵:۳۰ تا ۱۹:۳۰ به کار می‌رود.
-                val daySunriseHour = daily?.sunrise?.getOrNull(dayIndex)?.let { parseHourOfDay(it) }
-                val daySunsetHour = daily?.sunset?.getOrNull(dayIndex)?.let { parseHourOfDay(it) }
-                val hasValidDaylightWindow = daySunriseHour != null && daySunsetHour != null && daySunsetHour > daySunriseHour
-                val sunriseHour = if (hasValidDaylightWindow) daySunriseHour!! else 5.5
-                val sunsetHour = if (hasValidDaylightWindow) daySunsetHour!! else 19.5
-                val progress = (parsedLocalHour - sunriseHour) / (sunsetHour - sunriseHour)
-                val daylightFraction = if (progress in 0.0..1.0) {
-                    kotlin.math.sin(progress * Math.PI).coerceIn(0.0, 1.0)
-                } else {
-                    0.0
+            var uv = daily.uvIndexMax.getOrNull(dayIndex)
+                ?.takeIf { it.isFinite() && it >= 0.0 }
+            if (uv != null) {
+                hasDailyUvObservation = true
+                if (uv > 0.0) {
+                    // منحنی سینوسی متناسب با زمان روز؛ در صورت موجود بودن، طلوع و غروب واقعی خورشید از داده
+                    // روزانه Open-Meteo (daily.sunrise/daily.sunset) استفاده می‌شود تا برای عرض‌های جغرافیایی
+                    // بالا (مانند قطب‌ها) و فصل‌های مختلف دقیق بماند. در غیر این صورت، بازه پیش‌فرض ۰۵:۳۰ تا ۱۹:۳۰ به کار می‌رود.
+                    val daySunriseHour = daily?.sunrise?.getOrNull(dayIndex)?.let { parseHourOfDay(it) }
+                    val daySunsetHour = daily?.sunset?.getOrNull(dayIndex)?.let { parseHourOfDay(it) }
+                    val hasValidDaylightWindow = daySunriseHour != null && daySunsetHour != null && daySunsetHour > daySunriseHour
+                    val sunriseHour = if (hasValidDaylightWindow) daySunriseHour!! else 5.5
+                    val sunsetHour = if (hasValidDaylightWindow) daySunsetHour!! else 19.5
+                    val progress = (parsedLocalHour - sunriseHour) / (sunsetHour - sunriseHour)
+                    val daylightFraction = if (progress in 0.0..1.0) {
+                        kotlin.math.sin(progress * Math.PI).coerceIn(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                    if (daylightFraction <= 0.0) return 0.0
+
+                    uv *= daylightFraction
+
+                    // ضریب ارتفاع (استاندارد ۸ تا ۱۰ درصد به ازای هر ۱۰۰۰ متر)
+                    val targetAlt = if (altitude > 0) altitude else mountainAltitude
+                    uv *= (1.0 + 0.10 * (targetAlt / 1000.0))
+
+                    // ضریب بازتاب برف (استاندارد ۳۰ تا ۴۰ درصد)
+                    if (isSnowy) {
+                        uv *= 1.4
+                    }
+
+                    // ضریب تضعیف ابر
+                    val cloudCoverPct = if (targetIdx != null && targetIdx >= 0) {
+                        sanitizeCloudCover(hourly?.cloudCover?.getOrNull(targetIdx)?.toDouble())
+                            ?: sanitizeCloudCover(current.cloudCover)
+                            ?: 0.0
+                    } else {
+                        sanitizeCloudCover(current.cloudCover) ?: 0.0
+                    }
+                    if (cloudCoverPct > 0.0) {
+                        uv *= (1.0 - (cloudCoverPct / 100.0) * 0.40).coerceIn(0.4, 1.0)
+                    }
+
+                    return Math.round(uv * 10.0) / 10.0
                 }
-                if (daylightFraction <= 0.0) return 0.0
-
-                uv *= daylightFraction
-
-                // ضریب ارتفاع (استاندارد ۸ تا ۱۰ درصد به ازای هر ۱۰۰۰ متر)
-                val targetAlt = if (altitude > 0) altitude else mountainAltitude
-                uv *= (1.0 + 0.10 * (targetAlt / 1000.0))
-
-                // ضریب بازتاب برف (استاندارد ۳۰ تا ۴۰ درصد)
-                if (isSnowy) {
-                    uv *= 1.4
-                }
-
-                // ضریب تضعیف ابر
-                val cloudCoverPct = if (targetIdx != null && targetIdx >= 0) {
-                    sanitizeCloudCover(hourly?.cloudCover?.getOrNull(targetIdx)?.toDouble())
-                        ?: sanitizeCloudCover(current.cloudCover)
-                        ?: 0.0
-                } else {
-                    sanitizeCloudCover(current.cloudCover) ?: 0.0
-                }
-                if (cloudCoverPct > 0.0) {
-                    uv *= (1.0 - (cloudCoverPct / 100.0) * 0.40).coerceIn(0.4, 1.0)
-                }
-
-                return Math.round(uv * 10.0) / 10.0
             }
         }
 
         // ۴. سطح ۲ (Fallback): استفاده از تابش موج کوتاه ساعتی در صورت عدم دسترسی به داده روزانه (W/m²)
         // ضریب تبدیل تجربی متعارف: UVI ≈ 0.010 × GHI (W/m²) برای آسمان صاف، یعنی UVI ≈ GHI / 100
-        val swRad = if (targetIdx != null && targetIdx >= 0) hourly?.shortwaveRadiation?.getOrNull(targetIdx) else null
-        if (swRad != null && swRad > 0.0) {
+        val swRad = if (targetIdx != null && targetIdx >= 0) {
+            hourly?.shortwaveRadiation?.getOrNull(targetIdx)?.takeIf { it.isFinite() && it >= 0.0 }
+        } else null
+        if (swRad != null) {
+            if (swRad <= 0.0) return 0.0
             var uv = swRad / 100.0
 
             // ضریب ارتفاع اضافی نسبت به ارتفاع مرجع
@@ -563,7 +598,7 @@ object MountaineeringHelper {
             return Math.round(uv * 10.0) / 10.0
         }
 
-        return 0.0
+        return if (hasDailyUvObservation) 0.0 else null
     }
 
     /**
@@ -727,8 +762,12 @@ object MountaineeringHelper {
             else -> 0.0
         }
 
-        val validSurfacePressure = cur.surfacePressure?.takeIf { it.isFinite() && it > 0.0 }
-        val validQnh = cur.pressureMsl?.takeIf { it.isFinite() && it > 0.0 }
+        // Corrupt/out-of-range pressure observations must not trigger the ISA/QNH
+        // default branch and masquerade as a measured station pressure.
+        val validSurfacePressure = cur.surfacePressure
+            ?.takeIf { it.isFinite() && it > 100.0 && it <= 1100.0 }
+        val validQnh = cur.pressureMsl
+            ?.takeIf { it.isFinite() && it > 100.0 && it <= 1100.0 }
         val adjPressure: Double? = when {
             validSurfacePressure != null -> calculateBarometricPressure(
                 basePressure = validSurfacePressure,

@@ -70,6 +70,7 @@ import com.example.data.local.MountainEntity
 import com.example.data.remote.WeatherResponse
 import com.example.data.remote.HourlyData
 import com.example.data.remote.CurrentWeather
+import com.example.data.remote.WeatherUnits
 import com.example.ui.util.MountaineeringHelper
 import com.example.ui.util.SafetyStatus
 import com.example.ui.util.PersianDateHelper
@@ -1309,6 +1310,7 @@ fun HomeScreenContent(
                             daily = weather.daily,
                             hourly = weather.hourly,
                             mountain = mountain,
+                            units = weather.hourlyUnits,
                             apiUtcOffsetSeconds = weather.utcOffsetSeconds,
                             minuteTick = minuteTick
                         )
@@ -7115,7 +7117,7 @@ data class AtmosphereRiskLevels(
     val oxygen: RiskLevel?,
     val chill: RiskLevel?,
     val freezing: RiskLevel?,
-    val uv: RiskLevel,
+    val uv: RiskLevel?,
     val humidity: RiskLevel?,
     val gust: RiskLevel?,
     val visibility: RiskLevel?,
@@ -7157,7 +7159,7 @@ internal fun evaluateAtmosphereRisks(
     oxygenPct: Int?,
     freezingLevelM: Int?,
     altitudeM: Int,
-    uvIndex: Double,
+    uvIndex: Double?,
     isNight: Boolean?,
     humidityPct: Double?,
     visibilityMeters: Double?,
@@ -7171,7 +7173,7 @@ internal fun evaluateAtmosphereRisks(
     oxygen = oxygenPct?.let { RiskPolicy.oxygen(it.toDouble()) },
     chill = windChillC?.let { RiskPolicy.coldApparent(it) },
     freezing = RiskPolicy.freezingLevel(freezingLevelM?.toDouble(), altitudeM),
-    uv = RiskPolicy.uv(uvIndex, isNight = isNight == true),
+    uv = uvIndex?.let { RiskPolicy.uv(it, isNight = isNight == true) },
     humidity = resolveAtmosphereHumidityRisk(humidityPct, visibilityMeters, cloudCoverPct),
     gust = windGustKmh?.let { RiskPolicy.windGust(it, altitudeM) },
     visibility = RiskPolicy.visibility(visibilityMeters, cloudCoverPct),
@@ -7206,7 +7208,7 @@ data class AtmosphereStats(
     val humidity: Double?,
     val surfacePressure: Double?,
     val freezingLevel: Int?,
-    val uvIndex: Double,
+    val uvIndex: Double?,
     val windCategory: String,
     val oxygenRatio: Int?,
     val hypoxiaWarning: String,
@@ -7352,7 +7354,9 @@ internal fun buildAtmosphereStats(
         (snowDepthCm ?: 0.0) > 0.0 ||
         ((precipMm ?: 0.0) > 0.0 && wetBulbAtLevel != null && wetBulbAtLevel <= 0.5)
 
-    val uvIndex = MountaineeringHelper.calculateResolvedUvIndex(
+    // Unknown UV stays nullable instead of fabricating 0.0 / SAFE when neither
+    // daily UV nor hourly radiation (nor a known night) is available.
+    val uvIndex = MountaineeringHelper.calculateResolvedUvIndexOrNull(
         current = current,
         hourly = hourly,
         daily = daily,
@@ -7363,17 +7367,17 @@ internal fun buildAtmosphereStats(
         hourlyIndex = hourlyIndex,
         offsetHours = offsetHours
     )
-    val uvLevel = RiskPolicy.uv(uvIndex, isNight = isNight == true)
-    val uvStat = when (uvLevel) {
-        RiskLevel.DANGER -> "بسیار زیاد (خطر پوست)"
-        RiskLevel.CAUTION -> "متوسط تا زیاد (عینک)"
-        RiskLevel.SAFE -> when {
-            isNight == true -> "بدون پرتو (شب)"
-            uvIndex <= 0.0 -> "بدون تابش مؤثر"
-            else -> "کم و ایمن"
-        }
+    val uvLevel = uvIndex?.let { RiskPolicy.uv(it, isNight = isNight == true) }
+    val uvStat = when {
+        uvIndex == null -> "نامشخص"
+        uvLevel == RiskLevel.DANGER -> "بسیار زیاد (خطر پوست)"
+        uvLevel == RiskLevel.CAUTION -> "متوسط تا زیاد (عینک)"
+        isNight == true -> "بدون پرتو (شب)"
+        uvIndex <= 0.0 -> "بدون تابش مؤثر"
+        else -> "کم و ایمن"
     }
     val uvHint = when {
+        uvIndex == null -> "داده تابش فرابنفش در دسترس نیست"
         isNight == true -> "بدون تابش خورشیدی در شب"
         uvIndex <= 0.0 -> "بدون تابش خورشیدی مؤثر"
         isSnowCoverPresent -> "تشدید با بازتاب برف و ارتفاع"
@@ -7600,11 +7604,13 @@ fun CurrentWeatherSection(
             }
         }
     } ?: "نامشخص"
-    val uvFormatted = if (stats.uvIndex <= 0.0) {
-        "۰.۰ UVI"
-    } else {
-        "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.uvIndex))} UVI"
-    }
+    val uvFormatted = stats.uvIndex?.let { uvIndex ->
+        if (uvIndex <= 0.0) {
+            "۰.۰ UVI"
+        } else {
+            "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", uvIndex))} UVI"
+        }
+    } ?: "نامشخص"
     val windValueText = "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", stats.windSpeed80m))} ک.م/س"
     val windDirectionText = MountaineeringHelper.getWindDirectionPersian(stats.windDirection80m)
     val windSpeedHintText = "سرعت باد: $windValueText"
@@ -8234,8 +8240,9 @@ internal fun buildPressureStormPoints(
         }
 
         // Calculate 3-hour pressure drop (p3hDrop) using actual hourly index.
+        // A shorter/zero-length lookback cannot establish a 3-hour trend.
         val p3Idx = (idx - 3).coerceAtLeast(0)
-        val timeDiff = (idx - p3Idx).coerceAtLeast(1)
+        val timeDiff = idx - p3Idx
         val p3HourlyTempC = hourly.temperature2m.getOrNull(p3Idx)
             ?.takeIf { it.isFinite() }
             ?.let { MountaineeringHelper.normalizeTemperature(it, tempUnit) }
@@ -8249,8 +8256,7 @@ internal fun buildPressureStormPoints(
             targetTempC = p3Temp + (diffAlt * 0.0065)
         )
         val actualP3hDrop: Double? = when {
-            adjP == null || p3AdjP == null -> null
-            idx == p3Idx -> 0.0
+            adjP == null || p3AdjP == null || timeDiff < 3 -> null
             else -> (p3AdjP - adjP) * (3.0 / timeDiff)
         }
         val pointP3hDrop = actualP3hDrop?.coerceAtLeast(0.0)
@@ -8396,7 +8402,7 @@ fun PressureStormChart(
         null -> "داده ناکافی"
     }
 
-    var selectedIndex by remember { mutableIntStateOf(0) }
+    var selectedIndex by remember(points) { mutableIntStateOf(0) }
     val safeSelectedIndex = selectedIndex.coerceIn(0, points.lastIndex)
     val selectedPoint = points.getOrNull(safeSelectedIndex) ?: points.first()
     val pressureColor = getAccentColor()
@@ -9300,6 +9306,104 @@ private fun isHourInInterval(h: Double, start: Double, end: Double): Boolean {
     }
 }
 
+/**
+ * Normalizes the current observation for the mountaineering/alpine dispatch.
+ * `current` is altitude-adjusted but still encoded in the API response units,
+ * so imperial payloads must be converted before comparing or displaying.
+ */
+internal data class AlpineHazardInputs(
+    val tempC: Double,
+    val windSpeedKmh: Double,
+    val windGustKmh: Double?,
+    val capeJkg: Double?,
+    val isWindHazard: Boolean,
+    val isColdHazard: Boolean,
+    val isConvectiveHazard: Boolean,
+    val isWeatherHazard: Boolean
+)
+
+internal fun resolveAlpineHazardInputs(
+    current: com.example.data.remote.CurrentWeather,
+    hourly: com.example.data.remote.HourlyData?,
+    units: com.example.data.remote.WeatherUnits? = null,
+    altitudeM: Int = 0
+): AlpineHazardInputs {
+    val tempUnit = units?.temperature2m ?: "°C"
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val gustUnit = units?.windGusts10m ?: windUnit
+
+    val tempC = MountaineeringHelper.normalizeTemperature(current.temperature2m, tempUnit)
+    val windSpeedKmh = MountaineeringHelper.normalizeWindSpeed(current.windSpeed10m, windUnit)
+    val windGustKmh = current.windGusts10m
+        ?.takeIf { it.isFinite() }
+        ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
+
+    val hourPrefix = current.time.takeIf { it.length >= 13 }?.take(13)
+    val currentHourIdx = if (hourPrefix != null && hourly != null) {
+        hourly.time.indexOfFirst { it.startsWith(hourPrefix) }
+    } else -1
+    val capeJkg = current.cape
+        ?.takeIf { it.isFinite() && it >= 0.0 }
+        ?.let { MountaineeringHelper.sanitizeCape(it) }
+        ?: hourly?.cape?.getOrNull(currentHourIdx)
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?.let { MountaineeringHelper.sanitizeCape(it) }
+
+    // Shared altitude-aware wind/cold thresholds; convective instability at the
+    // CAPE caution threshold or an explicit WMO thunderstorm code is treated as
+    // a hazard inside the alpine golden window.
+    val isWindHazard = RiskPolicy.wind(
+        speedKmh = windSpeedKmh,
+        gustsKmh = windGustKmh ?: 0.0,
+        altitudeM = altitudeM
+    ) == RiskLevel.DANGER
+    val isColdHazard = RiskPolicy.coldAir(tempC) == RiskLevel.DANGER
+    val isConvectiveHazard = RiskPolicy.thunder(current.weatherCode) == RiskLevel.DANGER ||
+        (capeJkg != null && RiskPolicy.cape(capeJkg) != RiskLevel.SAFE)
+    val isWeatherHazard = isWindHazard || isColdHazard || isConvectiveHazard
+    return AlpineHazardInputs(
+        tempC = tempC,
+        windSpeedKmh = windSpeedKmh,
+        windGustKmh = windGustKmh,
+        capeJkg = capeJkg,
+        isWindHazard = isWindHazard,
+        isColdHazard = isColdHazard,
+        isConvectiveHazard = isConvectiveHazard,
+        isWeatherHazard = isWeatherHazard
+    )
+}
+
+internal data class AlpineWindowGeometry(
+    val startUTC: Double,
+    val endUTC: Double,
+    val durationHours: Double
+)
+
+/**
+ * Computes the alpine golden window (start = sunrise - 2h, end = sunset - 4h).
+ * Returns `null` when the day is too short for a positive-length window instead
+ * of wrapping a negative interval into a bogus ~24h safe window.
+ */
+internal fun resolveAlpineWindowGeometry(
+    riseUTC: Double?,
+    setUTC: Double?
+): AlpineWindowGeometry? {
+    if (riseUTC == null || setUTC == null || !riseUTC.isFinite() || !setUTC.isFinite()) return null
+    val daylightHours = ((setUTC - riseUTC) % 24.0 + 24.0) % 24.0
+    val durationHours = daylightHours - 2.0
+    if (durationHours <= 0.0) return null
+    val startUTC = ((riseUTC - 2.0) % 24.0 + 24.0) % 24.0
+    val endUTC = ((setUTC - 4.0) % 24.0 + 24.0) % 24.0
+    return AlpineWindowGeometry(startUTC, endUTC, durationHours)
+}
+
+/** Rounds a duration to whole minutes, carrying 60 minutes into the next hour. */
+internal fun splitRoundedHoursMinutes(durationHours: Double): Pair<Int, Int> {
+    if (!durationHours.isFinite() || durationHours <= 0.0) return 0 to 0
+    val totalMinutes = kotlin.math.round(durationHours * 60.0).toLong()
+    return (totalMinutes / 60L).toInt() to (totalMinutes % 60L).toInt()
+}
+
 @Composable
 fun MountaineeringStatsSection(
     current: com.example.data.remote.CurrentWeather,
@@ -9307,6 +9411,7 @@ fun MountaineeringStatsSection(
     daily: com.example.data.remote.DailyData?,
     hourly: com.example.data.remote.HourlyData?,
     mountain: com.example.data.local.MountainEntity,
+    units: com.example.data.remote.WeatherUnits? = null,
     apiUtcOffsetSeconds: Int? = null,
     minuteTick: Long = 0L
 ) {
@@ -9404,32 +9509,65 @@ fun MountaineeringStatsSection(
         }
     }
 
-    val nauticalDawnLocal = remember(twilightTimesUTC, peakOffsetHours) {
-        twilightTimesUTC?.nauticalDawnUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
-    }
-    val nauticalDawnPersian = remember(nauticalDawnLocal) {
-        nauticalDawnLocal?.let {
-            "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(
-                com.example.ui.util.AstronomicalCalculator.formatFractionalHour(it)
-            )
-        } ?: "--:--"
-    }
+    val isPolarDay = sunTimesUTC?.isAlwaysAbove == true
+    val isPolarNight = sunTimesUTC?.isAlwaysBelow == true
+    val sunTimesUsable = sunTimesUTC != null &&
+        !sunTimesUTC.isAlwaysBelow &&
+        !sunTimesUTC.isAlwaysAbove &&
+        sunTimesUTC.sunriseUTC != null &&
+        sunTimesUTC.sunsetUTC != null
 
-    val sunriseLocal = remember(sunTimesUTC, peakOffsetHours) {
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
-            val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
+    val alpineGeometry = remember(sunTimesUTC, sunTimesUsable) {
+        if (sunTimesUsable) {
+            resolveAlpineWindowGeometry(sunTimesUTC?.sunriseUTC, sunTimesUTC?.sunsetUTC)
+        } else null
+    }
+    val hasAlpineWindow = alpineGeometry != null
+
+    val sunriseLocal = remember(sunTimesUTC, sunTimesUsable, peakOffsetHours) {
+        if (sunTimesUsable) {
+            val riseUTC = sunTimesUTC?.sunriseUTC ?: 6.0
             ((riseUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
         } else {
             6.0
         }
     }
 
-    val sunsetLocal = remember(sunTimesUTC, peakOffsetHours) {
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
-            val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
+    val sunsetLocal = remember(sunTimesUTC, sunTimesUsable, peakOffsetHours) {
+        if (sunTimesUsable) {
+            val setUTC = sunTimesUTC?.sunsetUTC ?: 18.0
             ((setUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
         } else {
             18.0
+        }
+    }
+
+    val dawnLocal = remember(twilightTimesUTC, peakOffsetHours, sunriseLocal) {
+        twilightTimesUTC?.nauticalDawnUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+            ?: ((sunriseLocal - 0.8 + 24.0) % 24.0)
+    }
+    val duskLocal = remember(twilightTimesUTC, peakOffsetHours, sunsetLocal) {
+        twilightTimesUTC?.nauticalDuskUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+            ?: ((sunsetLocal + 0.8) % 24.0)
+    }
+    val dawnPersian = remember(dawnLocal, isPolarDay, isPolarNight, sunTimesUsable) {
+        when {
+            isPolarDay -> "روشن دائم"
+            isPolarNight -> "تاریک دائم"
+            !sunTimesUsable -> "نامشخص"
+            else -> "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(
+                com.example.ui.util.AstronomicalCalculator.formatFractionalHour(dawnLocal)
+            )
+        }
+    }
+    val duskPersian = remember(duskLocal, isPolarDay, isPolarNight, sunTimesUsable) {
+        when {
+            isPolarDay -> "روشن دائم"
+            isPolarNight -> "تاریک دائم"
+            !sunTimesUsable -> "نامشخص"
+            else -> "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(
+                com.example.ui.util.AstronomicalCalculator.formatFractionalHour(duskLocal)
+            )
         }
     }
 
@@ -9452,21 +9590,19 @@ fun MountaineeringStatsSection(
         if (sunTimesUTC != null) RiskLevel.SAFE else RiskLevel.CAUTION
     val calculationPrecisionColor = RiskPalette.tint(calculationPrecisionLevel, isDark)
 
-    val isCurrentlyDaylight = remember(sunTimesUTC, currentHourUTC, peakOffsetHours) {
-        if (sunTimesUTC != null) {
-            if (sunTimesUTC.isAlwaysAbove) {
-                true
-            } else if (sunTimesUTC.isAlwaysBelow) {
-                false
+    val isCurrentlyDaylight = remember(sunTimesUTC, sunTimesUsable, currentHourUTC, peakOffsetHours, isPolarDay, isPolarNight) {
+        if (sunTimesUsable) {
+            val riseUTC = sunTimesUTC?.sunriseUTC ?: 6.0
+            val setUTC = sunTimesUTC?.sunsetUTC ?: 18.0
+            if (riseUTC < setUTC) {
+                currentHourUTC >= riseUTC && currentHourUTC < setUTC
             } else {
-                val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-                val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
-                if (riseUTC < setUTC) {
-                    currentHourUTC >= riseUTC && currentHourUTC < setUTC
-                } else {
-                    currentHourUTC >= riseUTC || currentHourUTC < setUTC
-                }
+                currentHourUTC >= riseUTC || currentHourUTC < setUTC
             }
+        } else if (isPolarDay) {
+            true
+        } else if (isPolarNight) {
+            false
         } else {
             // sunTimesUTC==null فقط وقتی رخ میدهد که خود calculateSunriseSunsetUTC
             // خطا کرده باشد؛ اینجا از آفست قله (نه منطقه دستگاه) استفاده میکنیم
@@ -9476,18 +9612,18 @@ fun MountaineeringStatsSection(
         }
     }
 
-    val sunStats = remember(sunTimesUTC, peakOffsetHours) {
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
-            val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-            val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
+    val sunStats = remember(sunTimesUTC, sunTimesUsable, peakOffsetHours) {
+        if (sunTimesUsable) {
+            val riseUTC = sunTimesUTC?.sunriseUTC ?: 6.0
+            val setUTC = sunTimesUTC?.sunsetUTC ?: 18.0
             
             val peakSunriseHour = ((riseUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
             val peakSunsetHour = ((setUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
             
-            val totalDaylightHours = if (setUTC > riseUTC) setUTC - riseUTC else (setUTC + 24.0) - riseUTC
-            val daylightH = totalDaylightHours.toInt()
-            val daylightM = Math.round((totalDaylightHours - daylightH) * 60.0).toInt() % 60
+            val totalDaylightHours = ((setUTC - riseUTC) % 24.0 + 24.0) % 24.0
+            val (daylightH, daylightM) = splitRoundedHoursMinutes(totalDaylightHours)
             
+            val geometry = resolveAlpineWindowGeometry(riseUTC, setUTC)
             val peakAlpineStartHour = (peakSunriseHour - 2.0 + 24.0) % 24.0
             val peakAlpineEndHour = (peakSunsetHour - 4.0 + 24.0) % 24.0
             
@@ -9496,8 +9632,16 @@ fun MountaineeringStatsSection(
             val formattedAlpineStart = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(peakAlpineStartHour)
             val formattedAlpineEnd = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(peakAlpineEndHour)
             
-            val alpineStartP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineStart)
-            val alpineEndP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineEnd)
+            val alpineStartP = if (geometry != null) {
+                "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineStart)
+            } else {
+                "غیرقابل اجرا"
+            }
+            val alpineEndP = if (geometry != null) {
+                "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineEnd)
+            } else {
+                "غیرقابل اجرا"
+            }
             val sunriseP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedSunrise)
             val sunsetP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedSunset)
             val totalDaylightP = "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(daylightH)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(daylightM)} دقیقه"
@@ -9544,8 +9688,8 @@ fun MountaineeringStatsSection(
     val alpineStartPersian = sunStats.alpineStartPersian
     val alpineEndPersian = sunStats.alpineEndPersian
 
-    val currentProgressPercent = remember(sunTimesUTC, currentHourUTC, isCurrentlyDaylight) {
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
+    val currentProgressPercent = remember(sunTimesUTC, sunTimesUsable, currentHourUTC, isCurrentlyDaylight) {
+        if (sunTimesUsable) {
             val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
             val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
             if (isCurrentlyDaylight) {
@@ -9560,8 +9704,8 @@ fun MountaineeringStatsSection(
         }
     }
 
-    val daylightReport = remember(sunTimesUTC, currentHourUTC, isCurrentlyDaylight) {
-        if (sunTimesUTC == null) {
+    val daylightReport = remember(sunTimesUTC, sunTimesUsable, currentHourUTC, isCurrentlyDaylight) {
+        if (sunTimesUTC == null || (!sunTimesUTC.isAlwaysAbove && !sunTimesUTC.isAlwaysBelow && !sunTimesUsable)) {
             return@remember DaylightReport(
                 status = "خطا در پایش",
                 message = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
@@ -9596,8 +9740,7 @@ fun MountaineeringStatsSection(
             } else {
                 (setUTC + 24.0) - currentHourUTC
             }
-            val h = remainingHours.toInt()
-            val m = Math.round((remainingHours - h) * 60.0).toInt() % 60
+            val (h, m) = splitRoundedHoursMinutes(remainingHours)
             val timeStr = if (h > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(h)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(m)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(m)} دقیقه"
             
             val shadowWarning = if (remainingHours <= 1.0) {
@@ -9626,8 +9769,7 @@ fun MountaineeringStatsSection(
             } else {
                 (riseUTC + 24.0) - currentHourUTC
             }
-            val h = remainingHours.toInt()
-            val m = Math.round((remainingHours - h) * 60.0).toInt() % 60
+            val (h, m) = splitRoundedHoursMinutes(remainingHours)
             val timeStr = if (h > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(h)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(m)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(m)} دقیقه"
             
             val isPostSunset = if (riseUTC < setUTC) currentHourUTC >= setUTC else (currentHourUTC >= setUTC && currentHourUTC < riseUTC)
@@ -9642,21 +9784,41 @@ fun MountaineeringStatsSection(
         }
     }
 
-    val currentWindSpeed = current.windSpeed10m ?: 0.0
-    val currentWindGusts = current.windGusts10m ?: 0.0
-    val currentTemp = current.temperature2m ?: 0.0
-    val currentCape = current.cape ?: hourly?.cape?.getOrNull(
-        hourly.time.indexOfFirst { it.startsWith(current.time.take(13)) }.coerceAtLeast(0)
-    ) ?: 0.0
+    val hazardInputs = remember(current, hourly, units, altitude) {
+        resolveAlpineHazardInputs(current, hourly, units, altitude)
+    }
+    val currentWindSpeed = hazardInputs.windSpeedKmh
+    val currentWindGusts = hazardInputs.windGustKmh
+    val currentTemp = hazardInputs.tempC
+    val currentCape = hazardInputs.capeJkg
     // اسکیل §21: کد ۹۵ (طوفان تندری) و کدهای ۹۶/۹۹ (با تگرگ) مخاطرهی حیاتیاند
     // حتی با باد ملایم؛ بدون این گارد، پنجره طلایی برای ساعت طوفانی «ایمن» رندر میشد.
-    val isConvectiveHazard = current.weatherCode in listOf(95, 96, 99) || currentCape >= 400.0
-    val isWeatherHazardInAlpine = currentWindSpeed >= 38.0 || currentWindGusts >= 55.0 ||
-        currentTemp <= -20.0 || isConvectiveHazard
+    val isConvectiveHazard = hazardInputs.isConvectiveHazard
+    val isWeatherHazardInAlpine = hazardInputs.isWeatherHazard
 
-    val alpineReport = remember(sunTimesUTC, currentHourUTC, isWeatherHazardInAlpine, currentWindSpeed, currentTemp, current.weatherCode, currentCape) {
-        if (sunTimesUTC == null || sunTimesUTC.isAlwaysBelow || sunTimesUTC.isAlwaysAbove) {
-            val errMsg = if (sunTimesUTC == null) "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید." else "محاسبات فنی به علت موقعیت قطبی در دسترس نیست."
+    val alpineReport = remember(
+        sunTimesUTC,
+        sunTimesUsable,
+        alpineGeometry,
+        currentHourUTC,
+        altitude,
+        hazardInputs.isWindHazard,
+        hazardInputs.isColdHazard,
+        isWeatherHazardInAlpine,
+        currentWindSpeed,
+        currentWindGusts,
+        currentTemp,
+        current.weatherCode,
+        currentCape
+    ) {
+        if (!sunTimesUsable) {
+            val errMsg = if (sunTimesUTC == null) {
+                "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید."
+            } else if (sunTimesUTC.isAlwaysBelow || sunTimesUTC.isAlwaysAbove) {
+                "محاسبات فنی به علت موقعیت قطبی در دسترس نیست."
+            } else {
+                "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید."
+            }
             return@remember AlpineWindowReport(
                 status = "خطا در پایش بازه آلپاین",
                 message = errMsg,
@@ -9667,16 +9829,24 @@ fun MountaineeringStatsSection(
                 isInside = false
             )
         }
+
+        val geometry = alpineGeometry
+        if (geometry == null) {
+            return@remember AlpineWindowReport(
+                status = "بازه آلپاین در این روز وجود ندارد",
+                message = "طول روز برای تشکیل پنجره آلپاین (حداقل ۲ ساعت روشنایی) کافی نیست؛ صعود در این تاریخ ایمن نیست.",
+                riskLevel = RiskPolicy.alpineWindow(isAvailable = false),
+                icon = Icons.Default.Info,
+                currentProgress = 0.0f,
+                totalDurationText = "--",
+                isInside = false
+            )
+        }
         
-        val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-        val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
-        
-        val alpineStartUTC = (riseUTC - 2.0 + 24.0) % 24.0
-        val alpineEndUTC = (setUTC - 4.0 + 24.0) % 24.0
-        
-        val totalAlpineHours = if (alpineEndUTC > alpineStartUTC) alpineEndUTC - alpineStartUTC else (alpineEndUTC + 24.0) - alpineStartUTC
-        val durationH = totalAlpineHours.toInt()
-        val durationM = Math.round((totalAlpineHours - durationH) * 60.0).toInt() % 60
+        val alpineStartUTC = geometry.startUTC
+        val alpineEndUTC = geometry.endUTC
+        val totalAlpineHours = geometry.durationHours
+        val (durationH, durationM) = splitRoundedHoursMinutes(totalAlpineHours)
         val totalAlpineDurationPersian = "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(durationH)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(durationM)} دقیقه"
         
         val isInside = if (alpineStartUTC < alpineEndUTC) {
@@ -9690,7 +9860,7 @@ fun MountaineeringStatsSection(
             (elapsed / totalAlpineHours).toFloat().coerceIn(0.0f, 1.0f)
         } else {
             val distToStart = if (currentHourUTC < alpineStartUTC) alpineStartUTC - currentHourUTC else (alpineStartUTC + 24.0) - currentHourUTC
-            val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - alpineEndUTC
+            val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - currentHourUTC
             if (distToStart < distFromEnd) 0.0f else 1.0f
         }
         
@@ -9708,16 +9878,24 @@ fun MountaineeringStatsSection(
         if (isInside) {
             // فاصله تا پایان پنجره؛ هر دو طرف با wrap-around ۲۴ ساعته سنجیده میشود
             val remainingHours = if (currentHourUTC < alpineEndUTC) alpineEndUTC - currentHourUTC else (alpineEndUTC + 24.0) - currentHourUTC
-            val rh = remainingHours.toInt()
-            val rm = Math.round((remainingHours - rh) * 60.0).toInt() % 60
+            val (rh, rm) = splitRoundedHoursMinutes(remainingHours)
             val timeP = if (rh > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rh)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه"
             
             if (isWeatherHazardInAlpine) {
                 val pWind = com.example.ui.util.PersianDateHelper.formatToPersianDigits(currentWindSpeed.toInt())
+                val pGust = currentWindGusts?.takeIf { RiskPolicy.windGust(it, altitude) == RiskLevel.DANGER }?.let {
+                    com.example.ui.util.PersianDateHelper.formatToPersianDigits(it.toInt())
+                }
                 val pTemp = com.example.ui.util.PersianDateHelper.formatToPersianDigits(currentTemp.toInt())
+                val isWindSpeedDanger = RiskPolicy.windSpeed(currentWindSpeed, altitude) == RiskLevel.DANGER
                 val hazardCause = when {
                     isConvectiveHazard -> "خطر صاعقه و ناپایداری همرفتی (وضعیت تندری جبهه صعود)"
-                    currentWindSpeed >= 38.0 || currentWindGusts >= 55.0 -> "باد شدید ($pWind ک‌م/س)"
+                    hazardInputs.isWindHazard -> when {
+                        isWindSpeedDanger && pGust != null -> "باد شدید ($pWind ک‌م/س) / تندباد ($pGust ک‌م/س)"
+                        isWindSpeedDanger -> "باد شدید ($pWind ک‌م/س)"
+                        pGust != null -> "تندباد شدید ($pGust ک‌م/س)"
+                        else -> "باد شدید ($pWind ک‌م/س)"
+                    }
                     else -> "سرمای افراطی ($pTemp°C)"
                 }
                 status = "پنجره نوری فعال اما مخاطره‌آمیز (طوفان/باد)"
@@ -9728,16 +9906,14 @@ fun MountaineeringStatsSection(
             }
         } else {
             if (distToStart < 12.0) {
-                val rh = distToStart.toInt()
-                val rm = Math.round((distToStart - rh) * 60.0).toInt() % 60
+                val (rh, rm) = splitRoundedHoursMinutes(distToStart)
                 val timeP = if (rh > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rh)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه"
                 
                 status = "قبل از پنجره طلایی"
                 message = "بازه صعود آلپاین هنوز شروع نشده است. $timeP تا آغاز پنجره طلایی آلپاین باقی مانده است. زمان باقی‌مانده را صرف آمادگی تجهیزات فنی، مسیریابی نهایی و هیدراتاسیون کنید."
             } else {
-                val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - alpineEndUTC
-                val rh = distFromEnd.toInt()
-                val rm = Math.round((distFromEnd - rh) * 60.0).toInt() % 60
+                val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - currentHourUTC
+                val (rh, rm) = splitRoundedHoursMinutes(distFromEnd)
                 val timeP = if (rh > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rh)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه"
                 
                 status = "خروج اضطراری (بازه تاریک)"
@@ -9899,7 +10075,12 @@ fun MountaineeringStatsSection(
                 isInSky = false,
                 stateText = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
                 intensity = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
-                intensityLevel = RiskLevel.DANGER,
+                intensityLevel = RiskPolicy.moonlight(
+                    effectiveIlluminationPercent = 0.0,
+                    isMoonInSky = false,
+                    isCurrentlyDaylight = isCurrentlyDaylight,
+                    isValid = false
+                ),
                 isValid = false,
                 ageDays = 0.0,
                 effectiveIlluminationPercent = 0.0,
@@ -10158,13 +10339,6 @@ fun MountaineeringStatsSection(
                 Spacer(modifier = Modifier.height(12.dp))
 
                 // 24h day-to-night timeline bar
-                val dawnLocal = nauticalDawnLocal ?: ((sunriseLocal - 0.8 + 24.0) % 24.0)
-                val duskLocal = (sunsetLocal + 0.8) % 24.0
-                val formattedDawn = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(dawnLocal)
-                val formattedDusk = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(duskLocal)
-                val dawnPersian = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedDawn)
-                val duskPersian = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedDusk)
-
                 val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 
                 Box(
@@ -10186,6 +10360,12 @@ fun MountaineeringStatsSection(
                         for (i in 0 until 240) {
                             val hourVal = i * 0.1
                             val color = when {
+                                isPolarDay -> {
+                                    if (isDark) Color(0xFFFCD34D) else Color(0xFFF59E0B)
+                                }
+                                isPolarNight || !sunTimesUsable -> {
+                                    if (isDark) Color(0xFF1E293B) else Color(0xFF94A3B8)
+                                }
                                 isHourInInterval(hourVal, sunriseLocal, sunsetLocal) -> {
                                     if (isDark) Color(0xFFFCD34D) else Color(0xFFF59E0B) // Golden Daylight
                                 }
@@ -10348,12 +10528,13 @@ fun MountaineeringStatsSection(
     val moonTone = RiskPalette.tone(moonDetails.intensityLevel, isDark)
     val moonStatusColor = moonTone.tint
 
-    val moonStatusText = if (isCurrentlyDaylight) {
-        "وضعیت: روز فعال (روشنایی خورشید)"
-    } else if (moonDetails.isInSky) {
-        if (moonDetails.effectiveIlluminationPercent >= 45.0) "وضعیت: نور ماه مطلوب (ایمن/کمکی)" else "وضعیت: مهتاب ضعیف (نیاز به هدلامپ)"
-    } else {
-        "وضعیت: ماه زیر افق (تاریکی مطلق/توجه)"
+    val moonStatusText = when {
+        isCurrentlyDaylight -> "وضعیت: روز فعال (روشنایی خورشید)"
+        !moonDetails.isValid -> "وضعیت: اطلاعات نجومی نامشخص"
+        moonDetails.isInSky -> {
+            if (moonDetails.effectiveIlluminationPercent >= 45.0) "وضعیت: نور ماه مطلوب (ایمن/کمکی)" else "وضعیت: مهتاب ضعیف (نیاز به هدلامپ)"
+        }
+        else -> "وضعیت: ماه زیر افق (تاریکی مطلق/توجه)"
     }
 
     Card(
@@ -10366,19 +10547,26 @@ fun MountaineeringStatsSection(
             containerColor = moonTone.container
         )
     ) {
-        val horizonLevel: RiskLevel? = when {
-            isCurrentlyDaylight -> null
-            moonDetails.isInSky -> RiskLevel.SAFE
-            else -> RiskLevel.DANGER
-        }
+        val horizonLevel: RiskLevel? = if (isCurrentlyDaylight) null else moonDetails.intensityLevel
         val horizonTone = RiskPalette.tone(horizonLevel, isDark)
         val horizonColor = horizonTone.tint
 
-        val horizonMessage = remember(moonDetails.isInSky, isCurrentlyDaylight) {
+        val horizonMessage = remember(
+            moonDetails.isInSky,
+            moonDetails.effectiveIlluminationPercent,
+            moonDetails.isValid,
+            isCurrentlyDaylight
+        ) {
             if (isCurrentlyDaylight) {
                 "با توجه به حضور آفتاب در آسمان و روشنایی روز، درخشندگی ماه فاقد کارکرد نوری در ناوبری است."
+            } else if (!moonDetails.isValid) {
+                "اطلاعات نجومی ماه در دسترس نیست؛ برنامه‌ریزی ناوبری شبانه را با روشنایی مصنوعی و احتیاط انجام دهید."
             } else if (moonDetails.isInSky) {
-                "ماه بالای خط افق جبهه مستقر است و با بازتاب نور اتمسفری، مسیریابی در صعود را تسهیل می‌کند."
+                if (moonDetails.effectiveIlluminationPercent >= 45.0) {
+                    "ماه بالای خط افق جبهه مستقر است و با بازتاب نور اتمسفری، مسیریابی در صعود را تسهیل می‌کند."
+                } else {
+                    "ماه بالای افق است اما بازتاب مؤثر آن برای ناوبری کافی نیست؛ استفاده از هدلامپ الزامی است."
+                }
             } else {
                 "ماه در حال حاضر زیر افق کوهستان قرار دارد. صعود در تاریکی مطلق و ظلمت کامل کوهستان رقم خواهد خورد."
             }
@@ -10744,7 +10932,7 @@ fun MountaineeringStatsSection(
             Spacer(modifier = Modifier.height(12.dp))
 
             // Unified Smart Astronomical & Technical Climbing Dispatch Box
-            val advisoryMessage = remember(moonDetails.isInSky, moonDetails.illuminationPercent, moonDetails.effectiveIlluminationPercent, isCurrentlyDaylight, moonDetails.moonrise, currentTemp, altitude) {
+            val advisoryMessage = remember(moonDetails.isInSky, moonDetails.isValid, moonDetails.illuminationPercent, moonDetails.effectiveIlluminationPercent, isCurrentlyDaylight, moonDetails.moonrise, currentTemp, altitude) {
                 val effectiveIllumFormatted = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.effectiveIlluminationPercent))
                 val rawIllumFormatted = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.illuminationPercent))
                 val altFormatted = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(altitude)
@@ -10755,6 +10943,8 @@ fun MountaineeringStatsSection(
 
                 if (isCurrentlyDaylight) {
                     "• وضعیت نور: روز فعال (روشنایی کامل خورشید)\n• دید محیطی: دید افقی کامل و ایده‌آل جبهه‌ها و یال‌های صعود بدون نیاز به روشنایی مصنوعی.\n• توصیه فنی: نیازی به پایش شدت مهتاب در حضور روشنایی مستقیم خورشید نیست."
+                } else if (!moonDetails.isValid) {
+                    "• وضعیت نور: اطلاعات نجومی ماه در دسترس نیست؛ نمی‌توان روی مهتاب برای ناوبری شبانه حساب کرد.\n• تجهیزات لازم: هدلامپ بالای ۳۰۰ لومن با باتری پشتیبان + سیستم‌های ناوبری فعال آفلاین\n• توصیه فنی: برنامه‌ریزی صعود شبانه را با فرض تاریکی مطلق و روشنایی مصنوعی انجام دهید."
                 } else if (!moonDetails.isInSky) {
                     val timingNote = if (moonDetails.illuminationPercent >= 40.0) {
                         "\n• ⚠️ عدم همزمانی حضور ماه: فاز ماه $rawIllumFormatted٪ است، اما طلوع آن ساعت ${moonDetails.moonrise} می‌باشد. تا قبل از طلوع، پیمایش در تاریکی مطلق (بدون مهتاب) است!"
@@ -11046,7 +11236,12 @@ fun MountaineeringStatsSection(
                         color = textSecondary
                     )
                     Text(
-                        text = if (alpineReport.currentProgress >= 1.0f) "پنجره سپری شده" else if (alpineReport.currentProgress <= 0.0f) "پنجره پیش‌رو" else "\u200E${PersianDateHelper.formatToPersianDigits((alpineReport.currentProgress * 100).toInt())}% طی شده",
+                        text = when {
+                            !hasAlpineWindow -> if (sunTimesUsable) "بازه کافی نیست" else "نامشخص"
+                            alpineReport.currentProgress >= 1.0f -> "پنجره سپری شده"
+                            alpineReport.currentProgress <= 0.0f -> "پنجره پیش‌رو"
+                            else -> "\u200E${PersianDateHelper.formatToPersianDigits((alpineReport.currentProgress * 100).toInt())}% طی شده"
+                        },
                         fontSize = 9.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = alpineColor
@@ -11077,6 +11272,9 @@ fun MountaineeringStatsSection(
                         for (i in 0 until 240) {
                             val hourVal = i * 0.1
                             val color = when {
+                                !hasAlpineWindow -> {
+                                    if (isDark) Color(0xFF1E293B) else Color(0xFF94A3B8)
+                                }
                                 isHourInInterval(hourVal, alpineStartLocal, alpineEndLocal) -> {
                                     alpineSafeColor // Alpine Safe Window
                                 }

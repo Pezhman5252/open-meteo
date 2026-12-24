@@ -380,12 +380,74 @@ class AtmosphereRiskTest {
         assertNull(stats.risks.cape)
         assertNull(stats.risks.snowfall)
         assertNull(stats.risks.gust)
+        assertNull(stats.uvIndex)
+        assertNull(stats.risks.uv)
+        assertEquals("نامشخص", stats.uvStatus)
         assertEquals("نامشخص", stats.hypoxiaWarning)
         assertEquals("نامشخص", stats.humidityWarning)
         assertEquals("نامشخص", stats.cloudCoverWarning)
         assertEquals("نامشخص", stats.dewPointWarning)
         assertEquals("نامشخص", stats.snowfallWarning)
         assertEquals("نامشخص", stats.spreadWarning)
+    }
+
+    @Test
+    fun resolvedUvIndexStaysUnknownWithoutObservationsButKnownNightIsZero() {
+        val noUvCurrent = CurrentWeather(time = testTime, temperature2m = 10.0, weatherCode = 0)
+        assertNull(
+            MountaineeringHelper.calculateResolvedUvIndexOrNull(
+                current = noUvCurrent,
+                hourly = null,
+                altitude = 3000,
+                daily = null
+            )
+        )
+        // Backward-compatible non-null wrapper keeps returning 0.0 for callers
+        // outside the atmosphere section that still require a number.
+        assertEquals(
+            0.0,
+            MountaineeringHelper.calculateResolvedUvIndex(
+                current = noUvCurrent,
+                hourly = null,
+                altitude = 3000,
+                daily = null
+            ),
+            0.001
+        )
+        // A known night is a real 0.0 observation, not missing data.
+        val nightCurrent = noUvCurrent.copy(isDay = 0)
+        assertEquals(
+            0.0,
+            MountaineeringHelper.calculateResolvedUvIndexOrNull(
+                current = nightCurrent,
+                hourly = null,
+                altitude = 3000,
+                daily = null
+            )!!,
+            0.001
+        )
+    }
+
+    @Test
+    fun corruptPressureIsNotTreatedAsMeasuredStationPressure() {
+        val corrupt = CurrentWeather(
+            time = testTime,
+            temperature2m = 10.0,
+            surfacePressure = 5.0,
+            pressureMsl = 2000.0,
+            weatherCode = 0
+        )
+        val adjusted = MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+            cur = corrupt,
+            hourly = null,
+            mountainAltitude = 3000,
+            targetAltitude = 3000,
+            mountainName = testMountain.name,
+            lat = testMountain.latitude,
+            lon = testMountain.longitude,
+            apiUtcOffsetSeconds = 0
+        )
+        assertNull(adjusted.surfacePressure)
     }
 
     @Test
@@ -540,12 +602,15 @@ class AtmosphereRiskTest {
         assertEquals(100.0, first.cape!!, 0.001)
         assertEquals(30, first.stormProbability)
         assertEquals(RiskLevel.CAUTION, first.riskLevel)
-        assertEquals(0.0, first.p3hDrop!!, 0.001)
+        // No 3-hour lookback exists for the first three hours of the window.
+        assertNull(first.p3hDrop)
 
         val second = points[1]
         assertEquals(71, second.weatherCode)
         assertEquals(20.0 * 1.60934, second.windGusts!!, 0.01)
         assertEquals(20, second.precipProb)
+        assertNull(second.p3hDrop)
+        assertNull(points[2].p3hDrop)
     }
 
     @Test
@@ -659,7 +724,7 @@ class AtmosphereRiskTest {
             current = current,
             apiUtcOffsetSeconds = 0
         )
-        assertEquals(0.0, points[0].p3hDrop!!, 0.001)
+        assertNull(points[0].p3hDrop)
         assertEquals(RiskLevel.SAFE, points[0].riskLevel)
         assertEquals(3.0, points[3].p3hDrop!!, 0.001)
         assertEquals(RiskLevel.DANGER, points[3].riskLevel)

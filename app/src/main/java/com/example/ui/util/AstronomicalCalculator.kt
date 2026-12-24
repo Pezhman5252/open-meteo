@@ -429,8 +429,8 @@ object AstronomicalCalculator {
                 }
 
                 val exactLocalHour = (tLow + tHigh) / 2.0
-                // Convert back to UTC to fit the existing code expectations
-                val exactUT = exactLocalHour - tzOffset
+                // Convert back to UTC and normalize to the documented 0..24 contract.
+                val exactUT = normalizeHour(exactLocalHour - tzOffset)
                 if (yPrev < 0.0) {
                     if (riseUT == null) riseUT = exactUT
                 } else {

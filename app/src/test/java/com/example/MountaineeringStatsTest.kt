@@ -1,0 +1,196 @@
+package com.example
+
+import com.example.data.remote.CurrentWeather
+import com.example.data.remote.HourlyData
+import com.example.data.remote.WeatherUnits
+import com.example.ui.screens.resolveAlpineHazardInputs
+import com.example.ui.screens.resolveAlpineWindowGeometry
+import com.example.ui.screens.splitRoundedHoursMinutes
+import com.example.ui.util.AstronomicalCalculator
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Calendar
+import java.util.TimeZone
+
+class MountaineeringStatsTest {
+
+    private val imperialUnits = WeatherUnits(
+        temperature2m = "°F",
+        windSpeed10m = "mph",
+        windGusts10m = "mph"
+    )
+
+    @Test
+    fun alpineHazardInputsNormalizeImperialUnitsBeforeThresholds() {
+        // 25 mph = 40.2 km/h crosses the shared high-altitude (4500 m) danger
+        // threshold of 35 km/h only after unit normalization; 50°F is a safe 10°C.
+        val windHazard = resolveAlpineHazardInputs(
+            current = CurrentWeather(
+                time = "2026-08-15T12:00",
+                temperature2m = 50.0,
+                windSpeed10m = 25.0,
+                windGusts10m = 20.0,
+                weatherCode = 1
+            ),
+            hourly = null,
+            units = imperialUnits,
+            altitudeM = 4500
+        )
+        assertEquals(10.0, windHazard.tempC, 0.01)
+        assertEquals(25.0 * 1.60934, windHazard.windSpeedKmh, 0.01)
+        assertEquals(20.0 * 1.60934, windHazard.windGustKmh!!, 0.01)
+        assertTrue(windHazard.isWindHazard)
+        assertTrue(windHazard.isWeatherHazard)
+
+        // Same 40.2 km/h wind is below the <=2000 m danger threshold (60 km/h).
+        val lowAltitudeWind = resolveAlpineHazardInputs(
+            current = CurrentWeather(
+                time = "2026-08-15T12:00",
+                temperature2m = 50.0,
+                windSpeed10m = 25.0,
+                windGusts10m = 20.0,
+                weatherCode = 1
+            ),
+            hourly = null,
+            units = imperialUnits,
+            altitudeM = 1500
+        )
+        assertFalse(lowAltitudeWind.isWindHazard)
+        assertFalse(lowAltitudeWind.isWeatherHazard)
+
+        // 35 mph gust = 56.3 km/h (crosses the 50 km/h high-altitude gust danger
+        // threshold only after conversion).
+        val gustHazard = resolveAlpineHazardInputs(
+            current = CurrentWeather(
+                time = "2026-08-15T12:00",
+                temperature2m = 50.0,
+                windSpeed10m = 10.0,
+                windGusts10m = 35.0,
+                weatherCode = 1
+            ),
+            hourly = null,
+            units = imperialUnits,
+            altitudeM = 4500
+        )
+        assertTrue(gustHazard.isWindHazard)
+        assertTrue(gustHazard.isWeatherHazard)
+
+        // -10°F = -23.3°C crosses the shared -20°C cold danger threshold.
+        val coldHazard = resolveAlpineHazardInputs(
+            current = CurrentWeather(
+                time = "2026-08-15T12:00",
+                temperature2m = -10.0,
+                windSpeed10m = 5.0,
+                windGusts10m = null,
+                weatherCode = 1
+            ),
+            hourly = null,
+            units = imperialUnits,
+            altitudeM = 4500
+        )
+        assertEquals(-23.333, coldHazard.tempC, 0.01)
+        assertTrue(coldHazard.isColdHazard)
+        assertTrue(coldHazard.isWeatherHazard)
+
+        val safe = resolveAlpineHazardInputs(
+            current = CurrentWeather(
+                time = "2026-08-15T12:00",
+                temperature2m = 50.0,
+                windSpeed10m = 10.0,
+                windGusts10m = 20.0,
+                weatherCode = 1
+            ),
+            hourly = null,
+            units = imperialUnits,
+            altitudeM = 4500
+        )
+        assertFalse(safe.isWeatherHazard)
+        assertFalse(safe.isConvectiveHazard)
+    }
+
+    @Test
+    fun alpineHazardInputsUseMatchingHourlyCapeAndNeverFallbackToIndexZero() {
+        val current = CurrentWeather(
+            time = "2026-08-15T13:00",
+            temperature2m = 10.0,
+            windSpeed10m = 5.0,
+            weatherCode = 1
+        )
+        val hourly = HourlyData(
+            time = listOf("2026-08-15T12:00", "2026-08-15T13:00", "2026-08-15T14:00"),
+            cape = listOf(900.0, 450.0, 0.0)
+        )
+        val matched = resolveAlpineHazardInputs(current, hourly, WeatherUnits())
+        assertEquals(450.0, matched.capeJkg!!, 0.001)
+        assertTrue(matched.isConvectiveHazard)
+        assertTrue(matched.isWeatherHazard)
+
+        val mismatched = resolveAlpineHazardInputs(
+            current.copy(time = "2026-08-15T18:00"),
+            hourly,
+            WeatherUnits()
+        )
+        assertNull(mismatched.capeJkg)
+        assertFalse(mismatched.isConvectiveHazard)
+        assertFalse(mismatched.isWeatherHazard)
+    }
+
+    @Test
+    fun roundedDurationCarriesSixtyMinutesIntoNextHour() {
+        assertEquals(1 to 0, splitRoundedHoursMinutes(0.999))
+        assertEquals(2 to 0, splitRoundedHoursMinutes(1.999))
+        assertEquals(1 to 30, splitRoundedHoursMinutes(1.5))
+        assertEquals(0 to 0, splitRoundedHoursMinutes(-2.0))
+        assertEquals(0 to 0, splitRoundedHoursMinutes(Double.NaN))
+    }
+
+    @Test
+    fun alpineWindowGeometryRejectsShortDaysAndHandlesUtcWrap() {
+        val normal = resolveAlpineWindowGeometry(riseUTC = 2.0, setUTC = 14.0)!!
+        assertEquals(0.0, normal.startUTC, 0.001)
+        assertEquals(10.0, normal.endUTC, 0.001)
+        assertEquals(10.0, normal.durationHours, 0.001)
+
+        // Sunrise 18:00 UTC and sunset 05:00 UTC cross UTC midnight.
+        val wrapped = resolveAlpineWindowGeometry(riseUTC = 18.0, setUTC = 5.0)!!
+        assertEquals(16.0, wrapped.startUTC, 0.001)
+        assertEquals(1.0, wrapped.endUTC, 0.001)
+        assertEquals(9.0, wrapped.durationHours, 0.001)
+
+        // A 90-minute day cannot produce a positive alpine window (must not wrap
+        // into a bogus ~22.5h safe window).
+        assertNull(resolveAlpineWindowGeometry(riseUTC = 10.0, setUTC = 11.5))
+        assertNull(resolveAlpineWindowGeometry(riseUTC = null, setUTC = 18.0))
+        assertNull(resolveAlpineWindowGeometry(riseUTC = Double.NaN, setUTC = 18.0))
+    }
+
+    @Test
+    fun moonriseAndMoonsetUttHoursStayNormalizedAcrossTimezone() {
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
+        cal.set(2026, Calendar.JANUARY, 1, 12, 0, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        for (day in 0 until 31) {
+            cal.set(2026, Calendar.JANUARY, 1 + day, 12, 0, 0)
+            val times = AstronomicalCalculator.calculateMoonriseSunsetUTC(
+                latitude = 35.9551,
+                longitude = 52.1097,
+                elevation = 5610.0,
+                date = cal.time,
+                tzOffset = 3.5
+            )
+            if (!times.isAlwaysAbove && !times.isAlwaysBelow) {
+                times.moonriseUTC?.let {
+                    assertNotNull(it)
+                    assertTrue("moonrise out of range: $it", it >= 0.0 && it < 24.0)
+                }
+                times.moonsetUTC?.let {
+                    assertTrue("moonset out of range: $it", it >= 0.0 && it < 24.0)
+                }
+            }
+        }
+    }
+}
