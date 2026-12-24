@@ -6,8 +6,8 @@ import androidx.compose.ui.graphics.Color
 /**
  * Resolved colors for one risk level in one theme (dark or light).
  *
- * Always resolve colors through [RiskPalette.tone] / [RiskPalette.tint]
- * instead of hard-coding hex values in UI code.
+ * Always resolve colors through [RiskPalette.tone], [RiskPalette.tint] or
+ * [RiskPalette.surfaceGradient] instead of hard-coding hex values in UI code.
  */
 @Immutable
 data class RiskTone(
@@ -71,5 +71,25 @@ object RiskPalette {
             border = tint.copy(alpha = if (isDark) DARK_BORDER_ALPHA else LIGHT_BORDER_ALPHA),
             track = tint.copy(alpha = if (isDark) DARK_TRACK_ALPHA else LIGHT_TRACK_ALPHA)
         )
+    }
+
+    /**
+     * Two-stop ambient background gradient for risk-tinted cards.
+     * A `null` level resolves to a neutral slate gradient so missing data is
+     * never painted as a green "safe" card.
+     */
+    fun surfaceGradient(level: RiskLevel?, isDark: Boolean): List<Color> = when (level) {
+        RiskLevel.SAFE ->
+            if (isDark) listOf(Color(0xFF0E1A14), Color(0xFF070B0A))
+            else listOf(Color(0xFFF0FDF4), Color(0xFFDCFCE7))
+        RiskLevel.CAUTION ->
+            if (isDark) listOf(Color(0xFF1F160C), Color(0xFF0C0907))
+            else listOf(Color(0xFFFFFBEB), Color(0xFFFEF3C7))
+        RiskLevel.DANGER ->
+            if (isDark) listOf(Color(0xFF240E11), Color(0xFF0D0607))
+            else listOf(Color(0xFFFEF2F2), Color(0xFFFEE2E2))
+        null ->
+            if (isDark) listOf(Color(0xFF12161F), Color(0xFF0A0D14))
+            else listOf(Color(0xFFF8FAFC), Color(0xFFF1F5F9))
     }
 }

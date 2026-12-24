@@ -4960,24 +4960,14 @@ fun ClimbingSafetyCard(
     val scSubTextColor = if (isDark) Color.White.copy(alpha = 0.5f) else Color(0xFF576A80)
     val scDividerColor = if (isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.08f)
     val scCyanAccent = if (isDark) Color(0xFF00FFE0) else Color(0xFF0F766E)
+    val scPremiumGold = if (isDark) Color(0xFFFFD700) else Color(0xFF9A6A00)
 
     val glowTone = RiskPalette.tone(effectiveRiskLevel, isDark)
     val glowColor = glowTone.tint
 
-    val bgGradient = when (effectiveRiskLevel) {
-        RiskLevel.SAFE -> {
-            if (isDark) Brush.verticalGradient(listOf(Color(0xFF0E1A14), Color(0xFF070B0A)))
-            else Brush.verticalGradient(listOf(Color(0xFFF0FDF4), Color(0xFFDCFCE7)))
-        }
-        RiskLevel.CAUTION -> {
-            if (isDark) Brush.verticalGradient(listOf(Color(0xFF1F160C), Color(0xFF0C0907)))
-            else Brush.verticalGradient(listOf(Color(0xFFFFFBEB), Color(0xFFFEF3C7)))
-        }
-        RiskLevel.DANGER -> {
-            if (isDark) Brush.verticalGradient(listOf(Color(0xFF240E11), Color(0xFF0D0607)))
-            else Brush.verticalGradient(listOf(Color(0xFFFEF2F2), Color(0xFFFEE2E2)))
-        }
-    }
+    val bgGradient = Brush.verticalGradient(
+        RiskPalette.surfaceGradient(effectiveRiskLevel, isDark)
+    )
 
     val icon = when (effectiveRiskLevel) {
         RiskLevel.SAFE -> Icons.Default.CheckCircle
@@ -5087,7 +5077,7 @@ fun ClimbingSafetyCard(
                         itemsIndexed(upcomingHoursRisks) { index, hourRisk ->
                             val isLocked = !isPremium && index >= 6
                             val isFirst = upcomingHoursRisks.firstOrNull()?.timeString == hourRisk.timeString
-                            val isSelected = selectedHourTimeString == hourRisk.timeString || (selectedHourTimeString.isEmpty() && isFirst)
+                            val isSelected = selectedHourRisk?.timeString == hourRisk.timeString
                             
                             val itemColor = RiskPalette.tint(
                                 if (isLocked) null else hourRisk.riskLevel,
@@ -5202,7 +5192,7 @@ fun ClimbingSafetyCard(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (isLocked) {
-                                        val lockColor = if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)
+                                        val lockColor = scPremiumGold
                                         Box(
                                             modifier = Modifier
                                                 .size(22.dp)
@@ -5245,7 +5235,7 @@ fun ClimbingSafetyCard(
                         text = bottomGuideText,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (!isPremium) (if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)) else scSubTextColor,
+                        color = if (!isPremium) scPremiumGold else scSubTextColor,
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                     )
                 }
@@ -5596,7 +5586,7 @@ fun ClimbingSafetyCard(
                                         modifier = Modifier
                                             .size(6.dp)
                                             .clip(RoundedCornerShape(100))
-                                            .background(Color(0xFF00FFE0))
+                                            .background(scCyanAccent)
                                     )
                                     Text(
                                         text = "پایش زنده فعال",
@@ -5686,7 +5676,7 @@ fun ClimbingSafetyCard(
                                         Icon(
                                             imageVector = minutelyPrecipIcon,
                                             contentDescription = null,
-                                            tint = if (minutelyPrecipActive) Color(0xFF00FFE0) else scSubTextColor,
+                                            tint = if (minutelyPrecipActive) scCyanAccent else scSubTextColor,
                                             modifier = Modifier.size(12.dp)
                                         )
                                         Text(
@@ -5705,7 +5695,7 @@ fun ClimbingSafetyCard(
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        color = if (minutelyPrecipActive) Color(0xFF00FFE0) else scTextColor
+                                        color = if (minutelyPrecipActive) scCyanAccent else scTextColor
                                     )
                                 }
                             }
@@ -5765,8 +5755,8 @@ fun ClimbingSafetyCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(if (isDark) Color(0xFF00FFE0).copy(alpha = 0.04f) else Color(0xFF0284C7).copy(alpha = 0.05f))
-                                .border(1.dp, if (isDark) Color(0xFF00FFE0).copy(alpha = 0.2f) else Color(0xFF0284C7).copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                                .background(scCyanAccent.copy(alpha = if (isDark) 0.04f else 0.05f))
+                                .border(1.dp, scCyanAccent.copy(alpha = if (isDark) 0.2f else 0.25f), RoundedCornerShape(14.dp))
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -5782,7 +5772,7 @@ fun ClimbingSafetyCard(
                                         Icon(
                                             imageVector = Icons.Default.Verified,
                                             contentDescription = null,
-                                            tint = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7),
+                                            tint = scCyanAccent,
                                             modifier = Modifier.size(15.dp)
                                         )
                                         Text(
@@ -5794,8 +5784,8 @@ fun ClimbingSafetyCard(
                                     }
                                     Surface(
                                         shape = RoundedCornerShape(20.dp),
-                                        color = if (isDark) Color(0xFF00FFE0).copy(alpha = 0.15f) else Color(0xFF0284C7).copy(alpha = 0.15f),
-                                        border = BorderStroke(1.dp, if (isDark) Color(0xFF00FFE0).copy(alpha = 0.4f) else Color(0xFF0284C7).copy(alpha = 0.4f))
+                                        color = scCyanAccent.copy(alpha = 0.15f),
+                                        border = BorderStroke(1.dp, scCyanAccent.copy(alpha = 0.4f))
                                     ) {
                                         Text(
                                             // برچسب کیفیت بر اساس درصد واقعی — نه هاردکد «عالی»
@@ -5807,7 +5797,7 @@ fun ClimbingSafetyCard(
                                                 },
                                             fontSize = 9.5.sp,
                                             fontWeight = FontWeight.ExtraBold,
-                                            color = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7),
+                                            color = scCyanAccent,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
                                     }
@@ -5819,7 +5809,7 @@ fun ClimbingSafetyCard(
                                         .fillMaxWidth()
                                         .height(4.dp)
                                         .clip(RoundedCornerShape(2.dp)),
-                                    color = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7),
+                                    color = scCyanAccent,
                                     trackColor = if (isDark) Color.White.copy(alpha = 0.1f) else Color.Black.copy(alpha = 0.08f)
                                 )
 
@@ -5838,7 +5828,7 @@ fun ClimbingSafetyCard(
                                         text = "الگوریتم: ${report.minutelyInterpolationMethod}",
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (isDark) Color(0xFF00FFE0).copy(alpha = 0.8f) else Color(0xFF0284C7)
+                                        color = scCyanAccent.copy(alpha = if (isDark) 0.8f else 1f)
                                     )
                                 }
                             }
@@ -6246,7 +6236,7 @@ fun ClimbingSafetyCard(
                         }
                     
                     if (!isPremium && totalLockedAlertCount > 0) {
-                        val goldColor = if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)
+                        val goldColor = scPremiumGold
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -6992,11 +6982,7 @@ fun ClimbingSafetyCard(
                                 } else {
                                     Icons.Default.Warning
                                 }
-                                val itemTint = when (recLevel) {
-                                    RiskLevel.DANGER -> RiskPalette.tint(RiskLevel.DANGER, isDark)
-                                    RiskLevel.CAUTION -> RiskPalette.tint(RiskLevel.CAUTION, isDark)
-                                    RiskLevel.SAFE -> scCyanAccent
-                                }
+                                val itemTint = RiskPalette.tint(recLevel, isDark)
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -7031,7 +7017,7 @@ fun ClimbingSafetyCard(
                     HorizontalDivider(color = scDividerColor, thickness = 1.dp)
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    val goldColor = if (isDark) Color(0xFFFFD700) else Color(0xFF9A6A00)
+                    val goldColor = scPremiumGold
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()

@@ -147,6 +147,33 @@ class RiskPaletteTest {
         }
     }
 
+    @Test
+    fun surfaceGradientIsDistinctPerLevelAndThemeWithNeutralUnknown() {
+        for (isDark in listOf(true, false)) {
+            val safe = RiskPalette.surfaceGradient(RiskLevel.SAFE, isDark)
+            val caution = RiskPalette.surfaceGradient(RiskLevel.CAUTION, isDark)
+            val danger = RiskPalette.surfaceGradient(RiskLevel.DANGER, isDark)
+            val neutral = RiskPalette.surfaceGradient(null, isDark)
+
+            for (gradient in listOf(safe, caution, danger, neutral)) {
+                assertEquals(2, gradient.size)
+                assertTrue(gradient.all { it.alpha == 1f })
+            }
+            assertNotEquals(safe, caution)
+            assertNotEquals(caution, danger)
+            assertNotEquals(safe, danger)
+            assertNotEquals(safe, neutral)
+            assertNotEquals(caution, neutral)
+            assertNotEquals(danger, neutral)
+        }
+        for (level in listOf(RiskLevel.SAFE, RiskLevel.CAUTION, RiskLevel.DANGER, null)) {
+            assertNotEquals(
+                RiskPalette.surfaceGradient(level, isDark = true),
+                RiskPalette.surfaceGradient(level, isDark = false)
+            )
+        }
+    }
+
     private fun compositeOver(foreground: Color, background: Color): Color {
         val alpha = foreground.alpha
         val inverse = 1f - alpha
