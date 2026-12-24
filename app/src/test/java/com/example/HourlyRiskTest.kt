@@ -15,9 +15,9 @@ class HourlyRiskTest {
         wind: Double = 10.0,
         gust: Double = 20.0,
         altitude: Int = 4000,
-        humidity: Double = 50.0,
+        humidity: Double? = 50.0,
         precipMm: Double = 0.0,
-        prob: Int = 0,
+        prob: Int? = 0,
         snowfallCm: Double = 0.0,
         visibility: Double? = 10000.0,
         cloud: Double? = 20.0,
@@ -26,7 +26,7 @@ class HourlyRiskTest {
         isNight: Boolean = false,
         cape: Double = 100.0,
         weatherCode: Int = 0,
-        pressure: Double = RiskPolicy.standardPressureAt(altitude)
+        pressure: Double? = RiskPolicy.standardPressureAt(altitude)
     ) = evaluateHourlyRisks(
         tempC = tempC,
         apparentC = apparentC,
@@ -196,6 +196,22 @@ class HourlyRiskTest {
         assertEquals(RiskLevel.SAFE, hourly(pressure = std - 9.9).pressure)
         assertEquals(RiskLevel.CAUTION, hourly(pressure = std - 10.1).pressure)
         assertEquals(RiskLevel.DANGER, hourly(pressure = std - 20.1).pressure)
+    }
+
+    @Test
+    fun missingHumidityProbabilityAndPressureStayUnknownNotFabricated() {
+        val r = hourly(
+            humidity = null,
+            prob = null,
+            pressure = null,
+            visibility = null,
+            cloud = null
+        )
+        assertEquals(RiskLevel.SAFE, r.precipitation)
+        assertEquals(RiskLevel.SAFE, r.humidity)
+        assertNull(r.visibility)
+        assertNull(r.pressure)
+        assertEquals(RiskLevel.SAFE, r.overall)
     }
 
     @Test

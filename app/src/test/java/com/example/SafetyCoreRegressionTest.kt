@@ -1194,4 +1194,302 @@ class SafetyCoreRegressionTest {
         assertFalse(noSnow.status == SafetyStatus.RED)
         assertEquals(SafetyStatus.RED, explicitSnow.status)
     }
+
+    @Test
+    fun futureHourReportsIgnoreNowcastUnlessSlotIsCurrent() {
+        val times = listOf("2026-08-15T12:00", "2026-08-15T13:00")
+        val current = calmCurrent(time = times[0])
+        val hourly = calmHourly(times)
+        val minutely = Minutely15Data(
+            time = times,
+            precipitation = listOf(0.0, 20.0),
+            lightningPotential = listOf(0.0, 500.0),
+            cape = listOf(0.0, 2000.0),
+            windSpeed10m = listOf(0.0, 80.0),
+            windGusts10m = listOf(0.0, 120.0),
+            weatherCode = listOf(1, 99)
+        )
+        val futureCurrent = calmCurrent(time = times[1])
+        val futureWithout = MountaineeringHelper.evaluateSafety(
+            current = futureCurrent,
+            hourly = hourly,
+            altitudeOverride = 3000,
+            hourIndexOverride = 1,
+            minutely15 = null
+        )
+        val futureGated = MountaineeringHelper.evaluateSafety(
+            current = futureCurrent,
+            hourly = hourly,
+            altitudeOverride = 3000,
+            hourIndexOverride = 1,
+            minutely15 = minutely,
+            useMinutely15 = false
+        )
+        val futureUngated = MountaineeringHelper.evaluateSafety(
+            current = futureCurrent,
+            hourly = hourly,
+            altitudeOverride = 3000,
+            hourIndexOverride = 1,
+            minutely15 = minutely,
+            useMinutely15 = true
+        )
+        assertEquals(futureWithout.status, futureGated.status)
+        assertEquals(futureWithout.escapeAction, futureGated.escapeAction)
+        assertEquals(futureWithout.immediateRiskLevel, futureGated.immediateRiskLevel)
+        assertEquals(futureWithout.lightningRisk, futureGated.lightningRisk)
+        assertTrue(futureUngated.lightningRisk > futureGated.lightningRisk)
+    }
+
+    @Test
+    fun missingOrInvalidHourlyDataForcesYellowAndUnknownEscape() {
+        val current = calmCurrent()
+        val hourly = calmHourly(listOf("2026-08-15T12:00"))
+        val noHourly = MountaineeringHelper.evaluateSafety(
+            current = current,
+            hourly = null,
+            altitudeOverride = 3000
+        )
+        val invalidIndex = MountaineeringHelper.evaluateSafety(
+            current = current,
+            hourly = hourly,
+            altitudeOverride = 3000,
+            hourIndexOverride = 5
+        )
+        listOf(noHourly, invalidIndex).forEach { report ->
+            assertEquals(SafetyStatus.YELLOW, report.status)
+            assertEquals("CAUTION", report.escapeAction)
+            assertEquals("UNKNOWN", report.escapePrimaryScenario)
+            assertEquals("داده‌های جوی ناکافی", report.escapeScenarioTitle)
+            assertTrue(report.escapeTacticalSteps.size >= 3)
+            assertTrue(report.environmentalHazards.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun shortEscapeWindowDoesNotClampRequiredDescentRate() {
+        val time = "2026-08-15T12:00"
+        val minutely = Minutely15Data(
+            time = listOf(time),
+            precipitation = listOf(0.0),
+            cape = listOf(0.0),
+            windSpeed10m = listOf(40.0),
+            windGusts10m = listOf(40.0),
+            weatherCode = listOf(1)
+        )
+        val escape = MountaineeringHelper.calculateEscapeStrategy(
+            current = calmCurrent(time = time),
+            hourly = calmHourly(listOf(time)),
+            hourlyIndex = 0,
+            minutely15 = minutely,
+            currentElevation = 3500.0,
+            summitElevation = 3500.0,
+            baseElevation = 500.0
+        )
+        assertEquals("DESCEND_IMMEDIATELY", escape.action)
+        assertEquals(15, escape.timeToImpactMinutes)
+        // 3000 m descent in 15 min = 12000 m/h; the old 1200 m/h cap was wrong.
+        assertTrue((escape.requiredDescentRateMh ?: 0) > 1200)
+    }
+
+    @Test
+    fun missingHumidityAndDewPointDoNotFabricateSpreadOrHumidex() {
+        val time = "2026-08-15T12:00"
+        val current = calmCurrent(time = time, temperature2m = 18.0).copy(
+            relativeHumidity2m = null,
+            dewPoint2m = null
+        )
+        val hourly = calmHourly(listOf(time)).copy(
+            temperature2m = listOf(18.0),
+            relativeHumidity2m = listOf<Double?>(null)
+        )
+        val report = MountaineeringHelper.evaluateSafety(
+            current = current,
+            hourly = hourly,
+            altitudeOverride = 2500,
+            hourIndexOverride = 0
+        )
+        assertNull(report.humidex)
+        assertTrue(
+            report.riskAssessmentBasics.any {
+                it.contains("شاخص اشباع مه") && it.contains("در دسترس نیست")
+            }
+        )
+        assertFalse(
+            report.riskAssessmentBasics.any {
+                it.contains("اختلاف دمایی محیط و نقطه شبنم")
+            }
+        )
+    }
+
+    @Test
+    fun hourlySafetyReportAppliesNowcastOnlyToCurrentHourSlot() {
+        val times = listOf("2026-08-15T12:00", "2026-08-15T13:00")
+        val hourly = calmHourly(times).copy(
+            precipitationProbability = listOf(10, 20),
+            windDirection10m = listOf(200.0, 210.0),
+            windDirection80m = listOf(210.0, 220.0)
+        )
+        val mountain = MountainEntity(
+            name = "Test Peak",
+            persianName = "قله آزمون",
+            province = "Tehran",
+            persianProvince = "تهران",
+            latitude = 35.7,
+            longitude = 51.4,
+            altitude = 3000
+        )
+        val item = CompiledHourlyItem(
+            id = times[1],
+            index = 1,
+            hourPersian = "۱۳:۰۰",
+            weatherCode = 1,
+            tempVal = 5.0,
+            tempPersian = "۵.۰",
+            apparentTempVal = 5.0,
+            apparentTempPersian = "۵.۰",
+            relativeHumidityVal = 50,
+            relativeHumidityPersian = "۵۰",
+            windSpeedVal = 10.0,
+            windSpeedPersian = "۱۰",
+            windSpeed10mVal = 10.0,
+            windGustsVal = 20.0,
+            windGustsPersian = "۲۰",
+            prob = 20,
+            probPersian = "۲۰",
+            precipitationMm = 0.0,
+            precipitationPersian = "۰.۰",
+            cloudCoverVal = 10,
+            cloudCoverPersian = "۱۰",
+            visibilityMeters = 20000.0,
+            visibilityPersian = "۲۰",
+            freezingLevelMeters = 5000.0,
+            freezingLevelPersian = "۵۰۰۰",
+            uvIndexVal = 1.0,
+            uvIndexPersian = "۱.۰",
+            windDirectionVal = 210.0,
+            pressureVal = 700.0,
+            pressurePersian = "۷۰۰",
+            isDay = 1
+        )
+        val minutely = Minutely15Data(
+            time = times,
+            precipitation = listOf(0.0, 20.0),
+            lightningPotential = listOf(0.0, 500.0),
+            cape = listOf(0.0, 2000.0),
+            windSpeed10m = listOf(0.0, 80.0),
+            windGusts10m = listOf(0.0, 120.0),
+            weatherCode = listOf(1, 99)
+        )
+        val futureSlot = getHourlySafetyReport(
+            item = item,
+            hourly = hourly,
+            altitude = 3000,
+            mountain = mountain,
+            offsetHours = 3.5,
+            minutely15 = minutely,
+            isCurrentHour = false
+        )
+        val currentSlot = getHourlySafetyReport(
+            item = item,
+            hourly = hourly,
+            altitude = 3000,
+            mountain = mountain,
+            offsetHours = 3.5,
+            minutely15 = minutely,
+            isCurrentHour = true
+        )
+        assertTrue(currentSlot.riskLevel.severity > futureSlot.riskLevel.severity)
+        assertEquals(RiskLevel.DANGER, currentSlot.riskLevel)
+    }
+
+    @Test
+    fun hourlySafetyReportKeepsNullableItemFieldsUnknown() {
+        val time = "2026-08-15T12:00"
+        val hourly = calmHourly(listOf(time)).copy(
+            relativeHumidity2m = listOf<Double?>(null),
+            precipitationProbability = listOf<Int?>(null),
+            surfacePressure = listOf<Double?>(null),
+            pressureMsl = listOf<Double?>(null),
+            visibility = listOf<Double?>(null),
+            cloudCover = listOf<Double?>(null)
+        )
+        val mountain = MountainEntity(
+            name = "Test Peak",
+            persianName = "قله آزمون",
+            province = "Tehran",
+            persianProvince = "تهران",
+            latitude = 35.7,
+            longitude = 51.4,
+            altitude = 3000
+        )
+        val item = CompiledHourlyItem(
+            id = time,
+            index = 0,
+            hourPersian = "۱۲:۰۰",
+            weatherCode = 1,
+            tempVal = 5.0,
+            tempPersian = "۵.۰",
+            apparentTempVal = 5.0,
+            apparentTempPersian = "۵.۰",
+            relativeHumidityVal = null,
+            relativeHumidityPersian = "نامشخص",
+            windSpeedVal = 10.0,
+            windSpeedPersian = "۱۰",
+            windSpeed10mVal = 10.0,
+            windGustsVal = 20.0,
+            windGustsPersian = "۲۰",
+            prob = null,
+            probPersian = "—",
+            precipitationMm = 0.0,
+            precipitationPersian = "۰.۰",
+            cloudCoverVal = -1,
+            cloudCoverPersian = "نامشخص",
+            visibilityMeters = -1.0,
+            visibilityPersian = "نامشخص",
+            freezingLevelMeters = -1.0,
+            freezingLevelPersian = "نامشخص",
+            uvIndexVal = 1.0,
+            uvIndexPersian = "۱.۰",
+            windDirectionVal = null,
+            pressureVal = null,
+            pressurePersian = "نامشخص",
+            isDay = null
+        )
+        val report = getHourlySafetyReport(
+            item = item,
+            hourly = hourly,
+            altitude = 3000,
+            mountain = mountain,
+            offsetHours = 3.5
+        )
+        assertNull(report.risks.pressure)
+        assertNull(report.risks.visibility)
+        assertNull(report.risks.freezing)
+        assertFalse(report.riskLevel == RiskLevel.DANGER)
+    }
+
+    @Test
+    fun snowDepthOnGroundBoostsResolvedUvEvenWithoutFreshSnowfall() {
+        val daily = DailyData(
+            time = listOf("2026-08-15"),
+            uvIndexMax = listOf(8.0),
+            sunrise = listOf("2026-08-15T05:30"),
+            sunset = listOf("2026-08-15T19:30")
+        )
+        val base = calmCurrent(cloudCover = 0.0)
+        val bare = MountaineeringHelper.calculateResolvedUvIndex(
+            current = base.copy(snowDepth = 0.0),
+            hourly = null,
+            altitude = 3000,
+            daily = daily
+        )
+        val snowy = MountaineeringHelper.calculateResolvedUvIndex(
+            current = base.copy(snowDepth = 1.0),
+            hourly = null,
+            altitude = 3000,
+            daily = daily
+        )
+        assertTrue(snowy > bare)
+        assertTrue(snowy >= bare * 1.35)
+    }
 }

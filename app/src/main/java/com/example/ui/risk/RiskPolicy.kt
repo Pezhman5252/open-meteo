@@ -11,8 +11,15 @@ import kotlin.math.pow
  *   same speed far more dangerous on a high summit than on a low ridge.
  * - Methods that can receive missing data return `null` ("unknown") instead of
  *   [RiskLevel.SAFE], so the UI can render a neutral tone.
- * - Boundaries are inclusive: a value exactly on a threshold belongs to the
- *   more severe level.
+ * - Boundaries are inclusive by default: a value exactly on a threshold belongs
+ *   to the more severe level. Deliberate strict exceptions (documented next to
+ *   each rule) use `>` or `<` where the physical hazard starts only above/below
+ *   the limit: oxygen (<60 / <75), humidity (>85 / >95 / >80), saturation
+ *   (>95% and >2 mm), visibility cloud rules (>65 and cloud>85 && vis<1500),
+ *   dew-point spread (<), freezing level (< altitude / <300 m), absolute
+ *   pressure drop vs ISA (>10 / >20 hPa), daylight (<3 h), and alpine window
+ *   (<12 h). Pressure-trend bands (3 h >=1/>=2, 12 h >=2.5/>=5 hPa) stay
+ *   inclusive.
  */
 object RiskPolicy {
 
@@ -314,18 +321,18 @@ object RiskPolicy {
      * and cloud cover are available.
      */
     fun humidity(
-        relativeHumidityPct: Double,
+        relativeHumidityPct: Double?,
         visibilityMeters: Double? = null,
         cloudCoverPct: Double? = null
     ): RiskLevel {
-        val rh = if (relativeHumidityPct.isFinite()) relativeHumidityPct else -1.0
+        val rh = relativeHumidityPct?.takeIf { it.isFinite() }
         val vis = visibilityMeters?.takeIf { it.isFinite() && it >= 0.0 }
         val cloud = cloudCoverPct?.takeIf { it.isFinite() && it >= 0.0 }
 
         return when {
             vis != null && vis <= VIS_DANGER_M -> RiskLevel.DANGER
-            rh > HUMIDITY_FOG_PCT && cloud != null && cloud > HUMIDITY_FOG_CLOUD_PCT -> RiskLevel.DANGER
-            rh > HUMIDITY_CAUTION_PCT -> RiskLevel.CAUTION
+            rh != null && rh > HUMIDITY_FOG_PCT && cloud != null && cloud > HUMIDITY_FOG_CLOUD_PCT -> RiskLevel.DANGER
+            rh != null && rh > HUMIDITY_CAUTION_PCT -> RiskLevel.CAUTION
             else -> RiskLevel.SAFE
         }
     }

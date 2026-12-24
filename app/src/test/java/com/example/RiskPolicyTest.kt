@@ -326,6 +326,25 @@ class RiskPolicyTest {
     }
 
     @Test
+    fun strictBoundaryExceptionsAndNullableHumidityAreExplicit() {
+        // Oxygen is strict: exactly 60% is still CAUTION, exactly 75% is SAFE.
+        assertEquals(RiskLevel.DANGER, RiskPolicy.oxygen(59.9))
+        assertEquals(RiskLevel.CAUTION, RiskPolicy.oxygen(60.0))
+        assertEquals(RiskLevel.CAUTION, RiskPolicy.oxygen(74.9))
+        assertEquals(RiskLevel.SAFE, RiskPolicy.oxygen(75.0))
+
+        // Absolute pressure drop vs ISA is strict: exactly 10 / 20 hPa is not the higher band.
+        val expected = RiskPolicy.standardPressureAt(4000)
+        assertEquals(RiskLevel.SAFE, RiskPolicy.pressureAtAltitude(expected - 10.0, 4000))
+        assertEquals(RiskLevel.CAUTION, RiskPolicy.pressureAtAltitude(expected - 20.0, 4000))
+
+        // Missing humidity cannot fabricate fog/saturation danger.
+        assertEquals(RiskLevel.SAFE, RiskPolicy.humidity(null))
+        assertEquals(RiskLevel.SAFE, RiskPolicy.humidity(null, visibilityMeters = 10000.0, cloudCoverPct = 90.0))
+        assertEquals(RiskLevel.DANGER, RiskPolicy.humidity(null, visibilityMeters = 900.0))
+    }
+
+    @Test
     fun pressureTrendThresholds() {
         // 3-hour trend: caution >= 1 hPa, danger >= 2 hPa.
         assertEquals(RiskLevel.SAFE, RiskPolicy.pressureTrend3h(-0.5))
