@@ -13959,10 +13959,10 @@ internal fun resolveEffectiveDailyForecastDays(
 
 /**
  * Resolves the altitude-adjusted daily pressure from validated source
- * observations. Corrupt/out-of-range base pressure or QNH is treated as
- * missing; a valid QNH is the only allowed sea-level fallback, and when no
- * valid pressure observation remains the result is `null` (unknown) rather
- * than an ISA default.
+ * observations. Corrupt/out-of-range base pressure, base temperature or QNH
+ * is treated as missing; a valid QNH is the only allowed sea-level fallback,
+ * and when no valid pressure observation remains the result is `null`
+ * (unknown) rather than an ISA default.
  */
 internal fun resolveDailyPressureHpa(
     basePressure: Double?,
@@ -13974,11 +13974,12 @@ internal fun resolveDailyPressureHpa(
 ): Double? {
     val validBase = MountaineeringHelper.validPressureHpa(basePressure)
     val validQnh = MountaineeringHelper.validPressureHpa(qnh)
+    val validBaseTemp = MountaineeringHelper.normalizeTemperatureOrNull(baseTempC)
     return when {
-        validBase != null && baseTempC != null && baseTempC.isFinite() ->
+        validBase != null && validBaseTemp != null ->
             MountaineeringHelper.calculateBarometricPressure(
                 basePressure = validBase,
-                baseTemp = baseTempC,
+                baseTemp = validBaseTemp,
                 baseAltitude = baseAltitudeM,
                 targetAltitude = targetAltitudeM,
                 targetTemp = targetTempC,
@@ -14144,7 +14145,9 @@ fun DailyForecastSection(
         val validIndices = java.util.ArrayList<Int>()
         for (idx in daily.time.indices) {
             val dateStr = daily.time.getOrNull(idx) ?: ""
-            if (dateStr.isNotEmpty() && dateStr >= todayDateStr) {
+            if (dateStr.isNotEmpty() && dateStr >= todayDateStr &&
+                parseIsoDateUtc(dateStr, 12, 0, 0) != null
+            ) {
                 validIndices.add(idx)
             }
         }
@@ -14281,7 +14284,7 @@ fun DailyForecastSection(
                     dailyPrecipSum != null && dailySnowfallSum != null &&
                     dailyPrecipProbMax != null
             val initialDailyReport: com.example.ui.util.SafetyReport? =
-                if (dailySimulationInputsComplete && worstTemp != null && worstWind != null) {
+                if (dailySimulationInputsComplete && worstWind != null) {
                     val dailySimulatedCurrent = com.example.data.remote.CurrentWeather(
                         time = dateStr,
                         temperature2m = worstTemp,
@@ -14443,7 +14446,7 @@ fun DailyForecastSection(
                             adjWind10 != null -> MountaineeringHelper.adjustWindWithAltitude(adjWind10, 10.0, 80.0)
                             else -> null
                         }
-                        val adjWindSp = adjWind80?.takeIf { it > 0.0 } ?: adjWind10 ?: continue
+                        val adjWindSp = adjWind80?.takeIf { it > 0.0 } ?: adjWind10 ?: adjWind80 ?: continue
                         val adjWindForChill = adjWind10?.takeIf { it > 0.0 } ?: adjWindSp
 
                         val isNightHour2 = hourly.isDay?.getOrNull(absoluteHourIdx) == 0
@@ -14659,7 +14662,13 @@ fun DailyForecastSection(
                 uvIndex = resolvedDailyUv,
                 humidityPct = rawDailyHumidity
             )
-            val dailyRisks = hourlyWorstRisks?.let { mergeDailyRisks(it, dailySummaryRisks) } ?: dailySummaryRisks
+            val mergedDailyRisks = hourlyWorstRisks?.let { mergeDailyRisks(it, dailySummaryRisks) } ?: dailySummaryRisks
+            // Hourly night slots report UV SAFE even without an observation.
+            // That must not turn an unknown daily UV maximum into a green
+            // daytime risk; only all-unknown `null` is neutral here.
+            val dailyRisks = if (resolvedDailyUv == null) {
+                mergedDailyRisks.copy(uv = null)
+            } else mergedDailyRisks
 
             val analysisReport = finalDailyReport
             val engineDailyRisk = analysisReport?.status?.let { RiskAggregation.of(it) }
@@ -14671,6 +14680,7 @@ fun DailyForecastSection(
             } else ""
             val criticalDailyObservationsComplete =
                 analysisReport != null &&
+                    rawTempMax != null && rawTempMin != null &&
                     adjTempMax != null && adjTempMin != null &&
                     finalApparentMin != null && finalApparentMax != null &&
                     rawWindMax != null &&
@@ -14729,7 +14739,7 @@ fun DailyForecastSection(
                 else ->
                     "تحلیل ایمنی قله: ارزیابی کامل موتور ایمنی برای این روز در دسترس نیست."
             }
-            val safetyDescVal = if (effectiveDailyRisk == null) {
+            val safetyDescVal = if (!criticalDailyObservationsComplete) {
                 "داده‌های حیاتی دما، باد، بارش یا وضعیت هوا برای این روز کامل نیست؛ ارزیابی ایمنی قطعی ممکن نیست.\n$baseSafetyDescVal"
             } else baseSafetyDescVal
 
@@ -15117,6 +15127,7 @@ data class DailyDetailStats(
     val moonName: String,
     val moonEmoji: String,
     val moonIllum: Double,
+    val moonAvailable: Boolean = true,
     val moonriseTime: String,
     val moonsetTime: String,
     val alpineStart: String,
@@ -15271,8 +15282,16 @@ fun DailyDetailExpandablePanel(
                 item.risks.thunder,
                 item.risks.freezing
             )
-            alpineRiskLevelVal = RiskAggregation.worstOf(alpineHazards)
-            descentRiskLevelVal = RiskAggregation.worstOf(alpineUrgentHazards)
+            alpineRiskLevelVal = if (item.riskLevel == null) {
+                null
+            } else {
+                RiskAggregation.worstOf(alpineHazards)
+            }
+            descentRiskLevelVal = if (item.riskLevel == null) {
+                null
+            } else {
+                RiskAggregation.worstOf(alpineUrgentHazards)
+            }
             alpineConservativeVal = alpineRiskLevelVal?.isAtLeast(RiskLevel.CAUTION) == true
             descentUrgentVal = descentRiskLevelVal?.isAtLeast(RiskLevel.CAUTION) == true
 
@@ -15315,6 +15334,7 @@ fun DailyDetailExpandablePanel(
         var moonsetVal = ""
         var climbMoonAltitudeVal = -90.0
         var climbEffectiveIllumVal = 0.0
+        var moonAvailableVal = true
         val offsetMinutes = kotlin.math.round(peakOffsetHours * 60.0).toInt()
         fun shiftUtcDate(dateStr: String, hour: Int, minute: Int, second: Int): java.util.Date? {
             val base = parseIsoDateUtc(dateStr, hour, minute, second) ?: return null
@@ -15324,6 +15344,7 @@ fun DailyDetailExpandablePanel(
             }.time
         }
         fun markLunarUnavailable() {
+            moonAvailableVal = false
             moonNameVal = "اطلاعات نجومی در دسترس نیست"
             moonEmojiVal = "⚠️"
             moonIllumVal = 0.0
@@ -15419,6 +15440,7 @@ fun DailyDetailExpandablePanel(
             moonName = moonNameVal,
             moonEmoji = moonEmojiVal,
             moonIllum = moonIllumVal,
+            moonAvailable = moonAvailableVal,
             moonriseTime = moonriseVal,
             moonsetTime = moonsetVal,
             alpineStart = alpineStartVal,
@@ -15442,6 +15464,18 @@ fun DailyDetailExpandablePanel(
 
     val isDark = MaterialTheme.colorScheme.background.isDark
     val safetyTone = RiskPalette.tone(item.riskLevel, isDark)
+
+    fun metricStatusForValue(hasValue: Boolean, risk: RiskLevel?): MetricStatus {
+        // Unknown daily aggregate values must not show a green SAFE badge just
+        // because a partial hour contributed a SAFE risk. Real warnings from
+        // available hours are still surfaced.
+        val displayRisk = when {
+            hasValue -> risk
+            risk == RiskLevel.CAUTION || risk == RiskLevel.DANGER -> risk
+            else -> null
+        }
+        return getMetricStatus(displayRisk, isDark)
+    }
 
     Column(
         modifier = Modifier
@@ -15483,7 +15517,7 @@ fun DailyDetailExpandablePanel(
         Spacer(modifier = Modifier.height(12.dp))
 
         // Grid of 6 metrics (2 columns, 3 rows) — هر جفت کارت هم‌ارتفاع و با ساختار یکسان
-        val windStatus = getMetricStatus(item.risks.wind, isDark)
+        val windStatus = metricStatusForValue(stats.windSpeedMax?.isFinite() == true, item.risks.wind)
 
         val isFreezingRain = stats.weatherCode in listOf(56, 57, 66, 67) || item.risks.isFreezingRain
         val precipTypeLabel = if (stats.isSnowEvent) "برف" else "باران"
@@ -15499,7 +15533,7 @@ fun DailyDetailExpandablePanel(
                 )
             }
         }
-        val precipStatus = getMetricStatus(precipLevel, isDark)
+        val precipStatus = metricStatusForValue(stats.precipProbMax != null, precipLevel)
         val precipChanceSubtitle = when {
             isFreezingRain -> "هشدار بحرانی: باران یخ‌زده"
             stats.precipProbMax == null -> "داده احتمال بارش نامشخص است"
@@ -15521,12 +15555,15 @@ fun DailyDetailExpandablePanel(
                 )
             }
         }
-        val rainStatus = getMetricStatus(rainLevel, isDark)
+        val rainStatus = metricStatusForValue(stats.precipSum != null, rainLevel)
         val precipValue = stats.precipSum?.let {
             "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))} میلی‌متر"
         } ?: "نامشخص"
 
-        val appStatus = getMetricStatus(item.risks.apparent, isDark)
+        val appStatus = metricStatusForValue(
+            stats.appMin?.isFinite() == true && stats.appMax?.isFinite() == true,
+            item.risks.apparent
+        )
         fun formatSignedApparent(value: Double?): String? {
             if (value == null || !value.isFinite()) return null
             val absValue = kotlin.math.abs(value)
@@ -15542,7 +15579,7 @@ fun DailyDetailExpandablePanel(
             "سرمای موثر ناشی از سرعت باد"
         }
 
-        val uvStatus = getMetricStatus(item.risks.uv, isDark)
+        val uvStatus = metricStatusForValue(stats.uvMax?.isFinite() == true, item.risks.uv)
         val uvValue = stats.uvMax?.takeIf { it.isFinite() }?.let {
             "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))} UVI"
         } ?: "نامشخص"
@@ -15558,7 +15595,7 @@ fun DailyDetailExpandablePanel(
         } ?: "داده تابش فرابنفش نامشخص است"
 
         val snowLevel = item.risks.snowfall
-        val snowStatus = getMetricStatus(snowLevel, isDark)
+        val snowStatus = metricStatusForValue(stats.snowfallSum != null, snowLevel)
         val snowValue = stats.snowfallSum?.let {
             "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))} سانتی‌متر"
         } ?: "نامشخص"
@@ -15705,20 +15742,24 @@ fun DailyDetailExpandablePanel(
             
             val moonAboveHorizon = stats.climbMoonAltitude >= 0.0
 
-            val moonAdvisoryText = if (moonAboveHorizon) {
-                if (stats.climbEffectiveIllum >= 45.0) {
-                    "مهتاب درخشان؛ دید محیطی مناسب روی یخچال‌ها. برای احتیاط باتری هدلامپ را همراه داشته باشید."
-                } else {
-                    "مهتاب ضعیف؛ جزئیات دوردست تشخیص‌پذیر نیست. هدلامپ پرقدرت و مسیریاب آفلاین الزامی است."
+            val moonAdvisoryText = when {
+                !stats.moonAvailable ->
+                    "اطلاعات نجومی ماه در دسترس نیست؛ برای حرکت شبانه هدلامپ پرقدرت و مسیریاب آفلاین الزامی است."
+                moonAboveHorizon -> {
+                    if (stats.climbEffectiveIllum >= 45.0) {
+                        "مهتاب درخشان؛ دید محیطی مناسب روی یخچال‌ها. برای احتیاط باتری هدلامپ را همراه داشته باشید."
+                    } else {
+                        "مهتاب ضعیف؛ جزئیات دوردست تشخیص‌پذیر نیست. هدلامپ پرقدرت و مسیریاب آفلاین الزامی است."
+                    }
                 }
-            } else {
-                "تاریکی مطلق کوهستان؛ هدلامپ بالای ۳۰۰ لومن و باتری پشتیبان الزامی است."
+                else -> "تاریکی مطلق کوهستان؛ هدلامپ بالای ۳۰۰ لومن و باتری پشتیبان الزامی است."
             }
 
             MoonAtmospherePanel(
                 moonName = stats.moonName,
                 moonEmoji = stats.moonEmoji,
                 moonIllumination = rawIllumFormatted,
+                moonAvailable = stats.moonAvailable,
                 moonrise = stats.moonriseTime,
                 moonset = stats.moonsetTime,
                 moonAltitudeText = moonAltitudeFormatted,
@@ -15972,15 +16013,15 @@ fun AlpineWindowPanel(
     isDark: Boolean
 ) {
     val hasWindow = startTime != "—" && endTime != "—" && deadlineTime != "—"
-    val hasRiskData = conservativeLevel != null || urgentLevel != null
+    val hasStartRisk = conservativeLevel != null
     val badgeText = when {
         !hasWindow -> "داده نامشخص"
-        !hasRiskData -> "ریسک نامشخص"
+        !hasStartRisk -> "ریسک نامشخص"
         isConservative -> "شروع محافظه‌کارانه"
         else -> "شروع استاندارد"
     }
     val badgeColor = when {
-        !hasWindow || !hasRiskData -> RiskPalette.tint(null, isDark)
+        !hasWindow || !hasStartRisk -> RiskPalette.tint(null, isDark)
         isConservative -> RiskPalette.tint(
             conservativeLevel?.takeIf { it.isAtLeast(RiskLevel.CAUTION) } ?: RiskLevel.CAUTION,
             isDark
@@ -16101,10 +16142,11 @@ fun AlpineWindowPanel(
                         maxLines = 1
                     )
                     Text(
-                        text = if (isDescentUrgent) {
-                            "بازگشت الزامی قبل از ناپایداری ظهر"
-                        } else {
-                            "بازه فرود ایمن پیش از تغییر جبهه"
+                        text = when {
+                            !hasWindow -> "زمان‌بندی فرود نامشخص است"
+                            urgentLevel == null -> "ارزیابی ریسک فرود کامل نیست"
+                            isDescentUrgent -> "بازگشت الزامی قبل از ناپایداری ظهر"
+                            else -> "بازه فرود ایمن پیش از تغییر جبهه"
                         },
                         fontSize = 8.sp,
                         fontWeight = FontWeight.Medium,
@@ -16120,7 +16162,7 @@ fun AlpineWindowPanel(
             Text(
                 text = when {
                     !hasWindow -> "اطلاعات زمان‌بندی پنجره آلپاین در دسترس نیست؛ برنامه حرکت را با احتیاط و بر اساس شرایط میدانی تنظیم کنید."
-                    !hasRiskData -> "داده ریسک ناپایداری جوی برای این روز کامل نیست؛ زمان‌بندی را با احتیاط و بر اساس شرایط میدانی تنظیم کنید."
+                    !hasStartRisk -> "داده ریسک ناپایداری جوی برای این روز کامل نیست؛ زمان‌بندی را با احتیاط و بر اساس شرایط میدانی تنظیم کنید."
                     isConservative -> "به دلیل ناپایداری جوی، شروع حرکت با تأخیر محافظه‌کارانه و بازگشت زودهنگام برنامه‌ریزی شود."
                     else -> "حرکت زودهنگام استاندارد؛ پیش از گرم شدن هوا و ناپایداری ظهرگاهی به کمپ بازگردید."
                 },
@@ -16138,6 +16180,7 @@ fun MoonAtmospherePanel(
     moonName: String,
     moonEmoji: String,
     moonIllumination: String,
+    moonAvailable: Boolean = true,
     moonrise: String,
     moonset: String,
     moonAltitudeText: String,
@@ -16215,7 +16258,11 @@ fun MoonAtmospherePanel(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "روشنایی قرص ماه: $moonIllumination٪",
+                        text = if (moonAvailable) {
+                            "روشنایی قرص ماه: $moonIllumination٪"
+                        } else {
+                            "روشنایی قرص ماه: نامشخص"
+                        },
                         fontSize = 8.5.sp,
                         fontWeight = FontWeight.Medium,
                         color = getTextColor(0.62f),
@@ -16270,7 +16317,11 @@ fun MoonAtmospherePanel(
                 Spacer(modifier = Modifier.width(6.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isMoonAboveHorizon) "ماه در ۲ بامداد بالای افق قله است" else "ماه در ۲ بامداد زیر افق قله است",
+                        text = when {
+                            !moonAvailable -> "وضعیت ماه در ۲ بامداد نامشخص است"
+                            isMoonAboveHorizon -> "ماه در ۲ بامداد بالای افق قله است"
+                            else -> "ماه در ۲ بامداد زیر افق قله است"
+                        },
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Black,
                         color = tint,
@@ -16279,10 +16330,11 @@ fun MoonAtmospherePanel(
                     )
                     Spacer(modifier = Modifier.height(1.dp))
                     Text(
-                        text = if (isMoonAboveHorizon) {
-                            "زاویه ارتفاع: $moonAltitudeText° • بازتاب مؤثر: $effectiveIllumination٪"
-                        } else {
-                            "تاریکی مطلق • بازتاب مؤثر: ۰٪"
+                        text = when {
+                            !moonAvailable -> "داده ارتفاع و بازتاب ماه در دسترس نیست"
+                            isMoonAboveHorizon ->
+                                "زاویه ارتفاع: $moonAltitudeText° • بازتاب مؤثر: $effectiveIllumination٪"
+                            else -> "تاریکی مطلق • بازتاب مؤثر: ۰٪"
                         },
                         fontSize = 8.5.sp,
                         fontWeight = FontWeight.Medium,

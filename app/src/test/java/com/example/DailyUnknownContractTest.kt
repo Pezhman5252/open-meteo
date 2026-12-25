@@ -187,5 +187,46 @@ class DailyUnknownContractTest {
                 targetTempC = 2.0
             )
         )
+        assertNull(
+            resolveDailyPressureHpa(
+                basePressure = 900.0,
+                qnh = null,
+                baseTempC = 999.0,
+                baseAltitudeM = 3000,
+                targetAltitudeM = 4000,
+                targetTempC = 2.0
+            )
+        )
+        assertEquals(
+            qnhFallback!!,
+            resolveDailyPressureHpa(
+                basePressure = 900.0,
+                qnh = 1013.25,
+                baseTempC = 999.0,
+                baseAltitudeM = 3000,
+                targetAltitudeM = 4000,
+                targetTempC = 2.0
+            )!!,
+            0.001
+        )
+    }
+
+    @Test
+    fun strictApparentTemperatureRequiresValidInputs() {
+        assertNull(MountaineeringHelper.calculateApparentTemperatureOrNull(null, 10.0, 50.0))
+        assertNull(MountaineeringHelper.calculateApparentTemperatureOrNull(10.0, null, 50.0))
+        assertNull(MountaineeringHelper.calculateApparentTemperatureOrNull(10.0, -1.0, 50.0))
+        assertNull(MountaineeringHelper.calculateApparentTemperatureOrNull(10.0, Double.NaN, 50.0))
+        assertNull(MountaineeringHelper.calculateApparentTemperatureOrNull(30.0, 10.0, null))
+
+        // Wind chill does not require humidity; moderate temperatures below the
+        // heat-index band return the air temperature directly.
+        assertNotNull(MountaineeringHelper.calculateApparentTemperatureOrNull(0.0, 20.0, null))
+        assertEquals(
+            20.0,
+            MountaineeringHelper.calculateApparentTemperatureOrNull(20.0, 10.0, null)!!,
+            0.001
+        )
+        assertNotNull(MountaineeringHelper.calculateApparentTemperatureOrNull(30.0, 10.0, 60.0))
     }
 }
