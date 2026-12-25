@@ -198,6 +198,27 @@ class GoldenWindowRiskTest {
     }
 
     @Test
+    fun missingCloudFreezingLevelOrCapeNeverCertifiesGoldenWindow() {
+        val base = hourly(hours = 4)
+        val missingCloud = base.copy(cloudCover = List<Double?>(4) { null })
+        val missingFreezing = base.copy(freezingLevelHeight = List<Double?>(4) { null })
+        val missingCape = base.copy(cape = List<Double?>(4) { null })
+        val corruptCape = base.copy(cape = List<Double?>(4) { -50.0 })
+
+        listOf(missingCloud, missingFreezing, missingCape, corruptCape).forEach { candidate ->
+            assertTrue(findGoldenWindows(candidate, mountain.altitude, mountain).isEmpty())
+            assertFalse(hasRequiredGoldenWindowObservations(candidate, 0))
+        }
+        assertFalse(
+            hasUsableGoldenWindowData(
+                missingCloud.copy(visibility = List<Double?>(4) { 10000.0 }),
+                0,
+                4
+            )
+        )
+    }
+
+    @Test
     fun usableRangeRequiresAtLeastOneCompleteHourInsideIt() {
         val partial = hourly(hours = 6).copy(
             temperature2m = listOf(null, null, 0.0, 0.0, 0.0, 0.0)

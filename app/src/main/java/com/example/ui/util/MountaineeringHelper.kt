@@ -141,6 +141,14 @@ object MountaineeringHelper {
     fun sanitizeCapeOrNull(cape: Double?): Double? =
         cape?.takeIf { it.isFinite() && it >= 0.0 }?.coerceIn(0.0, 8000.0)
 
+    /**
+     * Relative-humidity contract: missing, non-finite, or negative-sentinel
+     * values mean "unknown" and stay `null`; finite values above saturation
+     * clamp to 100%.
+     */
+    fun sanitizeHumidityOrNull(humidity: Double?): Double? =
+        humidity?.takeIf { it.isFinite() && it >= 0.0 }?.coerceIn(0.0, 100.0)
+
     fun sanitizeUvIndex(uv: Double?, default: Double = 0.0): Double {
         if (uv == null || uv.isNaN() || uv.isInfinite()) return default
         return uv.coerceIn(0.0, 25.0)
@@ -666,10 +674,11 @@ object MountaineeringHelper {
      * paths: wet-bulb < -1°C -> snow, > +0.5°C -> rain, otherwise keep code.
      */
     fun adjustWeatherCodeForPhase(weatherCode: Int, tempC: Double, humidityPct: Double?): Int {
-        // Wet-bulb phase conversion is undefined without a humidity observation;
-        // keep the explicit WMO weather code instead of assuming 50% RH.
-        if (humidityPct == null || !humidityPct.isFinite()) return weatherCode
-        val wetBulb = wetBulbTemp(tempC, humidityPct)
+        // Wet-bulb phase conversion is undefined without a valid humidity
+        // observation; keep the explicit WMO weather code instead of assuming
+        // 50% RH or clamping a negative sentinel to ultra-dry air.
+        val validHumidity = sanitizeHumidityOrNull(humidityPct) ?: return weatherCode
+        val wetBulb = wetBulbTemp(tempC, validHumidity)
         return when {
             wetBulb < -1.0 -> when (weatherCode) {
                 51, 61, 80 -> 71
@@ -799,9 +808,7 @@ object MountaineeringHelper {
             )
             else -> null
         }
-        val baseHumidityPct = cur.relativeHumidity2m
-            ?.takeIf { it.isFinite() }
-            ?.coerceIn(0.0, 100.0)
+        val baseHumidityPct = sanitizeHumidityOrNull(cur.relativeHumidity2m)
         val basePressureForHumidity = validSurfacePressure ?: validQnh?.let {
             calculateBarometricPressure(
                 basePressure = null,
@@ -1525,7 +1532,7 @@ object MountaineeringHelper {
             ?: calculateApparentTemperature(
                 temp = safeTempC,
                 windSpeed = safeWind10m,
-                humidity = sanitizeHumidity(current.relativeHumidity2m),
+                humidity = sanitizeHumidityOrNull(current.relativeHumidity2m) ?: 50.0,
                 isNight = isNightCurrent
             )
         val safePrecipMm = normalizePrecipitation(
@@ -1549,7 +1556,7 @@ object MountaineeringHelper {
         val weatherCode = adjustWeatherCodeForPhase(current.weatherCode, safeTempC, current.relativeHumidity2m)
         // رطوبت نسبی ممکن است در برخی مدل‌ها/موقعیت‌ها وجود نداشته باشد؛ مقدار null عمداً حفظ می‌شود تا
         // به‌جای نمایش عدد جعلی، در هر مصرف‌کننده به‌صورت صریح با فرض استاندارد محاسبه شود.
-        val relativeHumidity = current.relativeHumidity2m
+        val relativeHumidity = sanitizeHumidityOrNull(current.relativeHumidity2m)
         val wetBulbVal = wetBulbTemp(safeTempC, relativeHumidity)
         val sourceElevationM = summitElevation ?: altitude.toDouble()
         val validCurrentSurfacePressure = validPressureHpa(current.surfacePressure)
@@ -3069,7 +3076,7 @@ object MountaineeringHelper {
     // چون فرمول در سرمای شدید کوهستان نیز رفتار پیوسته و معقول دارد (Tw → T با کاهش RH).
     fun wetBulbTemp(tempC: Double, humidityPct: Double?): Double {
         val sTemp = sanitizeTemperature(tempC)
-        val sHum = sanitizeHumidity(humidityPct).coerceIn(5.0, 100.0)
+        val sHum = (sanitizeHumidityOrNull(humidityPct) ?: 50.0).coerceIn(5.0, 100.0)
         val tw = sTemp * atan(0.151977 * sqrt(sHum + 8.313659)) +
                 atan(sTemp + sHum) -
                 atan(sHum - 1.676331) +

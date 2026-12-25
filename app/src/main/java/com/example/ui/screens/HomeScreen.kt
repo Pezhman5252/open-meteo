@@ -1495,10 +1495,13 @@ internal fun hasRequiredGoldenWindowObservations(
     val precipitationOk = finiteNonNegative(hourly.precipitation?.getOrNull(index))
     val snowfallOk = finiteNonNegative(hourly.snowfall?.getOrNull(index))
     val probabilityOk = hourly.precipitationProbability?.getOrNull(index)?.let { it in 0..100 } == true
-    val visibilityOk = finiteNonNegative(hourly.visibility?.getOrNull(index))
+    // Visibility may legitimately be missing on some models; cloud cover is the
+    // documented fallback proxy, so only cloud cover is mandatory here.
     val cloudOk = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCover?.getOrNull(index)) != null
+    val freezingLevelOk = finiteNonNegative(hourly.freezingLevelHeight?.getOrNull(index))
+    val capeOk = MountaineeringHelper.sanitizeCapeOrNull(hourly.cape?.getOrNull(index)) != null
     return temperatureOk && windOk && weatherOk && precipitationOk && snowfallOk &&
-        probabilityOk && (visibilityOk || cloudOk)
+        probabilityOk && cloudOk && freezingLevelOk && capeOk
 }
 
 /** True when at least one hour in the range has complete observations for evaluation. */
@@ -1592,7 +1595,9 @@ fun findGoldenWindows(
         } else {
             adjWind10?.let { MountaineeringHelper.adjustWindWithAltitude(it, 10.0, 80.0) }
         }
-        val humidity = hourly.relativeHumidity2m?.getOrNull(i)?.takeIf { it.isFinite() }
+        val humidity = MountaineeringHelper.sanitizeHumidityOrNull(
+            hourly.relativeHumidity2m?.getOrNull(i)
+        )
         val isNight = hourly.isDay?.getOrNull(i) == 0
         val apparent = if (adjTemp != null && adjWind10 != null) {
             MountaineeringHelper.calculateApparentTemperature(
@@ -1650,10 +1655,11 @@ fun findGoldenWindows(
         val minVisLimit = if (altitude >= 3800) 5000.0 else if (altitude >= 2800) 4000.0 else 3000.0
         val minWindChillLimit = if (altitude >= 3800) -25.0 else if (altitude >= 2800) -20.0 else -15.0
 
-        // Zero-tolerance policy for lightning hazard in Golden Window
-        // Unknown CAPE is not fabricated as 0; it simply adds no instability
-        // evidence, while calculateLightningRisk still inspects weather/cloud.
-        val isLightningSafe = lightningRisk <= 5 && (cape == null || cape < 300.0)
+        // Zero-tolerance policy for lightning hazard in Golden Window.
+        // Missing/corrupt CAPE or freezing level is rejected as unknown by
+        // hasRequiredGoldenWindowObservations instead of being certified safe.
+        val isLightningSafe = cape != null && freezingLevel != null &&
+            lightningRisk <= 5 && cape < 300.0
 
         // دید افقی: مدلهای غیر HRRR/ICON-D2 گاهی visibility را null برمیگردانند
         // (اسکیل §31: دادهی غایب ≠ دادهی خطرناک). اگر cloud_cover موجود است، از آن
@@ -4870,9 +4876,9 @@ fun ClimbingSafetyCard(
                     ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
                     ?: (adjWind10 * MountaineeringHelper.calculateDynamicGustFactor(capeVal))
                 val adjPressure = MountaineeringHelper.validPressureHpa(simulatedCurrent.surfacePressure)
-                val humidityVal = simulatedCurrent.relativeHumidity2m
-                    ?.takeIf { it.isFinite() }
-                    ?.coerceIn(0.0, 100.0)
+                val humidityVal = MountaineeringHelper.sanitizeHumidityOrNull(
+                    simulatedCurrent.relativeHumidity2m
+                )
                 val adjApparent = simulatedCurrent.apparentTemperature
                     ?.let { MountaineeringHelper.normalizeTemperature(it, tempUnit) }
                     ?: MountaineeringHelper.calculateApparentTemperature(
@@ -7377,9 +7383,7 @@ internal fun buildAtmosphereStats(
     val windDirection80m = current.windDirection80m?.takeIf { it.isFinite() }
         ?: current.windDirection10m?.takeIf { it.isFinite() }
 
-    val humidity = current.relativeHumidity2m
-        ?.takeIf { it.isFinite() }
-        ?.coerceIn(0.0, 100.0)
+    val humidity = MountaineeringHelper.sanitizeHumidityOrNull(current.relativeHumidity2m)
     val rawIsDay = current.isDay?.takeIf { it == 0 || it == 1 }
         ?: hourly?.isDay?.getOrNull(hourlyIndex)
     val isDay: Boolean? = when (rawIsDay) {
@@ -8188,22 +8192,26 @@ internal fun buildPressureStormPoints(
         else -> null
     }
 
-    val currentTempC = MountaineeringHelper.normalizeTemperature(current.temperature2m, tempUnit)
-    val currentWind10Kmh = MountaineeringHelper.normalizeWindSpeed(current.windSpeed10m, windUnit)
-    val currentGustKmh = current.windGusts10m
+    val currentTempC: Double? = current.temperature2m
         ?.takeIf { it.isFinite() }
+        ?.let { MountaineeringHelper.normalizeTemperature(it, tempUnit) }
+    val currentWind10Kmh: Double? = current.windSpeed10m
+        ?.takeIf { it.isFinite() && it >= 0.0 }
+        ?.let { MountaineeringHelper.normalizeWindSpeed(it, windUnit) }
+    val currentGustKmh = current.windGusts10m
+        ?.takeIf { it.isFinite() && it >= 0.0 }
         ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
     val currentQnh = validPressure(current.pressureMsl)
-    val currentQnhPressure = currentQnh?.let {
+    val currentQnhPressure = if (currentQnh != null && currentTempC != null) {
         MountaineeringHelper.calculateBarometricPressure(
             basePressure = null,
             baseTemp = currentTempC,
             baseAltitude = targetElev,
             targetAltitude = targetElev,
             targetTemp = currentTempC,
-            qnh = it
+            qnh = currentQnh
         )
-    }
+    } else null
 
     val list = mutableListOf<HourlyPressureStormPoint>()
     val total = hourly.time.size
@@ -8226,12 +8234,14 @@ internal fun buildPressureStormPoints(
             ?.let { MountaineeringHelper.normalizeTemperature(it, tempUnit) }
         // `current` is already adjusted to the selected altitude; derive the
         // summit reference temperature only for the missing-hourly fallback.
-        val rawTemp = hourlyTempC ?: (currentTempC - lapseOffset)
-        val adjTemp = if (step == 0) currentTempC else rawTemp + lapseOffset
+        val rawTemp: Double? = hourlyTempC ?: currentTempC?.minus(lapseOffset)
+        val adjTemp: Double? = if (step == 0) currentTempC else rawTemp?.plus(lapseOffset)
 
         val baseP = validPressure(hourly.surfacePressure?.getOrNull(idx))
         val qnhP = validPressure(hourly.pressureMsl?.getOrNull(idx))
-        val hourlyAdjP = adjustedPressure(baseP, qnhP, rawTemp, adjTemp)
+        val hourlyAdjP = if (rawTemp != null && adjTemp != null) {
+            adjustedPressure(baseP, qnhP, rawTemp, adjTemp)
+        } else null
         // Step 0 mirrors the already altitude-adjusted current observation
         // shown by the pressure/oxygen tile and the hero card.
         val adjP = if (step == 0) {
@@ -8242,19 +8252,20 @@ internal fun buildPressureStormPoints(
 
         // CAPE: for step 0 (current hour) prefer the live current observation,
         // falling back to the active hourly slot; future hours use hourly cells.
-        val capeFromHourly = hourly.cape?.getOrNull(idx)?.takeIf { it.isFinite() }
-        val rawCape = if (step == 0) {
-            current.cape?.takeIf { it.isFinite() } ?: capeFromHourly
+        val capeFromHourly = MountaineeringHelper.sanitizeCapeOrNull(
+            hourly.cape?.getOrNull(idx)
+        )
+        val capeVal = if (step == 0) {
+            MountaineeringHelper.sanitizeCapeOrNull(current.cape) ?: capeFromHourly
         } else {
             capeFromHourly
         }
-        val capeVal = MountaineeringHelper.sanitizeCapeOrNull(rawCape)
 
         val hourlyPrecipNorm = hourly.precipitation?.getOrNull(idx)
-            ?.takeIf { it.isFinite() }
+            ?.takeIf { it.isFinite() && it >= 0.0 }
             ?.let { MountaineeringHelper.normalizePrecipitation(it, precipUnit) }
         val precipMm = if (step == 0) {
-            current.precipitation?.takeIf { it.isFinite() }
+            current.precipitation?.takeIf { it.isFinite() && it >= 0.0 }
                 ?.let { MountaineeringHelper.normalizePrecipitation(it, precipUnit) }
                 ?: hourlyPrecipNorm
         } else {
@@ -8283,10 +8294,11 @@ internal fun buildPressureStormPoints(
         val code: Int? = when {
             rawCode == null -> null
             step == 0 -> rawCode
+            rawTemp == null || adjTemp == null -> rawCode
             else -> {
-                val rawHumidity = hourly.relativeHumidity2m?.getOrNull(idx)
-                    ?.takeIf { it.isFinite() }
-                    ?.coerceIn(0.0, 100.0)
+                val rawHumidity = MountaineeringHelper.sanitizeHumidityOrNull(
+                    hourly.relativeHumidity2m?.getOrNull(idx)
+                )
                 val basePressureAtMountain = baseP ?: qnhP?.let {
                     MountaineeringHelper.calculateBarometricPressure(
                         basePressure = null,
@@ -8323,10 +8335,10 @@ internal fun buildPressureStormPoints(
         // directly because the caller already adjusted it to the target altitude.
         val gustFactor = MountaineeringHelper.calculateDynamicGustFactor(capeVal)
         val gusts: Double? = if (step == 0) {
-            currentGustKmh ?: currentWind10Kmh.takeIf { it > 0.0 }?.times(gustFactor)
+            currentGustKmh ?: currentWind10Kmh?.takeIf { it > 0.0 }?.times(gustFactor)
         } else {
             val hourlyWind10 = hourly.windSpeed10m?.getOrNull(idx)
-                ?.takeIf { it.isFinite() }
+                ?.takeIf { it.isFinite() && it >= 0.0 }
                 ?.let { MountaineeringHelper.normalizeWindSpeed(it, windUnit) }
             val adjustedWind10 = hourlyWind10?.let {
                 MountaineeringHelper.adjustWindForAltitudeLayer(
@@ -8337,7 +8349,7 @@ internal fun buildPressureStormPoints(
                 )
             }
             val hourlyGust = hourly.windGusts10m?.getOrNull(idx)
-                ?.takeIf { it.isFinite() }
+                ?.takeIf { it.isFinite() && it >= 0.0 }
                 ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
             hourlyGust?.let {
                 MountaineeringHelper.adjustWindForAltitudeLayer(
@@ -8356,15 +8368,17 @@ internal fun buildPressureStormPoints(
         val p3HourlyTempC = hourly.temperature2m.getOrNull(p3Idx)
             ?.takeIf { it.isFinite() }
             ?.let { MountaineeringHelper.normalizeTemperature(it, tempUnit) }
-        val p3Temp = p3HourlyTempC ?: (currentTempC - (diffAlt * 0.0065))
+        val p3Temp = p3HourlyTempC ?: currentTempC?.minus(diffAlt * 0.0065)
         val p3BaseP = validPressure(hourly.surfacePressure?.getOrNull(p3Idx))
         val p3QnhP = validPressure(hourly.pressureMsl?.getOrNull(p3Idx))
-        val p3AdjP = adjustedPressure(
-            basePressure = p3BaseP,
-            qnh = p3QnhP,
-            baseTempC = p3Temp,
-            targetTempC = p3Temp + (diffAlt * 0.0065)
-        )
+        val p3AdjP = if (p3Temp != null) {
+            adjustedPressure(
+                basePressure = p3BaseP,
+                qnh = p3QnhP,
+                baseTempC = p3Temp,
+                targetTempC = p3Temp + (diffAlt * 0.0065)
+            )
+        } else null
         val actualP3hDrop: Double? = when {
             adjP == null || p3AdjP == null || timeDiff < 3 -> null
             else -> (p3AdjP - adjP) * (3.0 / timeDiff)
@@ -9445,7 +9459,7 @@ internal fun resolveAlpineHazardInputs(
     val tempC = MountaineeringHelper.normalizeTemperature(current.temperature2m, tempUnit)
     val windSpeedKmh = MountaineeringHelper.normalizeWindSpeed(current.windSpeed10m, windUnit)
     val windGustKmh = current.windGusts10m
-        ?.takeIf { it.isFinite() }
+        ?.takeIf { it.isFinite() && it >= 0.0 }
         ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
 
     val hourPrefix = current.time.takeIf { it.length >= 13 }?.take(13)
@@ -12763,15 +12777,13 @@ fun HourlyForecastSection(
                 val finalWeatherCode = MountaineeringHelper.adjustWeatherCodeForPhase(
                     weatherCode = rawWeatherCode,
                     tempC = adjTemp,
-                    humidityPct = rawHumidity
+                    humidityPct = MountaineeringHelper.sanitizeHumidityOrNull(rawHumidity)
                 )
                 val absApparent = kotlin.math.abs(adjApparent)
                 val apparentSign = if (adjApparent < -0.05) "-" else ""
                 val apparentP = "\u200E$apparentSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absApparent))}"
 
-                val humidityVal = rawHumidity
-                    ?.takeIf { it.isFinite() }
-                    ?.coerceIn(0.0, 100.0)
+                val humidityVal = MountaineeringHelper.sanitizeHumidityOrNull(rawHumidity)
                     ?.toInt()
                 val humidityP = humidityVal?.let { PersianDateHelper.formatToPersianDigits(it) } ?: "نامشخص"
 
@@ -12837,7 +12849,10 @@ fun HourlyForecastSection(
                     hourly.snowfall?.getOrNull(absoluteIdx),
                     snowUnit
                 )
-                val wetBulbHour = MountaineeringHelper.wetBulbTemp(adjTemp, rawHumidity)
+                val wetBulbHour = MountaineeringHelper.wetBulbTemp(
+                    adjTemp,
+                    MountaineeringHelper.sanitizeHumidityOrNull(rawHumidity)
+                )
                 val snowDepthCm = MountaineeringHelper.normalizeSnowDepthCm(
                     hourly.snowDepth?.getOrNull(absoluteIdx),
                     units?.snowDepth ?: "m"

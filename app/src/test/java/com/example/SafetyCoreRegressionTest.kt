@@ -157,6 +157,17 @@ class SafetyCoreRegressionTest {
         assertEquals(63, MountaineeringHelper.adjustWeatherCodeForPhase(73, 10.0, 70.0))
         assertEquals(65, MountaineeringHelper.adjustWeatherCodeForPhase(75, 10.0, 70.0))
         assertEquals(95, MountaineeringHelper.adjustWeatherCodeForPhase(95, 10.0, 70.0))
+        // Missing/negative-sentinel humidity must keep the explicit WMO code
+        // instead of fabricating ultra-dry air, while >100% still clamps.
+        assertEquals(61, MountaineeringHelper.adjustWeatherCodeForPhase(61, -5.0, -999.0))
+        assertEquals(71, MountaineeringHelper.adjustWeatherCodeForPhase(61, -5.0, 150.0))
+        assertNull(MountaineeringHelper.sanitizeHumidityOrNull(-999.0))
+        assertEquals(100.0, MountaineeringHelper.sanitizeHumidityOrNull(150.0)!!, 0.001)
+        assertEquals(
+            MountaineeringHelper.wetBulbTemp(10.0, 50.0),
+            MountaineeringHelper.wetBulbTemp(10.0, -999.0),
+            0.0001
+        )
 
         assertEquals(30.0, MountaineeringHelper.adjustWindForAltitudeLayer(30.0, 3000.0, 3000.0, 80.0), 0.001)
         assertEquals(0.0, MountaineeringHelper.adjustWindForAltitudeLayer(0.0, 2000.0, 4000.0, 80.0), 0.001)
