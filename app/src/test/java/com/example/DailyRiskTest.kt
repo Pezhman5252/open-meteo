@@ -17,18 +17,18 @@ import org.junit.Test
 class DailyRiskTest {
 
     private fun daily(
-        tempMax: Double = 15.0,
-        tempMin: Double = 5.0,
-        appMin: Double = 5.0,
-        appMax: Double = 15.0,
-        wind: Double = 10.0,
-        gust: Double = 20.0,
+        tempMax: Double? = 15.0,
+        tempMin: Double? = 5.0,
+        appMin: Double? = 5.0,
+        appMax: Double? = 15.0,
+        wind: Double? = 10.0,
+        gust: Double? = 20.0,
         altitude: Int = 4000,
         prob: Int? = 0,
-        precipSum: Double = 0.0,
-        snowfall: Double = 0.0,
-        weatherCode: Int = 0,
-        uv: Double = 1.0,
+        precipSum: Double? = 0.0,
+        snowfall: Double? = 0.0,
+        weatherCode: Int? = 0,
+        uv: Double? = 1.0,
         humidityPct: Double? = null
     ) = evaluateDailyRisks(
         tempMaxC = tempMax,
@@ -271,6 +271,74 @@ class DailyRiskTest {
         assertTrue(merged.isFreezingRain)
         assertEquals(RiskLevel.DANGER, merged.precipitation)
         assertEquals(RiskLevel.DANGER, merged.overall)
+    }
+
+    @Test
+    fun missingCriticalDailyObservationsStayUnknown() {
+        val missing = daily(
+            tempMax = null,
+            tempMin = null,
+            appMin = null,
+            appMax = null,
+            wind = null,
+            gust = null,
+            prob = null,
+            precipSum = null,
+            snowfall = null,
+            weatherCode = null,
+            uv = null
+        )
+        assertNull(missing.wind)
+        assertNull(missing.gust)
+        assertNull(missing.temperature)
+        assertNull(missing.apparent)
+        assertNull(missing.precipitation)
+        assertNull(missing.snowfall)
+        assertNull(missing.uv)
+        assertNull(missing.thunder)
+        assertNull(missing.overall)
+    }
+
+    @Test
+    fun partialPrecipitationCannotBeCertifiedSafe() {
+        // Probability alone can warn, but a low probability with unknown amount
+        // cannot certify a dry/safe day.
+        assertEquals(RiskLevel.CAUTION, daily(prob = 40, precipSum = null).precipitation)
+        assertEquals(RiskLevel.DANGER, daily(prob = 80, precipSum = null).precipitation)
+        assertNull(daily(prob = 0, precipSum = null).precipitation)
+        assertNull(daily(prob = 39, precipSum = null).precipitation)
+
+        // Amount alone can warn, but an amount below the caution threshold with
+        // unknown probability cannot certify safe.
+        assertEquals(RiskLevel.CAUTION, daily(prob = null, precipSum = 5.0).precipitation)
+        assertEquals(RiskLevel.DANGER, daily(prob = null, precipSum = 15.0).precipitation)
+        assertNull(daily(prob = null, precipSum = 0.0).precipitation)
+
+        // Both observations present: safe remains safe.
+        assertEquals(RiskLevel.SAFE, daily(prob = 0, precipSum = 0.0).precipitation)
+    }
+
+    @Test
+    fun missingUvWeatherCodeAndSnowPhaseStayUnknown() {
+        val r = daily(uv = null, weatherCode = null)
+        assertNull(r.uv)
+        assertNull(r.thunder)
+
+        val missingSnowInputs = daily(
+            snowfall = null,
+            precipSum = null,
+            tempMin = -1.0,
+            humidityPct = null
+        )
+        assertNull(missingSnowInputs.snowfall)
+
+        val missingPhase = daily(
+            snowfall = null,
+            precipSum = 7.0,
+            tempMin = null,
+            humidityPct = null
+        )
+        assertNull(missingPhase.snowfall)
     }
 
     @Test

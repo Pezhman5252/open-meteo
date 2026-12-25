@@ -149,6 +149,13 @@ object MountaineeringHelper {
     fun sanitizeHumidityOrNull(humidity: Double?): Double? =
         humidity?.takeIf { it.isFinite() && it >= 0.0 }?.coerceIn(0.0, 100.0)
 
+    /**
+     * Probability contract: valid percentages stay 0..100; missing/corrupt
+     * out-of-range values stay [null] instead of clamping to a fake 0% / 100%.
+     */
+    fun sanitizeProbabilityPercentOrNull(value: Int?): Int? =
+        value?.takeIf { it in 0..100 }
+
     fun sanitizeUvIndex(uv: Double?, default: Double = 0.0): Double {
         if (uv == null || uv.isNaN() || uv.isInfinite()) return default
         return uv.coerceIn(0.0, 25.0)
@@ -182,6 +189,23 @@ object MountaineeringHelper {
     }
 
     /**
+     * Strict temperature normalization for observations where missing/corrupt
+     * values must stay [null] instead of becoming 0°C. Unit conversion happens
+     * before the physical-range validation so Fahrenheit inputs are judged on
+     * the Celsius scale.
+     */
+    fun normalizeTemperatureOrNull(temp: Double?, unit: String? = "°C"): Double? {
+        if (temp == null || !temp.isFinite()) return null
+        val converted = if (unit != null && unit.contains("F", ignoreCase = true)) {
+            (temp - 32.0) * 5.0 / 9.0
+        } else {
+            temp
+        }
+        if (!converted.isFinite() || converted < -90.0 || converted > 60.0) return null
+        return converted
+    }
+
+    /**
      * Normalizes input wind speed from various source units (m/s, mph, knots)
      * to km/h (the standard metric unit used in all physical mountain meteorology models).
      * e.g., 1 m/s = 3.6 km/h (sanitized * 3.6).
@@ -190,15 +214,25 @@ object MountaineeringHelper {
         if (speed == null || !speed.isFinite()) return sanitizeWindSpeed(default, default)
         // Convert source units before clamping so legitimate high source values
         // (e.g. 250 mph) are judged on the metric scale, not pre-clamped.
-        val converted = if (unit == null) {
-            speed
-        } else when {
-            unit.contains("m/s", ignoreCase = true) || unit.equals("ms", ignoreCase = true) -> speed * 3.6
-            unit.contains("mph", ignoreCase = true) -> speed * 1.60934
-            unit.contains("kn", ignoreCase = true) || unit.contains("kt", ignoreCase = true) -> speed * 1.852
-            else -> speed
-        }
+        val converted = convertWindToKmh(speed, unit)
         return sanitizeWindSpeed(converted, default)
+    }
+
+    /**
+     * Strict wind normalization: missing/non-finite/negative observations stay
+     * [null] (unknown) rather than turning into a calm 0 km/h reading.
+     */
+    fun normalizeWindSpeedOrNull(speed: Double?, unit: String? = "km/h"): Double? {
+        if (speed == null || !speed.isFinite() || speed < 0.0) return null
+        return sanitizeWindSpeed(convertWindToKmh(speed, unit), 0.0)
+    }
+
+    private fun convertWindToKmh(speed: Double, unit: String?): Double = when {
+        unit == null -> speed
+        unit.contains("m/s", ignoreCase = true) || unit.equals("ms", ignoreCase = true) -> speed * 3.6
+        unit.contains("mph", ignoreCase = true) -> speed * 1.60934
+        unit.contains("kn", ignoreCase = true) || unit.contains("kt", ignoreCase = true) -> speed * 1.852
+        else -> speed
     }
 
     /**
@@ -220,6 +254,22 @@ object MountaineeringHelper {
     }
 
     /**
+     * Strict precipitation normalization: missing, non-finite, or negative
+     * accumulation observations stay `null` instead of becoming a dry 0 mm.
+     */
+    fun normalizePrecipitationOrNull(precip: Double?, unit: String? = "mm"): Double? {
+        if (precip == null || !precip.isFinite() || precip < 0.0) return null
+        val u = unit?.trim()?.lowercase()
+        val converted = when (u) {
+            "inch", "in" -> precip * 25.4
+            "mm", null -> precip
+            else -> precip
+        }
+        if (!converted.isFinite() || converted < 0.0) return null
+        return sanitizePrecipitation(converted, 0.0)
+    }
+
+    /**
      * Normalizes snowfall input to centimeters (cm) regardless of source unit (mm, m, in, cm).
      */
     fun normalizeSnowfallCm(snowfall: Double?, unit: String? = "cm", default: Double = 0.0): Double {
@@ -233,6 +283,24 @@ object MountaineeringHelper {
             else -> snowfall
         }
         return sanitizePrecipitation(converted, default)
+    }
+
+    /**
+     * Strict snowfall normalization preserving missing/corrupt observations as
+     * `null` rather than reporting 0 cm of fresh snow.
+     */
+    fun normalizeSnowfallCmOrNull(snowfall: Double?, unit: String? = "cm"): Double? {
+        if (snowfall == null || !snowfall.isFinite() || snowfall < 0.0) return null
+        val converted = if (unit == null) {
+            snowfall
+        } else when {
+            unit.equals("mm", ignoreCase = true) -> snowfall / 10.0
+            unit.equals("m", ignoreCase = true) -> snowfall * 100.0
+            unit.equals("inch", ignoreCase = true) || unit.equals("in", ignoreCase = true) -> snowfall * 2.54
+            else -> snowfall
+        }
+        if (!converted.isFinite() || converted < 0.0) return null
+        return sanitizePrecipitation(converted, 0.0)
     }
 
     /**
@@ -1307,6 +1375,26 @@ object MountaineeringHelper {
         } else {
             temp
         }
+    }
+
+    /**
+     * Strict apparent-temperature resolver for nullable daily inputs. Missing
+     * temperature/wind or humidity needed for heat-index calculations returns
+     * `null` instead of fabricating 0°C wind or 50% humidity.
+     */
+    fun calculateApparentTemperatureOrNull(
+        temp: Double?,
+        windSpeed: Double?,
+        humidityPct: Double?,
+        isNight: Boolean = false
+    ): Double? {
+        if (temp == null || !temp.isFinite() || temp < -90.0 || temp > 60.0) return null
+        if (windSpeed == null || !windSpeed.isFinite() || windSpeed < 0.0) return null
+        val humidity = sanitizeHumidityOrNull(humidityPct)
+        // Between 10°C and 27°C humidity does not affect the formula; at/above
+        // 27°C heat index requires a finite humidity observation.
+        if (temp >= 27.0 && humidity == null) return null
+        return calculateApparentTemperature(temp, windSpeed, humidity ?: 50.0, isNight)
     }
 
     /**
