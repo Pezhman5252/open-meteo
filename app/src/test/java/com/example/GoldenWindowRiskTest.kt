@@ -5,8 +5,13 @@ import com.example.data.remote.HourlyData
 import com.example.ui.risk.RiskLevel
 import com.example.ui.risk.RiskPolicy
 import com.example.ui.screens.findGoldenWindows
+import com.example.ui.screens.hasRequiredGoldenWindowObservations
+import com.example.ui.screens.hasUsableGoldenWindowData
+import com.example.ui.screens.resolveEffectiveGoldenWindowDays
+import com.example.ui.screens.resolveFallbackGoldenDayRange
 import java.util.Locale
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -114,5 +119,114 @@ class GoldenWindowRiskTest {
                 mountain = mountain
             ).isEmpty()
         )
+    }
+
+    @Test
+    fun fullyMissingObservationsNeverProduceGoldenWindows() {
+        val hours = 6
+        val missing = HourlyData(
+            time = List(hours) { String.format(Locale.US, "2026-01-01T%02d:00", it) },
+            temperature2m = List<Double?>(hours) { null },
+            relativeHumidity2m = List<Double?>(hours) { null },
+            precipitationProbability = List<Int?>(hours) { null },
+            precipitation = List<Double?>(hours) { null },
+            snowfall = List<Double?>(hours) { null },
+            weatherCode = List<Int?>(hours) { null },
+            windSpeed10m = List<Double?>(hours) { null },
+            windGusts10m = List<Double?>(hours) { null },
+            visibility = List<Double?>(hours) { null },
+            cloudCover = List<Double?>(hours) { null },
+            cape = List<Double?>(hours) { null }
+        )
+
+        assertTrue(
+            findGoldenWindows(
+                hourly = missing,
+                altitude = mountain.altitude,
+                mountain = mountain
+            ).isEmpty()
+        )
+        assertFalse(hasRequiredGoldenWindowObservations(missing, 0))
+        assertFalse(hasUsableGoldenWindowData(missing, 0, hours))
+    }
+
+    @Test
+    fun negativeSentinelsAreUnknownNotCalmAndDry() {
+        val valid = hourly(hours = 4)
+        val negativeWind = valid.copy(
+            windSpeed10m = List<Double?>(4) { -999.0 }
+        )
+        val negativePrecip = valid.copy(
+            precipitation = List<Double?>(4) { -999.0 }
+        )
+        val corruptTemp = valid.copy(
+            temperature2m = List<Double?>(4) { 999.0 }
+        )
+
+        assertTrue(findGoldenWindows(negativeWind, mountain.altitude, mountain).isEmpty())
+        assertTrue(findGoldenWindows(negativePrecip, mountain.altitude, mountain).isEmpty())
+        assertTrue(findGoldenWindows(corruptTemp, mountain.altitude, mountain).isEmpty())
+        assertFalse(hasRequiredGoldenWindowObservations(negativeWind, 0))
+        assertFalse(hasRequiredGoldenWindowObservations(negativePrecip, 0))
+        assertFalse(hasRequiredGoldenWindowObservations(corruptTemp, 0))
+    }
+
+    @Test
+    fun missingVisibilityFallsBackToCloudOnlyWhenCloudIsKnown() {
+        val base = hourly(hours = 4)
+        val withCloudOnly = base.copy(visibility = List<Double?>(4) { null })
+        val withoutBoth = base.copy(
+            visibility = List<Double?>(4) { null },
+            cloudCover = List<Double?>(4) { null }
+        )
+
+        val cloudOnlyWindows = findGoldenWindows(withCloudOnly, mountain.altitude, mountain)
+        assertEquals(1, cloudOnlyWindows.size)
+        assertEquals(4, cloudOnlyWindows[0].durationHours)
+
+        assertTrue(findGoldenWindows(withoutBoth, mountain.altitude, mountain).isEmpty())
+        assertFalse(hasRequiredGoldenWindowObservations(withoutBoth, 0))
+    }
+
+    @Test
+    fun missingPrecipitationProbabilityIsUnknownNotZero() {
+        val missingProb = hourly(hours = 4).copy(
+            precipitationProbability = List<Int?>(4) { null }
+        )
+        assertTrue(findGoldenWindows(missingProb, mountain.altitude, mountain).isEmpty())
+        assertFalse(hasRequiredGoldenWindowObservations(missingProb, 0))
+    }
+
+    @Test
+    fun usableRangeRequiresAtLeastOneCompleteHourInsideIt() {
+        val partial = hourly(hours = 6).copy(
+            temperature2m = listOf(null, null, 0.0, 0.0, 0.0, 0.0)
+        )
+        assertTrue(hasUsableGoldenWindowData(partial, 2, 6))
+        assertFalse(hasUsableGoldenWindowData(partial, 0, 2))
+        assertFalse(hasUsableGoldenWindowData(partial, 5, 2))
+        assertEquals(4, findGoldenWindows(partial, mountain.altitude, mountain, 2, 6)
+            .single().durationHours)
+    }
+
+    @Test
+    fun effectiveGoldenWindowDaysRespectsPremiumAndValidOptions() {
+        assertEquals(3, resolveEffectiveGoldenWindowDays(3, isPremium = false))
+        assertEquals(3, resolveEffectiveGoldenWindowDays(7, isPremium = false))
+        assertEquals(3, resolveEffectiveGoldenWindowDays(16, isPremium = false))
+        assertEquals(7, resolveEffectiveGoldenWindowDays(7, isPremium = true))
+        assertEquals(16, resolveEffectiveGoldenWindowDays(16, isPremium = true))
+        assertEquals(3, resolveEffectiveGoldenWindowDays(5, isPremium = true))
+        assertEquals(3, resolveEffectiveGoldenWindowDays(0, isPremium = true))
+    }
+
+    @Test
+    fun fallbackDayRangeHandlesUnknownCurrentHourWithoutDroppingAnHour() {
+        assertEquals(Pair(0, 24), resolveFallbackGoldenDayRange(currentHourIdx = -1, dayIndex = 0))
+        assertEquals(Pair(24, 48), resolveFallbackGoldenDayRange(currentHourIdx = -1, dayIndex = 1))
+        assertEquals(Pair(10, 24), resolveFallbackGoldenDayRange(currentHourIdx = 10, dayIndex = 0))
+        assertEquals(Pair(24, 48), resolveFallbackGoldenDayRange(currentHourIdx = 10, dayIndex = 1))
+        assertEquals(Pair(34, 48), resolveFallbackGoldenDayRange(currentHourIdx = 34, dayIndex = 0))
+        assertEquals(Pair(48, 72), resolveFallbackGoldenDayRange(currentHourIdx = 34, dayIndex = 1))
     }
 }

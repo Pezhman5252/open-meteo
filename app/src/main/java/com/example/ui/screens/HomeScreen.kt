@@ -1468,6 +1468,85 @@ data class GoldenWindow(
         }
 }
 
+/**
+ * An hour can only be certified as an ideal golden-window slot when the
+ * critical observations are present and finite. Missing/corrupt fields must
+ * never be coerced into friendly defaults (0°C, calm wind, clear sky).
+ */
+internal fun hasRequiredGoldenWindowObservations(
+    hourly: HourlyData?,
+    index: Int,
+    units: com.example.data.remote.WeatherUnits? = null
+): Boolean {
+    if (hourly == null || index !in hourly.time.indices) return false
+    fun finiteNonNegative(value: Double?): Boolean =
+        value != null && value.isFinite() && value >= 0.0
+    val tempUnit = units?.temperature2m
+    val temperatureOk = hourly.temperature2m?.getOrNull(index)?.let { temp ->
+        if (!temp.isFinite()) return@let false
+        if (tempUnit?.contains("F", ignoreCase = true) == true) {
+            temp in -130.0..140.0
+        } else {
+            temp in -90.0..60.0
+        }
+    } == true
+    val windOk = finiteNonNegative(hourly.windSpeed10m?.getOrNull(index))
+    val weatherOk = hourly.weatherCode?.getOrNull(index)?.let { it in 0..99 } == true
+    val precipitationOk = finiteNonNegative(hourly.precipitation?.getOrNull(index))
+    val snowfallOk = finiteNonNegative(hourly.snowfall?.getOrNull(index))
+    val probabilityOk = hourly.precipitationProbability?.getOrNull(index)?.let { it in 0..100 } == true
+    val visibilityOk = finiteNonNegative(hourly.visibility?.getOrNull(index))
+    val cloudOk = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCover?.getOrNull(index)) != null
+    return temperatureOk && windOk && weatherOk && precipitationOk && snowfallOk &&
+        probabilityOk && (visibilityOk || cloudOk)
+}
+
+/** True when at least one hour in the range has complete observations for evaluation. */
+internal fun hasUsableGoldenWindowData(
+    hourly: HourlyData?,
+    startIdx: Int,
+    endIdx: Int,
+    units: com.example.data.remote.WeatherUnits? = null
+): Boolean {
+    if (hourly == null) return false
+    val start = startIdx.coerceIn(0, hourly.time.size)
+    val end = endIdx.coerceIn(start, hourly.time.size)
+    if (start >= end) return false
+    return (start until end).any { hasRequiredGoldenWindowObservations(hourly, it, units) }
+}
+
+/**
+ * Free accounts only expose 3-day golden windows; premium keeps 7/16-day
+ * selections. Invalid/stale values fall back to the always-allowed 3 days.
+ */
+internal fun resolveEffectiveGoldenWindowDays(
+    selectedDaysCount: Int,
+    isPremium: Boolean
+): Int {
+    if (selectedDaysCount == 3) return 3
+    if (isPremium && (selectedDaysCount == 7 || selectedDaysCount == 16)) {
+        return selectedDaysCount
+    }
+    return 3
+}
+
+/**
+ * Index-based day range used only when hourly timestamps cannot be matched to a
+ * forecast date. When `currentHourIdx` is unknown (-1), day zero starts at 0
+ * instead of shifting the range into the previous day.
+ */
+internal fun resolveFallbackGoldenDayRange(currentHourIdx: Int, dayIndex: Int): Pair<Int, Int> {
+    val safeDayIndex = dayIndex.coerceAtLeast(0)
+    val baseDayStart = if (currentHourIdx >= 0) (currentHourIdx / 24) * 24 else 0
+    val dayStart = baseDayStart + 24 * safeDayIndex
+    val start = if (safeDayIndex == 0 && currentHourIdx >= 0) {
+        maxOf(dayStart, currentHourIdx)
+    } else {
+        dayStart
+    }
+    return Pair(start, dayStart + 24)
+}
+
 fun findGoldenWindows(
     hourly: HourlyData?,
     altitude: Int,
@@ -1476,10 +1555,10 @@ fun findGoldenWindows(
     endIdxParam: Int = 24,
     units: com.example.data.remote.WeatherUnits? = null
 ): List<GoldenWindow> {
-    if (hourly == null) return emptyList()
+    if (hourly == null || hourly.time.isEmpty()) return emptyList()
 
-    val startIdx = startIdxParam.coerceAtLeast(0)
-    val endIdx = endIdxParam.coerceAtMost(hourly.time.size)
+    val startIdx = startIdxParam.coerceIn(0, hourly.time.size)
+    val endIdx = endIdxParam.coerceIn(startIdx, hourly.time.size)
 
     val sourceElev = mountain.altitude.toDouble()
     val targetElev = altitude.toDouble()
@@ -1495,50 +1574,58 @@ fun findGoldenWindows(
     var currentWindow: GoldenWindow? = null
 
     for (i in startIdx until endIdx) {
-        val rawTemp = MountaineeringHelper.normalizeTemperature(hourly.temperature2m.getOrNull(i), tempUnit)
-        val adjTemp = rawTemp + lapseOffset
-        val rawWind10 = MountaineeringHelper.normalizeWindSpeed(hourly.windSpeed10m?.getOrNull(i), windUnit)
-        val rawWind80 = hourly.windSpeed80m?.getOrNull(i)?.let {
-            MountaineeringHelper.normalizeWindSpeed(it, wind80Unit)
+        val rawTemp = hourly.temperature2m?.getOrNull(i)
+            ?.takeIf { it.isFinite() }
+            ?.let { MountaineeringHelper.normalizeTemperature(it, tempUnit) }
+        val adjTemp = rawTemp?.plus(lapseOffset)
+        val rawWind10 = hourly.windSpeed10m?.getOrNull(i)
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?.let { MountaineeringHelper.normalizeWindSpeed(it, windUnit) }
+        val rawWind80 = hourly.windSpeed80m?.getOrNull(i)
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?.let { MountaineeringHelper.normalizeWindSpeed(it, wind80Unit) }
+        val adjWind10 = rawWind10?.let {
+            MountaineeringHelper.adjustWindForAltitudeLayer(it, sourceElev, targetElev, 10.0)
         }
-        val adjWind10 = MountaineeringHelper.adjustWindForAltitudeLayer(rawWind10, sourceElev, targetElev, 10.0)
         val adjWind = if (rawWind80 != null) {
             MountaineeringHelper.adjustWindForAltitudeLayer(rawWind80, sourceElev, targetElev, 80.0)
         } else {
-            MountaineeringHelper.adjustWindWithAltitude(adjWind10, 10.0, 80.0)
+            adjWind10?.let { MountaineeringHelper.adjustWindWithAltitude(it, 10.0, 80.0) }
         }
-        val humidity = hourly.relativeHumidity2m?.getOrNull(i)
+        val humidity = hourly.relativeHumidity2m?.getOrNull(i)?.takeIf { it.isFinite() }
         val isNight = hourly.isDay?.getOrNull(i) == 0
-        val apparent = MountaineeringHelper.calculateApparentTemperature(
-            temp = adjTemp,
-            windSpeed = adjWind10,
-            humidity = humidity ?: 60.0,
-            isNight = isNight
-        )
-        val precipitation = MountaineeringHelper.normalizePrecipitation(
-            hourly.precipitation?.getOrNull(i),
-            precipUnit
-        )
+        val apparent = if (adjTemp != null && adjWind10 != null) {
+            MountaineeringHelper.calculateApparentTemperature(
+                temp = adjTemp,
+                windSpeed = adjWind10,
+                humidity = MountaineeringHelper.sanitizeHumidity(humidity),
+                isNight = isNight
+            )
+        } else null
+        val precipitation = hourly.precipitation?.getOrNull(i)
+            ?.takeIf { it.isFinite() }
+            ?.let { MountaineeringHelper.normalizePrecipitation(it, precipUnit) }
         val visibility = MountaineeringHelper.resolveVisibilityMeters(hourly.visibility?.getOrNull(i))
 
-        val cape = MountaineeringHelper.sanitizeCape(hourly.cape?.getOrNull(i))
-        val cloudCover = hourly.cloudCover?.getOrNull(i)
-            ?.takeIf { it.isFinite() && it >= 0.0 }?.coerceIn(0.0, 100.0) ?: 0.0
+        val cape = MountaineeringHelper.sanitizeCapeOrNull(hourly.cape?.getOrNull(i))
+        val cloudCover = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCover?.getOrNull(i))
         val freezingLevel = hourly.freezingLevelHeight?.getOrNull(i)
-            ?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
-        val rawWeatherCode = hourly.weatherCode.getOrNull(i) ?: 0
-        val weatherCode = MountaineeringHelper.adjustWeatherCodeForPhase(rawWeatherCode, adjTemp, humidity)
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+        val rawWeatherCode = hourly.weatherCode?.getOrNull(i)
+        val weatherCode = if (rawWeatherCode != null && adjTemp != null) {
+            MountaineeringHelper.adjustWeatherCodeForPhase(rawWeatherCode, adjTemp, humidity)
+        } else rawWeatherCode
 
         // تصحیح ارتفاع تندباد نیز مانند سرعت باد — تا هر دو کمیت در تراز صعود
         // مقایسه شوند؛ در غیر این صورت در ترازهای پایینتر، باد relaxed میشد ولی
         // تندباد در سطح قله باقی میماند (ناسازگاری فیزیکی)
-        val explicitGust = hourly.windGusts10m?.getOrNull(i)?.let {
-            MountaineeringHelper.normalizeWindSpeed(it, gustUnit)
-        }
+        val explicitGust = hourly.windGusts10m?.getOrNull(i)
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+            ?.let { MountaineeringHelper.normalizeWindSpeed(it, gustUnit) }
         val adjWindGusts = if (explicitGust != null) {
             MountaineeringHelper.adjustWindForAltitudeLayer(explicitGust, sourceElev, targetElev, 10.0)
         } else {
-            adjWind10 * MountaineeringHelper.calculateDynamicGustFactor(cape)
+            (adjWind10 ?: adjWind)?.times(MountaineeringHelper.calculateDynamicGustFactor(cape))
         }
 
         val lightningRisk = MountaineeringHelper.calculateLightningRisk(
@@ -1551,9 +1638,11 @@ fun findGoldenWindows(
             lightningPotential = null
         )
 
-        val precipProb = hourly.precipitationProbability?.getOrNull(i) ?: 0
+        val precipProb = hourly.precipitationProbability?.getOrNull(i)?.takeIf { it in 0..100 }
         val windGusts = adjWindGusts
-        val snowfall = MountaineeringHelper.normalizeSnowfallCm(hourly.snowfall?.getOrNull(i), snowUnit)
+        val snowfall = hourly.snowfall?.getOrNull(i)
+            ?.takeIf { it.isFinite() }
+            ?.let { MountaineeringHelper.normalizeSnowfallCm(it, snowUnit) }
 
         // Dynamic safety thresholds strictly adjusted by summit/target altitude
         val maxWindLimit = if (altitude >= 3800) 28.0 else if (altitude >= 2800) 35.0 else 40.0
@@ -1562,28 +1651,31 @@ fun findGoldenWindows(
         val minWindChillLimit = if (altitude >= 3800) -25.0 else if (altitude >= 2800) -20.0 else -15.0
 
         // Zero-tolerance policy for lightning hazard in Golden Window
-        val isLightningSafe = lightningRisk <= 5 && cape < 300.0
+        // Unknown CAPE is not fabricated as 0; it simply adds no instability
+        // evidence, while calculateLightningRisk still inspects weather/cloud.
+        val isLightningSafe = lightningRisk <= 5 && (cape == null || cape < 300.0)
 
         // دید افقی: مدلهای غیر HRRR/ICON-D2 گاهی visibility را null برمیگردانند
         // (اسکیل §31: دادهی غایب ≠ دادهی خطرناک). اگر cloud_cover موجود است، از آن
         // بهعنوان شاخص جانبی استفاده میکنیم؛ فقط ابرهای پایینِ متراکم ناپسند تلقی میشوند.
         // اگر visibility موجود است، آستانهی سخت اعمال میشود.
-        val isVisSafe = if (visibility != null) {
-            visibility >= minVisLimit
-        } else {
-            cloudCover < 70.0
+        val isVisSafe = when {
+            visibility != null -> visibility >= minVisLimit
+            cloudCover != null -> cloudCover < 70.0
+            else -> false
         }
 
         // Professional criteria for Golden Window (ideal summit push) - Worst-case scan per hour
-        val isSafe = isLightningSafe &&
-                adjWind <= maxWindLimit &&
-                windGusts <= maxGustLimit &&
+        val isSafe = hasRequiredGoldenWindowObservations(hourly, i, units) &&
+                isLightningSafe &&
+                adjWind != null && adjWind <= maxWindLimit &&
+                windGusts != null && windGusts <= maxGustLimit &&
                 isVisSafe &&
-                apparent >= minWindChillLimit &&
-                precipitation <= 0.05 &&   // Dry
-                snowfall <= 0.05 &&        // No active snowfall
-                precipProb <= 15 &&        // Low probability of precip
-                (weatherCode in 0..3)      // Clear or cloudy only, no fog/rain/snow
+                apparent != null && apparent >= minWindChillLimit &&
+                precipitation != null && precipitation <= 0.05 &&   // Dry
+                snowfall != null && snowfall <= 0.05 &&        // No active snowfall
+                precipProb != null && precipProb <= 15 &&        // Low probability of precip
+                weatherCode != null && weatherCode in 0..3      // Clear or cloudy only, no fog/rain/snow
 
         val timeString = hourly.time.getOrNull(i) ?: ""
         val hourText = try {
@@ -1681,7 +1773,7 @@ fun getActiveHoursForDate(
 @Composable
 fun DayTimelineBar(
     windows: List<GoldenWindow>,
-    statusLevel: RiskLevel,
+    statusLevel: RiskLevel?,
     currentHour: Float = -1f,
     targetDate: String = "",
     modifier: Modifier = Modifier
@@ -1785,13 +1877,14 @@ fun DayGoldenSummary(
     isBestDay: Boolean = false,
     currentHour: Float = -1f,
     dateSubtext: String? = null,
-    dateStr: String = ""
+    dateStr: String = "",
+    hasUsableData: Boolean = true
 ) {
     var isExpanded by remember { mutableStateOf(false) }
     val totalSafeHours = windows.sumOf { it.durationHours }
     val isDark = MaterialTheme.colorScheme.background.isDark
     
-    val summaryLevel = RiskPolicy.goldenWindow(totalSafeHours)
+    val summaryLevel = if (hasUsableData) RiskPolicy.goldenWindow(totalSafeHours) else null
     val statusColor = RiskPalette.tint(summaryLevel, isDark)
 
     val animatedBgColor by androidx.compose.animation.animateColorAsState(
@@ -1931,10 +2024,10 @@ fun DayGoldenSummary(
                             .background(statusColor)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    val safeHoursText = if (totalSafeHours > 0) {
-                        "\u200E${PersianDateHelper.formatToPersianDigits(totalSafeHours)} ساعت"
-                    } else {
-                        "غیر ایمن"
+                    val safeHoursText = when {
+                        !hasUsableData -> "داده ناکافی"
+                        totalSafeHours > 0 -> "\u200E${PersianDateHelper.formatToPersianDigits(totalSafeHours)} ساعت"
+                        else -> "غیر ایمن"
                     }
                     Text(
                         text = safeHoursText,
@@ -1986,12 +2079,21 @@ fun DayGoldenSummary(
                 Spacer(modifier = Modifier.height(6.dp))
                 
                 if (windows.isEmpty()) {
-                    Text(
-                        text = "⚠️ هیچ بازه ایمنی در این روز یافت نشد. شرایط جوی قله شامل سرعت باد، صاعقه یا دید افقی در وضعیت بحرانی قرار دارد. صعود به هیچ عنوان توصیه نمی‌شود.",
-                        fontSize = 9.sp,
-                        lineHeight = 14.sp,
-                        color = RiskPalette.tint(RiskLevel.DANGER, isDark)
-                    )
+                    if (hasUsableData) {
+                        Text(
+                            text = "⚠️ هیچ بازه ایمنی در این روز یافت نشد. شرایط جوی قله شامل سرعت باد، صاعقه یا دید افقی در وضعیت بحرانی قرار دارد. صعود به هیچ عنوان توصیه نمی‌شود.",
+                            fontSize = 9.sp,
+                            lineHeight = 14.sp,
+                            color = RiskPalette.tint(RiskLevel.DANGER, isDark)
+                        )
+                    } else {
+                        Text(
+                            text = "دادهٔ ساعتی کافی برای این روز در دسترس نیست؛ وضعیت این روز نامشخص است و نه ایمن و نه پرخطر ارزیابی می‌شود.",
+                            fontSize = 9.sp,
+                            lineHeight = 14.sp,
+                            color = RiskPalette.tint(null, isDark)
+                        )
+                    }
                 } else {
                     windows.forEach { window ->
                         val startDay = window.startRawTime.substringBefore("T")
@@ -2009,7 +2111,7 @@ fun DayGoldenSummary(
                     
                     Spacer(modifier = Modifier.height(6.dp))
                     
-                    val tipText = when (summaryLevel) {
+                    val tipText = when (summaryLevel ?: RiskLevel.DANGER) {
                         RiskLevel.SAFE -> "🟢 شرایط فوق‌العاده پایدار: پنجره طولانی‌مدت برای برنامه‌ریزی صعودهای سنگین و هم‌هوایی بدون عجله بسیار مناسب است."
                         RiskLevel.CAUTION -> "🟡 پنجره صعود محدود: شرایط جوی فقط برای چند ساعت پایدار است. پیشنهاد می‌شود به صعود سبکبار (Fast & Light) و کوتاه بسنده کنید."
                         RiskLevel.DANGER -> "🔴 شرایط بسیار حساس: بازه زمانی صعود به شدت کوتاه است. فقط برای جابه‌جایی‌های جزئی بین کمپ‌ها یا کوهپیمایی ارتفاع پایین مناسب است."
@@ -4422,7 +4524,7 @@ private fun buildHourlyAlerts(
         // a central-only danger can never be shown as a low percentage.
         val maxRiskIndex = maxOf(engineMaxRiskIndex, RiskAggregation.floorScore(blockWorstLevel))
         val maxLightning = block.maxOfOrNull { it.report.lightningRisk } ?: 0
-        val maxCape = block.maxOfOrNull { it.report.capeJKg } ?: 0.0
+        val maxCape = block.mapNotNull { it.report.capeJKg }.maxOrNull()
         val maxWindRisk = block.maxOfOrNull { it.report.windRisk } ?: 0
         val maxWindSp = block.maxOfOrNull { it.report.windSpeedKmH } ?: 0.0
         val maxWhiteout = block.maxOfOrNull { it.report.whiteoutRisk } ?: 0
@@ -4448,12 +4550,17 @@ private fun buildHourlyAlerts(
         }
         if (hasThunderEvidence || maxLightning >= 40) {
             hasThunderHazard = true
-            val capeVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", maxCape))
+            val capeText = maxCape?.let {
+                val capeVal = PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.0f", it)
+                )
+                "ناپایداری $capeVal ژول/کیلوگرم"
+            } ?: "ناپایداری نامشخص"
             hazardItems.add(
                 HazardDetailItem(
                     icon = WeatherMetricIcons.Thunderstorm,
                     name = "صاعقه و رعدوبرق",
-                    metricText = "ناپایداری $capeVal ژول/کیلوگرم",
+                    metricText = capeText,
                     riskVal = maxLightning
                 )
             )
@@ -12002,6 +12109,9 @@ fun GoldenWindowSection(
 ) {
     val isDark = MaterialTheme.colorScheme.background.isDark
     val isPremium by viewModel.isPremium.collectAsStateWithLifecycle()
+    val effectiveDaysCount = remember(selectedDaysCount, isPremium) {
+        resolveEffectiveGoldenWindowDays(selectedDaysCount, isPremium)
+    }
 
     val peakOffsetHours = remember(mountain, apiUtcOffsetSeconds) {
         // زنجیرهی آفست استاندارد — متادیتای DST-aware پاسخ Open-Meteo اولویت دارد
@@ -12075,10 +12185,11 @@ fun GoldenWindowSection(
         val dayLabel: String,
         val dateSubtext: String,
         val windows: List<GoldenWindow>,
-        val dateStr: String
+        val dateStr: String,
+        val hasUsableData: Boolean
     )
 
-    val dailyGoldenItems = remember(hourly, daily, altitude, mountain, currentHourIdx, selectedDaysCount, todayDateStr, peakOffsetHours, statsTick, units) {
+    val dailyGoldenItems = remember(hourly, daily, altitude, mountain, currentHourIdx, effectiveDaysCount, todayDateStr, peakOffsetHours, statsTick, units) {
         if (daily == null || hourly == null) emptyList() else {
             val offsetMillis = (peakOffsetHours * 3600 * 1000).toLong()
             val localTimeMillis = System.currentTimeMillis() + offsetMillis
@@ -12097,7 +12208,7 @@ fun GoldenWindowSection(
                     validIndices.add(i)
                 }
             }
-            val count = validIndices.size.coerceAtMost(selectedDaysCount)
+            val count = validIndices.size.coerceAtMost(effectiveDaysCount)
             val filteredIndices = validIndices.subList(0, count)
             filteredIndices.mapIndexed { idxInList, i ->
                 val dateStr = daily.time.getOrNull(i) ?: ""
@@ -12130,21 +12241,19 @@ fun GoldenWindowSection(
                     Pair(startIdx, endIdx)
                 } else {
                     // Fallback to index-based logic if index not found
-                    val offset = if (idxInList == 0) 0 else {
-                        if (currentHourIdx >= 0) 24 * idxInList - (currentHourIdx % 24) else 24 * idxInList
-                    }
-                    val duration = if (idxInList == 0 && currentHourIdx >= 0) 24 - (currentHourIdx % 24) else 24
-                    Pair(maxOf(0, currentHourIdx + offset), currentHourIdx + offset + duration)
+                    resolveFallbackGoldenDayRange(currentHourIdx, idxInList)
                 }
 
                 val windows = findGoldenWindows(hourly, altitude, mountain, startIdxParam = startI, endIdxParam = endI, units = units)
+                val hasUsableData = hasUsableGoldenWindowData(hourly, startI, endI, units)
 
                 DailyGoldenWindowItem(
                     index = idxInList,
                     dayLabel = label,
                     dateSubtext = shamsi,
                     windows = windows,
-                    dateStr = dateStr
+                    dateStr = dateStr,
+                    hasUsableData = hasUsableData
                 )
             }
         }
@@ -12230,7 +12339,7 @@ fun GoldenWindowSection(
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
-                            val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(selectedDaysCount)
+                            val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(effectiveDaysCount)
                             Text(
                                 text = "پنجره طلایی صعود ایمن ($daysCountPersian روز آینده)",
                                 fontSize = 13.5.sp,
@@ -12259,7 +12368,7 @@ fun GoldenWindowSection(
                     ) {
                         listOf(3, 7, 16).forEach { days ->
                             val isLocked = !isPremium && days > 3
-                            val isSelected = selectedDaysCount == days && !isLocked
+                            val isSelected = effectiveDaysCount == days && !isLocked
                             val label = when (days) {
                                 3 -> "۳ روزه"
                                 7 -> if (isLocked) "۷ روزه 🔒" else "۷ روزه"
@@ -12325,7 +12434,8 @@ fun GoldenWindowSection(
                             isBestDay = bestDayItem != null && bestDayItem.windows.isNotEmpty() && bestDayItem.index == item.index,
                             currentHour = if (isItemToday) currentHourOfDay else -1f,
                             dateSubtext = if (!isItemToday) item.dateSubtext else null,
-                            dateStr = item.dateStr
+                            dateStr = item.dateStr,
+                            hasUsableData = item.hasUsableData
                         )
 
                         if (idx < dailyGoldenItems.lastIndex) {
@@ -12338,9 +12448,7 @@ fun GoldenWindowSection(
                 }
             }
         } else {
-            val hasForecastData = !hourly?.time.isNullOrEmpty() &&
-                !daily?.time.isNullOrEmpty() &&
-                dailyGoldenItems.isNotEmpty()
+            val hasForecastData = dailyGoldenItems.any { it.hasUsableData }
             val noWindowLevel: RiskLevel? = if (hasForecastData) RiskLevel.DANGER else null
             val noWindowTone = RiskPalette.tone(noWindowLevel, isDark)
             val noWindowTitle = if (hasForecastData) {
@@ -12349,7 +12457,7 @@ fun GoldenWindowSection(
                 "دادهٔ پنجره طلایی در دسترس نیست"
             }
             val noWindowSubtitle = if (hasForecastData) {
-                val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(selectedDaysCount)
+                val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(effectiveDaysCount)
                 "هیچ پنجرهٔ ایمنی در $daysCountPersian روز آینده پیش‌بینی نمی‌شود."
             } else {
                 "دادهٔ پیش‌بینی ساعتی و روزانه برای تحلیل پنجره صعود ایمن کافی نیست."
@@ -12419,7 +12527,7 @@ fun GoldenWindowSection(
                     ) {
                         listOf(3, 7, 16).forEach { days ->
                             val isLocked = !isPremium && days > 3
-                            val isSelected = selectedDaysCount == days && !isLocked
+                            val isSelected = effectiveDaysCount == days && !isLocked
                             val label = when (days) {
                                 3 -> "۳ روزه"
                                 7 -> if (isLocked) "۷ روزه 🔒" else "۷ روزه"

@@ -295,8 +295,36 @@ class SafetyCoreRegressionTest {
         )
         assertFalse(report.isNight)
         assertNull(report.uvIndexValue)
+        assertNull(report.capeJKg)
         assertTrue(report.riskAssessmentBasics.any { it.contains("فرابنفش") && it.contains("نامشخص") })
         assertFalse(report.riskAssessmentBasics.any { it.contains("شاخص تابش") })
+    }
+
+    @Test
+    fun missingCapeStaysNullInsteadOfFabricatingZero() {
+        val current = CurrentWeather(
+            time = "2026-08-15T12:00",
+            temperature2m = 5.0,
+            relativeHumidity2m = 60.0,
+            windSpeed10m = 10.0,
+            windSpeed80m = 15.0,
+            windGusts10m = 20.0,
+            surfacePressure = 700.0,
+            visibility = 20000.0,
+            cloudCover = 20.0,
+            weatherCode = 1,
+            isDay = 1
+        )
+        val report = MountaineeringHelper.evaluateSafety(
+            current = current,
+            hourly = HourlyData(
+                time = listOf("2026-08-15T12:00"),
+                cape = listOf<Double?>(null)
+            ),
+            altitudeOverride = 3000,
+            hourIndexOverride = 0
+        )
+        assertNull(report.capeJKg)
     }
 
     @Test

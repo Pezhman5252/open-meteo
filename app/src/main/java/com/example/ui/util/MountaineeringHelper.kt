@@ -42,7 +42,8 @@ data class SafetyReport(
     /** Resolved horizontal visibility in meters; negative values mean unknown. */
     val visibilityMeters: Double = -1.0,
     val windChillC: Double = 0.0,
-    val capeJKg: Double = 0.0,
+    /** Current-hour CAPE; `null` means the observation is missing/corrupt. */
+    val capeJKg: Double? = null,
     val minutelyLightningTrend: String = "بدون تغییر",
     val minutelyPrecipitationIntensity: String = "بدون بارش",
     val immediateRiskLevel: String = "نامشخص",
@@ -2624,7 +2625,7 @@ object MountaineeringHelper {
             isNight = isNightCurrent,
             visibilityMeters = resolvedVisibility ?: -1.0,
             windChillC = windChillVal,
-            capeJKg = currentHourCape ?: 0.0,
+            capeJKg = currentHourCape,
             minutelyLightningTrend = minutelyRisk.lightningTrend,
             minutelyPrecipitationIntensity = minutelyRisk.precipitationIntensity,
             immediateRiskLevel = minutelyRisk.immediateRiskLevel,
