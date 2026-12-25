@@ -5,6 +5,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 
 object WeatherCodeHelper {
 
+    /** Explicit unknown-condition sentinel used when a code is missing/corrupt. */
+    const val UNKNOWN_CODE = -1
+
+    /** Returns the valid WMO code or [UNKNOWN_CODE] for missing/out-of-range data. */
+    fun normalizeWeatherCode(code: Int?): Int = code?.takeIf { it in 0..99 } ?: UNKNOWN_CODE
+
     // WMO codes that represent snow or freezing/ice precipitation.
     private val snowOrIceCodes = setOf(56, 57, 66, 67, 71, 73, 75, 77, 85, 86)
 
@@ -17,6 +23,12 @@ object WeatherCodeHelper {
         val code = weatherCode ?: return false
         if (code in snowOrIceCodes) return true
         return temperatureC != null && temperatureC <= 0.0 && code in rainCodes
+    }
+
+    /** True when the WMO code itself describes a precipitation phenomenon. */
+    fun isPrecipitationCode(weatherCode: Int?): Boolean {
+        val code = weatherCode ?: return false
+        return code in snowOrIceCodes || code in rainCodes || code == 95 || code == 96 || code == 99
     }
 
     /**

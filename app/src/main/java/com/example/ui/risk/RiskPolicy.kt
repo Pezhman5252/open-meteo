@@ -517,6 +517,129 @@ object RiskPolicy {
         else -> RiskLevel.DANGER
     }
 
+    // ---------- Unknown-aware (nullable) contracts ----------
+    // The non-null methods below keep their historical threshold contracts.
+    // These variants let callers distinguish "unknown/corrupt" from SAFE when
+    // an observation is absent, non-finite, negative or out of physical range.
+
+    private fun validWindKmh(value: Double?): Double? =
+        value?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+
+    private fun validTemperatureC(value: Double?): Double? =
+        value?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+
+    private fun validProbabilityPct(value: Int?): Int? =
+        value?.takeIf { it in 0..100 }
+
+    private fun validHumidityPct(value: Double?): Double? =
+        value?.takeIf { it.isFinite() && it >= 0.0 && it <= 100.0 }
+
+    private fun worstOfNullable(vararg levels: RiskLevel?): RiskLevel? =
+        levels.filterNotNull().maxByOrNull { it.severity }
+
+    /** Nullable wind-speed risk: missing/non-finite/negative speed is unknown. */
+    fun windSpeedOrNull(speedKmh: Double?, altitudeM: Int): RiskLevel? =
+        validWindKmh(speedKmh)?.let { windSpeed(it, altitudeM) }
+
+    /** Nullable gust risk: missing/non-finite/negative gust is unknown. */
+    fun windGustOrNull(gustsKmh: Double?, altitudeM: Int): RiskLevel? =
+        validWindKmh(gustsKmh)?.let { windGust(it, altitudeM) }
+
+    /** Combined nullable wind risk from whichever components are available. */
+    fun windOrNull(speedKmh: Double?, gustsKmh: Double?, altitudeM: Int): RiskLevel? =
+        worstOfNullable(
+            windSpeedOrNull(speedKmh, altitudeM),
+            windGustOrNull(gustsKmh, altitudeM)
+        )
+
+    fun coldAirOrNull(airC: Double?): RiskLevel? =
+        validTemperatureC(airC)?.let(::coldAir)
+
+    fun coldApparentOrNull(apparentC: Double?): RiskLevel? =
+        validTemperatureC(apparentC)?.let(::coldApparent)
+
+    fun coldOrNull(airC: Double?, apparentC: Double?): RiskLevel? =
+        worstOfNullable(coldAirOrNull(airC), coldApparentOrNull(apparentC))
+
+    fun heatAirOrNull(airC: Double?): RiskLevel? =
+        validTemperatureC(airC)?.let(::heatAir)
+
+    fun heatApparentOrNull(apparentC: Double?): RiskLevel? =
+        validTemperatureC(apparentC)?.let(::heatApparent)
+
+    fun heatOrNull(airC: Double?, apparentC: Double?): RiskLevel? =
+        worstOfNullable(heatAirOrNull(airC), heatApparentOrNull(apparentC))
+
+    fun apparentOrNull(apparentC: Double?): RiskLevel? =
+        validTemperatureC(apparentC)?.let(::apparent)
+
+    fun temperatureOrNull(airC: Double?, apparentC: Double?): RiskLevel? =
+        worstOfNullable(coldOrNull(airC, apparentC), heatOrNull(airC, apparentC))
+
+    fun oxygenOrNull(percent: Double?): RiskLevel? =
+        percent?.takeIf { it.isFinite() && it >= 0.0 && it <= 120.0 }?.let(::oxygen)
+
+    /**
+     * Strict precipitation risk: invalid/corrupt probability, amount or
+     * humidity returns `null`; low values cannot certify SAFE unless both the
+     * probability and amount observations are present.
+     */
+    fun precipitationOrNull(
+        probabilityPct: Int?,
+        amountMm: Double?,
+        isFreezingRain: Boolean = false,
+        period: Period = Period.HOURLY,
+        humidityPct: Double? = null
+    ): RiskLevel? {
+        if (isFreezingRain) return RiskLevel.DANGER
+        val probability = validProbabilityPct(probabilityPct)
+        if (probabilityPct != null && probability == null) return null
+        val amount = amountMm?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+        if (amountMm != null && amount == null) return null
+        val humidity = validHumidityPct(humidityPct)
+        if (humidityPct != null && humidity == null) return null
+
+        val dangerMm = if (period == Period.DAILY) PRECIP_DAILY_DANGER_MM else PRECIP_HOURLY_DANGER_MM
+        val cautionMm = if (period == Period.DAILY) PRECIP_DAILY_CAUTION_MM else PRECIP_HOURLY_CAUTION_MM
+
+        return when {
+            humidity != null && humidity > SATURATED_HUMIDITY_PCT &&
+                amount != null && amount > SATURATED_PRECIP_MM -> RiskLevel.DANGER
+            probability != null && probability >= PROB_DANGER_PCT -> RiskLevel.DANGER
+            amount != null && amount >= dangerMm -> RiskLevel.DANGER
+            probability != null && probability >= PROB_CAUTION_PCT -> RiskLevel.CAUTION
+            amount != null && amount >= cautionMm -> RiskLevel.CAUTION
+            probability == null || amount == null -> null
+            else -> RiskLevel.SAFE
+        }
+    }
+
+    /**
+     * Precipitation-probability-only risk used where only a probability slot is
+     * available; missing/out-of-range values stay unknown instead of clamping.
+     */
+    fun precipitationProbabilityOrNull(probabilityPct: Int?): RiskLevel? =
+        validProbabilityPct(probabilityPct)?.let { precipitation(it, 0.0) }
+
+    fun snowfallOrNull(amountCm: Double?, period: Period = Period.HOURLY): RiskLevel? =
+        amountCm?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }?.let { snowfall(it, period) }
+
+    fun dewPointSpreadOrNull(spreadC: Double?, airC: Double?): RiskLevel? {
+        val spread = spreadC?.takeIf { it.isFinite() && it >= -20.0 && it <= 150.0 } ?: return null
+        val air = validTemperatureC(airC) ?: return null
+        return dewPointSpread(spread, air)
+    }
+
+    fun capeOrNull(capeJKg: Double?): RiskLevel? =
+        capeJKg?.takeIf { it.isFinite() && it >= 0.0 && it <= 8000.0 }?.let(::cape)
+
+    /** WMO codes 0..99 are known; `-1`/other values mean unknown. */
+    fun thunderOrNull(weatherCode: Int?): RiskLevel? =
+        weatherCode?.takeIf { it in 0..99 }?.let(::thunder)
+
+    fun lightningPotentialOrNull(lightningPotentialJKg: Double?): RiskLevel? =
+        lightningPotentialJKg?.takeIf { it.isFinite() && it >= 0.0 }?.let(::lightningPotential)
+
     /** Most severe of two levels; used to stay independent of aggregation package. */
     private fun mostSevere(a: RiskLevel, b: RiskLevel): RiskLevel =
         if (a.severity >= b.severity) a else b

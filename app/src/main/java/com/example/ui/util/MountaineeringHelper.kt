@@ -224,7 +224,9 @@ object MountaineeringHelper {
      */
     fun normalizeWindSpeedOrNull(speed: Double?, unit: String? = "km/h"): Double? {
         if (speed == null || !speed.isFinite() || speed < 0.0) return null
-        return sanitizeWindSpeed(convertWindToKmh(speed, unit), 0.0)
+        val converted = convertWindToKmh(speed, unit)
+        if (!converted.isFinite() || converted < 0.0 || converted > 350.0) return null
+        return converted
     }
 
     private fun convertWindToKmh(speed: Double, unit: String?): Double = when {
@@ -823,23 +825,32 @@ object MountaineeringHelper {
 
         // Normalize source values to metric before applying any physical formula,
         // so imperial responses never have a Celsius lapse added to Fahrenheit.
-        val baseTempC = normalizeTemperature(cur.temperature2m, tempUnit)
-        val baseWind10Kmh = normalizeWindSpeed(cur.windSpeed10m, windUnit)
-        val baseWind80Kmh = cur.windSpeed80m?.let { normalizeWindSpeed(it, wind80Unit) }
-        val baseGustKmh = cur.windGusts10m?.let { normalizeWindSpeed(it, gustUnit) }
-            ?: ((if (baseWind10Kmh > 0.0) baseWind10Kmh else adjustWindWithAltitude(baseWind80Kmh ?: 0.0, 80.0, 10.0)) *
-                calculateDynamicGustFactor(cur.cape))
+        // Strict normalizers preserve missing/corrupt observations as null so
+        // downstream formulas never fabricate a calm/0°C reading.
+        val baseTempC = normalizeTemperatureOrNull(cur.temperature2m, tempUnit)
+        val baseWind10Kmh = normalizeWindSpeedOrNull(cur.windSpeed10m, windUnit)
+        val baseWind80Kmh = cur.windSpeed80m?.let { normalizeWindSpeedOrNull(it, wind80Unit) }
+        val gustReference10Kmh = baseWind10Kmh
+            ?: baseWind80Kmh?.let { adjustWindWithAltitude(it, 80.0, 10.0) }
+        val baseGustKmh = when {
+            // An explicit gust observation that is corrupt stays unknown; never
+            // replace it with a wind-derived gust.
+            cur.windGusts10m != null -> normalizeWindSpeedOrNull(cur.windGusts10m, gustUnit)
+            else -> gustReference10Kmh?.times(calculateDynamicGustFactor(cur.cape))
+        }
 
         val diff = mountainAltitude - targetAltitude
-        val tempAtStepC = baseTempC + (diff * 0.0065)
+        val tempAtStepC = baseTempC?.plus(diff * 0.0065)?.takeIf { it.isFinite() }
 
         // قانون توان باد با ارتفاع نسبی از سطح محلی (نه ارتفاع مطلق MSL) و مهار تجربی ۰.۶ تا ۱.۸
-        val adjWind10mKmhAtStep = adjustWindForAltitudeLayer(
-            referenceWind = baseWind10Kmh,
-            fromAltitudeM = mountainAltitude.toDouble(),
-            toAltitudeM = targetAltitude.toDouble(),
-            referenceHeightM = 10.0
-        )
+        val adjWind10mKmhAtStep = baseWind10Kmh?.let { wind ->
+            adjustWindForAltitudeLayer(
+                referenceWind = wind,
+                fromAltitudeM = mountainAltitude.toDouble(),
+                toAltitudeM = targetAltitude.toDouble(),
+                referenceHeightM = 10.0
+            )
+        }
         val estWind80mKmhAtStep = when {
             baseWind80Kmh != null -> adjustWindForAltitudeLayer(
                 referenceWind = baseWind80Kmh,
@@ -847,10 +858,12 @@ object MountaineeringHelper {
                 toAltitudeM = targetAltitude.toDouble(),
                 referenceHeightM = 80.0
             )
-            // اگر باد ۸۰ متری ارسال نشده باشد، باد ۱۰ متری با نیمرخ عمودی توانی
-            // به تراز ۸۰ متر بالای سطح مدل تبدیل می‌شود (نه استفاده از باد ۱۰متری با مرجع ۸۰متری).
-            baseWind10Kmh > 0.0 -> adjustWindWithAltitude(adjWind10mKmhAtStep, 10.0, 80.0)
-            else -> 0.0
+            adjWind10mKmhAtStep != null && adjWind10mKmhAtStep > 0.0 ->
+                // اگر باد ۸۰ متری ارسال نشده باشد، باد ۱۰ متری با نیمرخ عمودی توانی
+                // به تراز ۸۰ متر بالای سطح مدل تبدیل می‌شود (نه استفاده از باد ۱۰متری با مرجع ۸۰متری).
+                adjustWindWithAltitude(adjWind10mKmhAtStep, 10.0, 80.0)
+            adjWind10mKmhAtStep != null -> 0.0
+            else -> null
         }
 
         // Corrupt/out-of-range pressure observations must not trigger the ISA/QNH
@@ -858,7 +871,7 @@ object MountaineeringHelper {
         val validSurfacePressure = validPressureHpa(cur.surfacePressure)
         val validQnh = validPressureHpa(cur.pressureMsl)
         val adjPressure: Double? = when {
-            validSurfacePressure != null -> calculateBarometricPressure(
+            validSurfacePressure != null && baseTempC != null -> calculateBarometricPressure(
                 basePressure = validSurfacePressure,
                 baseTemp = baseTempC,
                 baseAltitude = mountainAltitude.toDouble(),
@@ -866,9 +879,10 @@ object MountaineeringHelper {
                 targetTemp = tempAtStepC,
                 qnh = validQnh ?: 1013.25
             )
+            validSurfacePressure != null && targetAltitude == mountainAltitude -> validSurfacePressure
             validQnh != null -> calculateBarometricPressure(
                 basePressure = null,
-                baseTemp = baseTempC,
+                baseTemp = baseTempC ?: 15.0, // unused on the QNH-only branch
                 baseAltitude = mountainAltitude.toDouble(),
                 targetAltitude = targetAltitude.toDouble(),
                 targetTemp = tempAtStepC,
@@ -880,14 +894,16 @@ object MountaineeringHelper {
         val basePressureForHumidity = validSurfacePressure ?: validQnh?.let {
             calculateBarometricPressure(
                 basePressure = null,
-                baseTemp = baseTempC,
+                baseTemp = baseTempC ?: 15.0, // unused on the QNH-only branch
                 baseAltitude = mountainAltitude.toDouble(),
                 targetAltitude = mountainAltitude.toDouble(),
                 qnh = it
             )
         }
         val adjHumidity = baseHumidityPct?.let { baseHumidity ->
-            if (basePressureForHumidity == null || adjPressure == null) {
+            if (basePressureForHumidity == null || adjPressure == null ||
+                baseTempC == null || tempAtStepC == null
+            ) {
                 baseHumidity
             } else {
                 adjustHumidityWithAltitude(
@@ -899,19 +915,25 @@ object MountaineeringHelper {
                 )
             }
         }
-        val adjDewPointC = adjHumidity?.let { calculateDewPoint(tempAtStepC, it) }
-        val estApparentC = calculateApparentTemperature(
+        val adjDewPointC = if (tempAtStepC != null) {
+            adjHumidity?.let { calculateDewPoint(tempAtStepC, it) }
+        } else {
+            null
+        }
+        val estApparentC = calculateApparentTemperatureOrNull(
             temp = tempAtStepC,
             windSpeed = adjWind10mKmhAtStep,
-            humidity = adjHumidity ?: 50.0
+            humidityPct = adjHumidity
         )
 
-        val adjWindGustsKmh = adjustWindForAltitudeLayer(
-            referenceWind = baseGustKmh,
-            fromAltitudeM = mountainAltitude.toDouble(),
-            toAltitudeM = targetAltitude.toDouble(),
-            referenceHeightM = 10.0
-        )
+        val adjWindGustsKmh = baseGustKmh?.let { gust ->
+            adjustWindForAltitudeLayer(
+                referenceWind = gust,
+                fromAltitudeM = mountainAltitude.toDouble(),
+                toAltitudeM = targetAltitude.toDouble(),
+                referenceHeightM = 10.0
+            )
+        }
 
         // زنجیرهی آفست استاندارد: متادیتای DST-aware پاسخ Open-Meteo اولویت دارد،
         // جدول اسم/مختصات فقط fallback (به‌جای حدس هاردکد)
@@ -931,17 +953,25 @@ object MountaineeringHelper {
         // - دمای مرطوب زیر ۱- درجه → بارش جامد (برف)
         // - دمای مرطوب بالای ۰.۵+ درجه → بارش مایع (باران)
         // - بازه میانی (باران یخ‌زده/بارش مخلوط) → کد وضعیت اصلی حفظ می‌شود
-        val finalWeatherCode = adjustWeatherCodeForPhase(cur.weatherCode, tempAtStepC, adjHumidity)
+        val normalizedWeatherCode = WeatherCodeHelper.normalizeWeatherCode(cur.weatherCode)
+        val finalWeatherCode = if (tempAtStepC != null) {
+            adjustWeatherCodeForPhase(normalizedWeatherCode, tempAtStepC, adjHumidity)
+        } else {
+            normalizedWeatherCode
+        }
 
         return cur.copy(
-            temperature2m = temperatureFromC(tempAtStepC, tempUnit),
-            apparentTemperature = temperatureFromC(estApparentC, tempUnit),
+            // CurrentWeather.temperature2m/windSpeed10m are non-null primitives;
+            // NaN is the explicit unknown sentinel when the source observation
+            // is missing/corrupt (nullable fields stay null).
+            temperature2m = tempAtStepC?.let { temperatureFromC(it, tempUnit) } ?: Double.NaN,
+            apparentTemperature = estApparentC?.let { temperatureFromC(it, tempUnit) },
             relativeHumidity2m = adjHumidity,
-            windSpeed80m = windSpeedFromKmh(estWind80mKmhAtStep, wind80Unit),
-            windSpeed10m = windSpeedFromKmh(adjWind10mKmhAtStep, windUnit),
+            windSpeed80m = estWind80mKmhAtStep?.let { windSpeedFromKmh(it, wind80Unit) },
+            windSpeed10m = adjWind10mKmhAtStep?.let { windSpeedFromKmh(it, windUnit) } ?: Double.NaN,
             surfacePressure = adjPressure,
             dewPoint2m = adjDewPointC?.let { temperatureFromC(it, tempUnit) },
-            windGusts10m = windSpeedFromKmh(adjWindGustsKmh, gustUnit),
+            windGusts10m = adjWindGustsKmh?.let { windSpeedFromKmh(it, gustUnit) },
             visibility = adjVisibility,
             cloudCover = adjCloudCover,
             weatherCode = finalWeatherCode
@@ -1415,11 +1445,29 @@ object MountaineeringHelper {
             !ch.isLetterOrDigit() && ch != '[' && ch != '(' && ch != '«' && ch != '"'
         }
 
-    fun estimateFreezingLevel(temp: Double, baseAltitude: Int): Int {
+    /**
+     * Physical-range guard for observed freezing-level height (meters): missing,
+     * non-finite, negative or implausibly high values stay `null` instead of
+     * painting a fabricated freezing line/gauge.
+     */
+    fun validFreezingLevelMeters(value: Double?): Double? =
+        value?.takeIf { it.isFinite() && it >= 0.0 && it <= 12000.0 }
+
+    /**
+     * Strict freezing-level estimate: missing/non-finite/out-of-range
+     * temperatures return `null` instead of a fabricated level.
+     */
+    fun estimateFreezingLevelOrNull(temp: Double?, baseAltitude: Int): Int? {
+        if (temp == null || !temp.isFinite() || temp < -90.0 || temp > 60.0) return null
         if (temp <= 0.0) return baseAltitude
         val deltaHeight = temp * 154.0
-        return (baseAltitude + deltaHeight).toInt()
+        val estimated = baseAltitude + deltaHeight
+        if (!estimated.isFinite()) return null
+        return estimated.toInt()
     }
+
+    fun estimateFreezingLevel(temp: Double, baseAltitude: Int): Int =
+        estimateFreezingLevelOrNull(temp, baseAltitude) ?: baseAltitude
 
     fun getUvIndexSeverityPersian(uvIndex: Double): String {
         return when {
