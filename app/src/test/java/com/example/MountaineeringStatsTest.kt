@@ -3,8 +3,11 @@ package com.example
 import com.example.data.remote.CurrentWeather
 import com.example.data.remote.HourlyData
 import com.example.data.remote.WeatherUnits
+import com.example.ui.screens.isHourLocked
 import com.example.ui.screens.resolveAlpineHazardInputs
 import com.example.ui.screens.resolveAlpineWindowGeometry
+import com.example.ui.screens.resolveCurrentDaylight
+import com.example.ui.screens.resolveObservedIsDay
 import com.example.ui.screens.splitRoundedHoursMinutes
 import com.example.ui.util.AstronomicalCalculator
 import org.junit.Assert.assertEquals
@@ -166,6 +169,76 @@ class MountaineeringStatsTest {
         assertNull(resolveAlpineWindowGeometry(riseUTC = 10.0, setUTC = 11.5))
         assertNull(resolveAlpineWindowGeometry(riseUTC = null, setUTC = 18.0))
         assertNull(resolveAlpineWindowGeometry(riseUTC = Double.NaN, setUTC = 18.0))
+    }
+
+    @Test
+    fun hourlyLockPolicySharesBoundaryAcrossCardsAndCockpit() {
+        assertTrue(isHourLocked(index = 11, currentHourIdx = 12, isPremium = false))
+        assertFalse(isHourLocked(index = 12, currentHourIdx = 12, isPremium = false))
+        assertFalse(isHourLocked(index = 17, currentHourIdx = 12, isPremium = false))
+        assertTrue(isHourLocked(index = 18, currentHourIdx = 12, isPremium = false))
+        assertFalse(isHourLocked(index = 11, currentHourIdx = 12, isPremium = true))
+        assertFalse(isHourLocked(index = 18, currentHourIdx = 12, isPremium = true))
+        // Without a valid current-hour index the lock cannot be trusted.
+        assertFalse(isHourLocked(index = 0, currentHourIdx = -1, isPremium = false))
+    }
+
+    @Test
+    fun daylightResolutionRespectsAstronomyPolarAndObservedFallback() {
+        assertEquals(true, resolveCurrentDaylight(true, 6.0, 18.0, 12.0, false, false, false))
+        assertEquals(false, resolveCurrentDaylight(true, 6.0, 18.0, 18.0, false, false, true))
+        // Wrapped UTC daylight window (sunset before sunrise in UTC).
+        assertEquals(true, resolveCurrentDaylight(true, 18.0, 5.0, 20.0, false, false, false))
+        assertEquals(true, resolveCurrentDaylight(true, 18.0, 5.0, 3.0, false, false, false))
+        assertEquals(false, resolveCurrentDaylight(true, 18.0, 5.0, 6.0, false, false, true))
+        // Without astronomical times, polar flags win, then observed is_day, else unknown.
+        assertEquals(true, resolveCurrentDaylight(false, null, null, 12.0, true, false, false))
+        assertEquals(false, resolveCurrentDaylight(false, null, null, 12.0, false, true, true))
+        assertEquals(true, resolveCurrentDaylight(false, null, null, 12.0, false, false, true))
+        assertEquals(false, resolveCurrentDaylight(false, null, null, 12.0, false, false, false))
+        assertNull(resolveCurrentDaylight(false, null, null, 12.0, false, false, null))
+    }
+
+    @Test
+    fun observedDaylightFallbackUsesCurrentThenMatchingHourlySlot() {
+        val current = CurrentWeather(time = "2026-08-15T12:00", isDay = 1)
+        val hourly = HourlyData(
+            time = listOf("2026-08-15T12:00", "2026-08-15T13:00"),
+            isDay = listOf(0, 1)
+        )
+        assertEquals(true, resolveObservedIsDay(current, hourly, 0.0))
+        assertEquals(false, resolveObservedIsDay(current.copy(isDay = null), hourly, 0.0))
+        assertEquals(
+            true,
+            resolveObservedIsDay(
+                current.copy(time = "2026-08-15T13:00", isDay = null),
+                hourly,
+                0.0
+            )
+        )
+        assertNull(
+            resolveObservedIsDay(
+                current.copy(isDay = null),
+                hourly.copy(isDay = listOf(null, 1)),
+                0.0
+            )
+        )
+        // Invalid is_day values are ignored instead of coerced to a boolean.
+        assertEquals(
+            true,
+            resolveObservedIsDay(
+                current.copy(time = "2026-08-15T13:00", isDay = 7),
+                hourly,
+                0.0
+            )
+        )
+        assertNull(
+            resolveObservedIsDay(
+                current.copy(time = "2026-08-15T18:00", isDay = 7),
+                hourly,
+                0.0
+            )
+        )
     }
 
     @Test

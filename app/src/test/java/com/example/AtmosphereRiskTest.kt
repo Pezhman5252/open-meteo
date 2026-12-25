@@ -809,6 +809,52 @@ class AtmosphereRiskTest {
     }
 
     @Test
+    fun sharedPressureAndCapeSanitizersKeepInvalidObservationsUnknown() {
+        assertNull(MountaineeringHelper.validPressureHpa(null))
+        assertNull(MountaineeringHelper.validPressureHpa(100.0))
+        assertNull(MountaineeringHelper.validPressureHpa(1100.1))
+        assertNull(MountaineeringHelper.validPressureHpa(Double.NaN))
+        assertEquals(100.1, MountaineeringHelper.validPressureHpa(100.1)!!, 0.001)
+        assertEquals(1100.0, MountaineeringHelper.validPressureHpa(1100.0)!!, 0.001)
+
+        assertNull(MountaineeringHelper.sanitizeCapeOrNull(null))
+        assertNull(MountaineeringHelper.sanitizeCapeOrNull(-0.1))
+        assertNull(MountaineeringHelper.sanitizeCapeOrNull(Double.NaN))
+        assertEquals(0.0, MountaineeringHelper.sanitizeCapeOrNull(0.0)!!, 0.001)
+        assertEquals(8000.0, MountaineeringHelper.sanitizeCapeOrNull(9000.0)!!, 0.001)
+    }
+
+    @Test
+    fun adjustedHourlyCurrentPreservesUnknownWindDirectionAndCorruptPressure() {
+        val hourly = HourlyData(
+            time = listOf(testTime),
+            temperature2m = listOf(10.0),
+            windSpeed10m = listOf(12.0),
+            windDirection10m = listOf<Double?>(Double.NaN),
+            windSpeed80m = listOf(20.0),
+            windDirection80m = listOf<Double?>(Double.NaN),
+            surfacePressure = listOf<Double?>(5.0),
+            pressureMsl = listOf<Double?>(2000.0),
+            cape = listOf<Double?>(-1.0)
+        )
+        val adjusted = MountaineeringHelper.createAdjustedHourlyCurrentForAltitude(
+            hourly = hourly,
+            hourIdx = 0,
+            fallbackTime = testTime,
+            mountainAltitude = 3000,
+            targetAltitude = 3000,
+            mountainName = testMountain.name,
+            lat = testMountain.latitude,
+            lon = testMountain.longitude,
+            apiUtcOffsetSeconds = 0
+        )
+        assertNull(adjusted.windDirection10m)
+        assertNull(adjusted.windDirection80m)
+        assertNull(adjusted.surfacePressure)
+        assertNull(MountaineeringHelper.sanitizeCapeOrNull(adjusted.cape))
+    }
+
+    @Test
     fun nullableLightningInputsAndWindDirectionStayUnknownWithoutDefaults() {
         val risk = MountaineeringHelper.calculateLightningRisk(
             cape = 1000.0,

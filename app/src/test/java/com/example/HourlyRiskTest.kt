@@ -4,6 +4,7 @@ import com.example.ui.risk.RiskLevel
 import com.example.ui.risk.RiskPolicy
 import com.example.ui.screens.evaluateHourlyRisks
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -22,9 +23,9 @@ class HourlyRiskTest {
         visibility: Double? = 10000.0,
         cloud: Double? = 20.0,
         freezing: Double? = 5000.0,
-        uv: Double = 1.0,
+        uv: Double? = 1.0,
         isNight: Boolean = false,
-        cape: Double = 100.0,
+        cape: Double? = 100.0,
         weatherCode: Int = 0,
         pressure: Double? = RiskPolicy.standardPressureAt(altitude)
     ) = evaluateHourlyRisks(
@@ -212,6 +213,29 @@ class HourlyRiskTest {
         assertNull(r.visibility)
         assertNull(r.pressure)
         assertEquals(RiskLevel.SAFE, r.overall)
+    }
+
+    @Test
+    fun unknownUvAndCapeStayNullWhileNightUvIsSafe() {
+        assertNull(hourly(uv = null).uv)
+        assertNull(hourly(uv = Double.NaN).uv)
+        assertEquals(RiskLevel.SAFE, hourly(uv = null, isNight = true).uv)
+        assertEquals(RiskLevel.SAFE, hourly(uv = Double.NaN, isNight = true).uv)
+
+        assertNull(hourly(cape = null).cape)
+        assertNull(hourly(cape = -25.0).cape)
+        assertNull(hourly(cape = Double.NaN).cape)
+        assertEquals(RiskLevel.CAUTION, hourly(cape = 400.0).cape)
+    }
+
+    @Test
+    fun corruptPressureValuesStayUnknownAndValidBoundariesRemainUsable() {
+        assertNull(hourly(pressure = 0.0).pressure)
+        assertNull(hourly(pressure = 100.0).pressure)
+        assertNull(hourly(pressure = 1100.1).pressure)
+        assertNull(hourly(pressure = Double.NaN).pressure)
+        assertNotNull(hourly(pressure = 100.1).pressure)
+        assertNotNull(hourly(pressure = 1100.0).pressure)
     }
 
     @Test

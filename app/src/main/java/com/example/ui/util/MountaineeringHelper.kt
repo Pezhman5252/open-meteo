@@ -35,7 +35,8 @@ data class SafetyReport(
     val uvRisk: Int,                // 0-100
     // مقادیر تخصصی فیزیکی شاخص‌ها
     val windSpeedKmH: Double = 0.0,
-    val uvIndexValue: Double = 0.0,
+    /** Resolved UV index; `null` means the daytime UV observation is unknown. */
+    val uvIndexValue: Double? = null,
     /** True when the evaluated slot is night (UV value is night-zero, not missing sun). */
     val isNight: Boolean = false,
     /** Resolved horizontal visibility in meters; negative values mean unknown. */
@@ -117,6 +118,14 @@ object MountaineeringHelper {
         return pressure.coerceIn(300.0, 1100.0)
     }
 
+    /**
+     * Shared physical range contract for pressure observations (hPa). Values
+     * outside the valid atmospheric/mountain range are corrupt or sentinel
+     * data and must stay `null` instead of falling back to ISA/QNH defaults.
+     */
+    fun validPressureHpa(value: Double?): Double? =
+        value?.takeIf { it.isFinite() && it > 100.0 && it <= 1100.0 }
+
     fun sanitizePrecipitation(precip: Double?, default: Double = 0.0): Double {
         if (precip == null || precip.isNaN() || precip.isInfinite()) return default
         return precip.coerceIn(0.0, 500.0)
@@ -126,6 +135,10 @@ object MountaineeringHelper {
         if (cape == null || cape.isNaN() || cape.isInfinite()) return default
         return cape.coerceIn(0.0, 8000.0)
     }
+
+    /** Sanitizes CAPE while preserving missing/negative-sentinel data as `null`. */
+    fun sanitizeCapeOrNull(cape: Double?): Double? =
+        cape?.takeIf { it.isFinite() && it >= 0.0 }?.coerceIn(0.0, 8000.0)
 
     fun sanitizeUvIndex(uv: Double?, default: Double = 0.0): Double {
         if (uv == null || uv.isNaN() || uv.isInfinite()) return default
@@ -764,10 +777,8 @@ object MountaineeringHelper {
 
         // Corrupt/out-of-range pressure observations must not trigger the ISA/QNH
         // default branch and masquerade as a measured station pressure.
-        val validSurfacePressure = cur.surfacePressure
-            ?.takeIf { it.isFinite() && it > 100.0 && it <= 1100.0 }
-        val validQnh = cur.pressureMsl
-            ?.takeIf { it.isFinite() && it > 100.0 && it <= 1100.0 }
+        val validSurfacePressure = validPressureHpa(cur.surfacePressure)
+        val validQnh = validPressureHpa(cur.pressureMsl)
         val adjPressure: Double? = when {
             validSurfacePressure != null -> calculateBarometricPressure(
                 basePressure = validSurfacePressure,
@@ -887,9 +898,9 @@ object MountaineeringHelper {
             snowfall = hourly.snowfall?.getOrNull(hourIdx),
             weatherCode = hourly.weatherCode?.getOrNull(hourIdx) ?: 0,
             windSpeed10m = hourly.windSpeed10m?.getOrNull(hourIdx) ?: 0.0,
-            windDirection10m = hourly.windDirection10m?.getOrNull(hourIdx) ?: 0.0,
+            windDirection10m = hourly.windDirection10m?.getOrNull(hourIdx)?.takeIf { it.isFinite() },
             windSpeed80m = hourly.windSpeed80m?.getOrNull(hourIdx),
-            windDirection80m = hourly.windDirection80m?.getOrNull(hourIdx),
+            windDirection80m = hourly.windDirection80m?.getOrNull(hourIdx)?.takeIf { it.isFinite() },
             surfacePressure = hourly.surfacePressure?.getOrNull(hourIdx),
             pressureMsl = hourly.pressureMsl?.getOrNull(hourIdx),
             freezingLevelHeight = hourly.freezingLevelHeight?.getOrNull(hourIdx),
@@ -1513,7 +1524,7 @@ object MountaineeringHelper {
             ?: calculateApparentTemperature(
                 temp = safeTempC,
                 windSpeed = safeWind10m,
-                humidity = current.relativeHumidity2m ?: 50.0,
+                humidity = sanitizeHumidity(current.relativeHumidity2m),
                 isNight = isNightCurrent
             )
         val safePrecipMm = normalizePrecipitation(
@@ -1540,10 +1551,10 @@ object MountaineeringHelper {
         val relativeHumidity = current.relativeHumidity2m
         val wetBulbVal = wetBulbTemp(safeTempC, relativeHumidity)
         val sourceElevationM = summitElevation ?: altitude.toDouble()
-        val validCurrentSurfacePressure = current.surfacePressure?.takeIf { it.isFinite() && it > 0.0 }
-        val validCurrentQnh = current.pressureMsl?.takeIf { it.isFinite() && it > 0.0 }
+        val validCurrentSurfacePressure = validPressureHpa(current.surfacePressure)
+        val validCurrentQnh = validPressureHpa(current.pressureMsl)
         val fallbackHourlySurfacePressure = if (hasUsableHourlyData) {
-            hourly?.surfacePressure?.getOrNull(hourlyIndex)?.takeIf { it.isFinite() && it > 0.0 }
+            validPressureHpa(hourly?.surfacePressure?.getOrNull(hourlyIndex))
         } else null
         val surfacePressure: Double? = when {
             validCurrentSurfacePressure != null -> validCurrentSurfacePressure
@@ -1631,11 +1642,11 @@ object MountaineeringHelper {
 
         // ======== CAPE (nullable: missing data must stay unknown) ========
         val capeRaw = current.cape ?: hourly?.cape?.getOrNull(hourlyIndex)
-        val cape: Double? = capeRaw?.takeIf { it.isFinite() }?.let(::sanitizeCape)
+        val cape: Double? = sanitizeCapeOrNull(capeRaw)
         val maxCapeFuture: Double? = run {
             val futureCape = if (hasUsableHourlyData) {
                 hourly?.cape?.drop(hourlyIndex)?.take(24)
-                    ?.mapNotNull { it?.takeIf { v -> v.isFinite() }?.let(::sanitizeCape) }
+                    ?.mapNotNull(::sanitizeCapeOrNull)
                     ?.maxOrNull()
             } else null
             when {
@@ -1728,7 +1739,7 @@ object MountaineeringHelper {
         val frostbiteRisk = calculateFrostbiteRisk(safeTempC, safeWind10m, isNight = isNightCurrent)
 
         val isSnowPresent = safeSnowfallCm > 0.0 || snowDepth > 0.0 || (safePrecipMm > 0.0 && wetBulbVal <= 0.5)
-        val rawUv = calculateResolvedUvIndex(
+        val rawUv: Double? = calculateResolvedUvIndexOrNull(
             current = current,
             hourly = hourly,
             altitude = altitude,
@@ -1739,7 +1750,7 @@ object MountaineeringHelper {
             daily = daily,
             offsetHours = offsetHours
         )
-        val uvRisk = calculateUvRisk(rawUv)
+        val uvRisk = rawUv?.let { calculateUvRisk(it) } ?: 0
 
         // ======== شاخص‌های فرعی و پیشرفته بقای فنی کوهستان (فاز ۲ مکمل) ========
         val humidexVal = safeDewPointC?.let { humidex(safeTempC, it) }
@@ -1812,7 +1823,7 @@ object MountaineeringHelper {
             weightedSum += avalancheRisk * wAvalanche
             totalWeight += wAvalanche
         }
-        if (uvRisk >= 0) {
+        if (rawUv != null) {
             weightedSum += uvRisk * wUv
             totalWeight += wUv
         }
@@ -1863,10 +1874,10 @@ object MountaineeringHelper {
         val temp1hAgoSource = if (targetIdx >= 1) hourlySourceTempAt(targetIdx - 1) ?: currentAtSourceTemp else currentAtSourceTemp
         val temp3hAgoSource = if (targetIdx >= 3) hourlySourceTempAt(targetIdx - 3) ?: currentAtSourceTemp else currentAtSourceTemp
         val p1hRaw = if (targetIdx >= 1) {
-            hourly?.surfacePressure?.getOrNull(targetIdx - 1)?.takeIf { it.isFinite() && it > 0.0 }
+            validPressureHpa(hourly?.surfacePressure?.getOrNull(targetIdx - 1))
         } else null
         val p3hRaw = if (targetIdx >= 3) {
-            hourly?.surfacePressure?.getOrNull(targetIdx - 3)?.takeIf { it.isFinite() && it > 0.0 }
+            validPressureHpa(hourly?.surfacePressure?.getOrNull(targetIdx - 3))
         } else null
         val p1hAgo: Double? = if (p1hRaw != null) {
             calculateBarometricPressure(p1hRaw, temp1hAgoSource, sourceElevationM, altitude.toDouble())
@@ -1947,7 +1958,7 @@ object MountaineeringHelper {
         val pressureTrend3hLevel = pressureDrop3h?.let { RiskPolicy.pressureTrend3h(-it) }
         val pressureAltitudeLevel = RiskPolicy.pressureAtAltitude(surfacePressure, altitude)
         val snowDailyLevel = RiskPolicy.snowfall(newSnow24h, RiskPolicy.Period.DAILY)
-        val uvLevel = RiskPolicy.uv(rawUv, isNight = isNightCurrent)
+        val uvLevel: RiskLevel? = rawUv?.let { RiskPolicy.uv(it, isNight = isNightCurrent) }
 
         val isSnowRed = snowfallLevel == RiskLevel.DANGER
         val isSnowYellow = snowfallLevel == RiskLevel.CAUTION
@@ -2260,7 +2271,7 @@ object MountaineeringHelper {
         val temp2m = safeTempC
         val isFreezeThawRange = temp2m in -3.5..4.5
         val tempStr = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", temp2m))
-        if (altitude >= 1800 && isFreezeThawRange && (rawUv > 4.0 || safePrecipMm > 0.1 || (cloudTotalRaw != null && cloudTotalRaw < 50.0))) {
+        if (altitude >= 1800 && isFreezeThawRange && ((rawUv != null && rawUv > 4.0) || safePrecipMm > 0.1 || (cloudTotalRaw != null && cloudTotalRaw < 50.0))) {
             addHazard(RiskLevel.CAUTION, "$elevTag ریسک ریزش سنگ و سنگ‌پرانی: چرخه متناوب انجماد و ذوب یخ صخره‌ها در دمای $tempStr°C (خطر سقوط سنگ در دهلیزها و دیواره‌ها).")
             addRecommendation(3, RiskLevel.CAUTION, "پروتکل عبور از معابر ریزشی (چرخه انجماد/ذوب در دمای $tempStr°C): بستن اجباری کلاه کاسک (Helmet)، عبور سریع و تک‌به‌تک از دهلیزها و پرهیز از توقف زیر دیواره‌های آفتاب‌گیر.")
         }
@@ -2462,6 +2473,8 @@ object MountaineeringHelper {
 
         if (isNightCurrent) {
             riskAssessmentBasics.add("پرتو فرابنفش خورشید (UV Index): شب — بدون تابش خورشیدی مؤثر در تراز ${PersianDateHelper.formatToPersianDigits(altitude)}م.")
+        } else if (rawUv == null) {
+            riskAssessmentBasics.add("پرتو فرابنفش خورشید (UV Index): داده تابش فرابنفش در تراز ${PersianDateHelper.formatToPersianDigits(altitude)}م نامشخص است.")
         } else {
             riskAssessmentBasics.add("پرتو فرابنفش خورشید (UV Index): شاخص تابش ${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", rawUv))} UVI (تعدیل‌شده برای ارتفاع ${PersianDateHelper.formatToPersianDigits(altitude)}م و بازتاب برف).")
         }
@@ -3141,8 +3154,8 @@ object MountaineeringHelper {
         baseElevation: Double,
         units: WeatherUnits? = null
     ): EscapeStrategy {
-        val windDeg = (current?.windDirection80m ?: current?.windDirection10m)
-            ?.takeIf { it.isFinite() }
+        val windDeg = current?.windDirection80m?.takeIf { it.isFinite() }
+            ?: current?.windDirection10m?.takeIf { it.isFinite() }
         val windDirStr = windDeg?.let { getWindDirectionText(it) } ?: "نامشخص"
         val shelterDirStr = windDeg?.let { getLeeSideShelterDirectionText(it) } ?: "نامشخص"
 
@@ -3369,11 +3382,12 @@ object MountaineeringHelper {
         }
 
         // ۳. بررسی افت فشار بارومتریک
-        val pStart = hourly.surfacePressure?.getOrNull(hourlyIndex)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        val pStart = validPressureHpa(hourly.surfacePressure?.getOrNull(hourlyIndex))
         val pEndIndex = min(hourlyIndex + 3, hourly.time.size - 1)
-        val pEnd = hourly.surfacePressure?.getOrNull(pEndIndex)?.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
-        val pressureDrop = if (pStart > 0.0 && pEnd > 0.0) pStart - pEnd else 0.0
-        val pressureDanger = RiskPolicy.pressureTrend3h(pressureDrop) == RiskLevel.DANGER
+        val pEnd = validPressureHpa(hourly.surfacePressure?.getOrNull(pEndIndex))
+        val pressureDrop = if (pStart != null && pEnd != null) pStart - pEnd else null
+        val pressureDanger = pressureDrop != null &&
+            RiskPolicy.pressureTrend3h(pressureDrop) == RiskLevel.DANGER
 
         if (pressureDanger && earliestImpactMin == null) {
             // A 3-hour pressure drop can only be confirmed at the end of that

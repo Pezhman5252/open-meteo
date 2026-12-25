@@ -76,7 +76,7 @@ data class CurrentWeather(
     @param:Json(name = "snowfall") val snowfall: Double? = null,
     @param:Json(name = "weather_code") val weatherCode: Int = 0,
     @param:Json(name = "wind_speed_10m") val windSpeed10m: Double = 0.0,
-    @param:Json(name = "wind_direction_10m") val windDirection10m: Double = 0.0,
+    @param:Json(name = "wind_direction_10m") val windDirection10m: Double? = null,
     @param:Json(name = "wind_speed_80m") val windSpeed80m: Double? = null,
     @param:Json(name = "wind_direction_80m") val windDirection80m: Double? = null,
     @param:Json(name = "surface_pressure") val surfacePressure: Double? = null,

@@ -266,10 +266,66 @@ class SafetyCoreRegressionTest {
         )
 
         assertTrue(report.isNight)
-        assertEquals(0.0, report.uvIndexValue, 0.001)
+        assertEquals(0.0, report.uvIndexValue!!, 0.001)
         assertTrue(report.riskAssessmentBasics.any { it.contains("شب") && it.contains("بدون تابش") })
         assertFalse(report.riskAssessmentBasics.any { it.contains("شاخص تابش") })
         assertEquals(65, report.environmentalConfidencePercent)
+    }
+
+    @Test
+    fun unknownDaytimeUvStaysUnknownInSafetyReport() {
+        val current = CurrentWeather(
+            time = "2026-08-15T12:00",
+            temperature2m = 5.0,
+            relativeHumidity2m = 60.0,
+            windSpeed10m = 10.0,
+            windSpeed80m = 15.0,
+            windGusts10m = 20.0,
+            surfacePressure = 700.0,
+            visibility = 20000.0,
+            cloudCover = 20.0,
+            weatherCode = 1,
+            isDay = 1
+        )
+        val report = MountaineeringHelper.evaluateSafety(
+            current = current,
+            hourly = null,
+            altitudeOverride = 3000,
+            hourIndexOverride = 0
+        )
+        assertFalse(report.isNight)
+        assertNull(report.uvIndexValue)
+        assertTrue(report.riskAssessmentBasics.any { it.contains("فرابنفش") && it.contains("نامشخص") })
+        assertFalse(report.riskAssessmentBasics.any { it.contains("شاخص تابش") })
+    }
+
+    @Test
+    fun apparentTemperatureFallbackSanitizesOutOfRangeHumidity() {
+        val current = CurrentWeather(
+            time = "2026-08-15T12:00",
+            temperature2m = 30.0,
+            relativeHumidity2m = 150.0,
+            windSpeed10m = 10.0,
+            windSpeed80m = 10.0,
+            windGusts10m = 10.0,
+            surfacePressure = 700.0,
+            visibility = 20000.0,
+            cloudCover = 10.0,
+            weatherCode = 1,
+            isDay = 1
+        )
+        val report = MountaineeringHelper.evaluateSafety(
+            current = current,
+            hourly = null,
+            altitudeOverride = 3000,
+            hourIndexOverride = 0
+        )
+        // 150% RH clamps to 100% => heat index ~38.0°C instead of ~45°C.
+        assertTrue(
+            report.riskAssessmentBasics.any {
+                it.contains("حس دمایی بدن حدود") && it.contains("۳۸.۰")
+            }
+        )
     }
 
     @Test
@@ -1466,6 +1522,92 @@ class SafetyCoreRegressionTest {
         assertNull(report.risks.visibility)
         assertNull(report.risks.freezing)
         assertFalse(report.riskLevel == RiskLevel.DANGER)
+    }
+
+    @Test
+    fun hourlySafetyReportRejectsCorruptPressureAndKeepsUnknownUvCape() {
+        val time = "2026-08-15T12:00"
+        val hourly = calmHourly(listOf(time)).copy(
+            surfacePressure = listOf<Double?>(5.0),
+            pressureMsl = listOf<Double?>(2000.0),
+            cape = listOf<Double?>(-1.0),
+            windDirection10m = listOf<Double?>(Double.NaN),
+            windDirection80m = listOf<Double?>(null)
+        )
+        val mountain = MountainEntity(
+            name = "Test Peak",
+            persianName = "قله آزمون",
+            province = "Tehran",
+            persianProvince = "تهران",
+            latitude = 35.7,
+            longitude = 51.4,
+            altitude = 3000
+        )
+        val item = CompiledHourlyItem(
+            id = time,
+            index = 0,
+            hourPersian = "۱۲:۰۰",
+            weatherCode = 1,
+            tempVal = 5.0,
+            tempPersian = "۵.۰",
+            apparentTempVal = 5.0,
+            apparentTempPersian = "۵.۰",
+            relativeHumidityVal = 50,
+            relativeHumidityPersian = "۵۰",
+            windSpeedVal = 10.0,
+            windSpeedPersian = "۱۰",
+            windSpeed10mVal = 10.0,
+            windGustsVal = 20.0,
+            windGustsPersian = "۲۰",
+            prob = 20,
+            probPersian = "۲۰",
+            precipitationMm = 0.0,
+            precipitationPersian = "۰.۰",
+            cloudCoverVal = 10,
+            cloudCoverPersian = "۱۰",
+            visibilityMeters = 20000.0,
+            visibilityPersian = "۲۰",
+            freezingLevelMeters = 5000.0,
+            freezingLevelPersian = "۵۰۰۰",
+            uvIndexVal = null,
+            uvIndexPersian = "-",
+            windDirectionVal = null,
+            windDirectionPersian = "نامشخص",
+            pressureVal = 5.0,
+            pressurePersian = "نامشخص",
+            isDay = 1
+        )
+        val report = getHourlySafetyReport(
+            item = item,
+            hourly = hourly,
+            altitude = 3000,
+            mountain = mountain,
+            offsetHours = 3.5
+        )
+        assertNull(report.risks.pressure)
+        assertNull(report.risks.uv)
+        assertNull(report.risks.cape)
+        assertFalse(report.riskLevel == RiskLevel.DANGER)
+    }
+
+    @Test
+    fun escapeStrategyIgnoresCorruptPressureLookback() {
+        val times = listOf(
+            "2026-08-15T12:00",
+            "2026-08-15T13:00",
+            "2026-08-15T14:00",
+            "2026-08-15T15:00"
+        )
+        val current = calmCurrent(time = times.first())
+        val corrupt = calmHourly(times).copy(
+            surfacePressure = listOf<Double?>(5.0, 0.0, Double.NaN, 1100.1),
+            pressureMsl = listOf<Double?>(2000.0, 2000.0, 2000.0, 2000.0)
+        )
+        val escape = MountaineeringHelper.calculateEscapeStrategy(
+            current, corrupt, 0, null, 3000.0, 3000.0, 1500.0
+        )
+        assertFalse(escape.reason.contains("افت شدید فشار بارومتریک"))
+        assertFalse(escape.action == "DESCEND_IMMEDIATELY")
     }
 
     @Test
