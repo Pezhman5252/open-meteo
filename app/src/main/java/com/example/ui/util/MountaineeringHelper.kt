@@ -324,6 +324,24 @@ object MountaineeringHelper {
         return sanitizePrecipitation(convertedCm, default).coerceAtLeast(0.0)
     }
 
+    /**
+     * Strict snow-depth normalization: missing, non-finite or negative depth
+     * stays `null` instead of reporting a bare ground reading of 0 cm.
+     */
+    fun normalizeSnowDepthCmOrNull(snowDepth: Double?, unit: String? = "m"): Double? {
+        if (snowDepth == null || !snowDepth.isFinite() || snowDepth < 0.0) return null
+        val u = unit?.trim()?.lowercase() ?: "m"
+        val convertedCm = when {
+            u == "m" || u == "meter" || u == "meters" -> snowDepth * 100.0
+            u == "cm" -> snowDepth
+            u == "inch" || u == "in" -> snowDepth * 2.54
+            u == "mm" -> snowDepth / 10.0
+            else -> snowDepth * 100.0
+        }
+        if (!convertedCm.isFinite() || convertedCm < 0.0) return null
+        return sanitizePrecipitation(convertedCm, 0.0).coerceAtLeast(0.0)
+    }
+
     // Inverse helpers for rebuilding source-unit WeatherResponse values from
     // internally normalized metric values (used by cards/cockpits before
     // calling evaluateSafety with the response's original units contract).
@@ -621,7 +639,7 @@ object MountaineeringHelper {
                 else -> 0
             }.coerceIn(0, daily.uvIndexMax.lastIndex)
             var uv = daily.uvIndexMax.getOrNull(dayIndex)
-                ?.takeIf { it.isFinite() && it >= 0.0 }
+                ?.takeIf { it.isFinite() && it >= 0.0 && it <= 25.0 }
             if (uv != null) {
                 hasDailyUvObservation = true
                 if (uv > 0.0) {
@@ -664,7 +682,8 @@ object MountaineeringHelper {
                         uv *= (1.0 - (cloudCoverPct / 100.0) * 0.40).coerceIn(0.4, 1.0)
                     }
 
-                    return Math.round(uv * 10.0) / 10.0
+                    return (Math.round(uv * 10.0) / 10.0)
+                        .takeIf { it.isFinite() && it in 0.0..25.0 }
                 }
             }
         }
@@ -687,7 +706,8 @@ object MountaineeringHelper {
                 uv *= 1.4
             }
 
-            return Math.round(uv * 10.0) / 10.0
+            return (Math.round(uv * 10.0) / 10.0)
+                .takeIf { it.isFinite() && it in 0.0..25.0 }
         }
 
         return if (hasDailyUvObservation) 0.0 else null
@@ -851,13 +871,16 @@ object MountaineeringHelper {
                 referenceHeightM = 10.0
             )
         }
+        val rawWind80Present = cur.windSpeed80m != null
         val estWind80mKmhAtStep = when {
-            baseWind80Kmh != null -> adjustWindForAltitudeLayer(
-                referenceWind = baseWind80Kmh,
-                fromAltitudeM = mountainAltitude.toDouble(),
-                toAltitudeM = targetAltitude.toDouble(),
-                referenceHeightM = 80.0
-            )
+            rawWind80Present -> baseWind80Kmh?.let {
+                adjustWindForAltitudeLayer(
+                    referenceWind = it,
+                    fromAltitudeM = mountainAltitude.toDouble(),
+                    toAltitudeM = targetAltitude.toDouble(),
+                    referenceHeightM = 80.0
+                )
+            }
             adjWind10mKmhAtStep != null && adjWind10mKmhAtStep > 0.0 ->
                 // اگر باد ۸۰ متری ارسال نشده باشد، باد ۱۰ متری با نیمرخ عمودی توانی
                 // به تراز ۸۰ متر بالای سطح مدل تبدیل می‌شود (نه استفاده از باد ۱۰متری با مرجع ۸۰متری).
@@ -998,12 +1021,14 @@ object MountaineeringHelper {
     ): CurrentWeather {
         val raw = CurrentWeather(
             time = hourly.time.getOrNull(hourIdx) ?: fallbackTime,
-            temperature2m = hourly.temperature2m.getOrNull(hourIdx) ?: 0.0,
+            // Missing non-null primitive observations use NaN/UNKNOWN_CODE as
+            // unknown sentinels instead of fabricating a 0°C calm clear hour.
+            temperature2m = hourly.temperature2m.getOrNull(hourIdx) ?: Double.NaN,
             relativeHumidity2m = hourly.relativeHumidity2m?.getOrNull(hourIdx),
             precipitation = hourly.precipitation?.getOrNull(hourIdx),
             snowfall = hourly.snowfall?.getOrNull(hourIdx),
-            weatherCode = hourly.weatherCode?.getOrNull(hourIdx) ?: 0,
-            windSpeed10m = hourly.windSpeed10m?.getOrNull(hourIdx) ?: 0.0,
+            weatherCode = hourly.weatherCode?.getOrNull(hourIdx) ?: WeatherCodeHelper.UNKNOWN_CODE,
+            windSpeed10m = hourly.windSpeed10m?.getOrNull(hourIdx) ?: Double.NaN,
             windDirection10m = hourly.windDirection10m?.getOrNull(hourIdx)?.takeIf { it.isFinite() },
             windSpeed80m = hourly.windSpeed80m?.getOrNull(hourIdx),
             windDirection80m = hourly.windDirection80m?.getOrNull(hourIdx)?.takeIf { it.isFinite() },
@@ -2857,150 +2882,202 @@ object MountaineeringHelper {
                 .coerceIn(0, (times.size - 1).coerceAtLeast(0))
             
             // 1. Slope-Preserving Convective Interpolation for Precipitation & Probability
-            val precNow = normalizePrecipitation(minutely15.precipitation?.getOrNull(activeIdx), precipUnit)
-            val precNext = normalizePrecipitation(minutely15.precipitation?.getOrNull(activeIdx + 1), precipUnit)
-                .takeIf { minutely15.precipitation?.getOrNull(activeIdx + 1) != null } ?: precNow
-            val interpPrec = slopePreservingInterpolate(precNow, precNow, precNext, 0.5, isConvective = true)
-            val maxPrec = max(max(precNow, precNext), interpPrec)
-            val peakPrecipHourlyRate = maxPrec * 4.0
-            
-            val probNow = if (!hourly?.time.isNullOrEmpty()) {
+            val precNow = normalizePrecipitationOrNull(
+                minutely15.precipitation?.getOrNull(activeIdx),
+                precipUnit
+            )
+            val rawNextPrecip = minutely15.precipitation?.getOrNull(activeIdx + 1)
+            val precNext = normalizePrecipitationOrNull(rawNextPrecip, precipUnit) ?: precNow
+            val interpPrec = if (precNow != null && precNext != null) {
+                slopePreservingInterpolate(precNow, precNow, precNext, 0.5, isConvective = true)
+            } else null
+            val maxPrec = listOfNotNull(precNow, precNext, interpPrec).maxOrNull()
+            val peakPrecipHourlyRate = maxPrec?.times(4.0)
+
+            val rawProb = if (!hourly?.time.isNullOrEmpty()) {
                 val hourlySize = hourly!!.time.size
                 val mappedHour = if (hourlyIndex in 0 until hourlySize) hourlyIndex else activeIdx / 4
                 hourly.precipitationProbability?.getOrNull(mappedHour.coerceIn(0, hourlySize - 1))
             } else {
                 null
             }
+            val probNow = sanitizeProbabilityPercentOrNull(rawProb)
             val probStr = if (probNow != null && probNow > 0) " (احتمال ${PersianDateHelper.formatToPersianDigits(probNow)}٪)" else ""
 
             val precipIntensity = when {
-                peakPrecipHourlyRate >= 5.0 -> "شدید (رگبار لحظه‌ای)$probStr"
-                peakPrecipHourlyRate >= 1.0 -> "متوسط$probStr"
-                maxPrec > 0.0 -> "ضعیف$probStr"
+                peakPrecipHourlyRate != null && peakPrecipHourlyRate >= 5.0 -> "شدید (رگبار لحظه‌ای)$probStr"
+                peakPrecipHourlyRate != null && peakPrecipHourlyRate >= 1.0 -> "متوسط$probStr"
+                maxPrec != null && maxPrec > 0.0 -> "ضعیف$probStr"
                 probNow != null && probNow >= 30 -> "بدون بارش فعال$probStr"
+                peakPrecipHourlyRate == null -> "نامشخص$probStr"
                 else -> "بدون بارش"
             }
-            
+
             // 2. CAPE Convective Gradient & Slope Preservation
-            val capeNow = minutely15.cape?.getOrNull(activeIdx) ?: 0.0
-            val capeNext = minutely15.cape?.getOrNull(activeIdx + 1) ?: capeNow
-            val capeDiff = capeNext - capeNow
+            val rawCapeNow = minutely15.cape?.getOrNull(activeIdx)
+            val rawCapeNext = minutely15.cape?.getOrNull(activeIdx + 1)
+            val capeNow = sanitizeCapeOrNull(rawCapeNow)
+            val capeNext = sanitizeCapeOrNull(rawCapeNext) ?: capeNow
+            val capeDiff = if (capeNow != null && capeNext != null) capeNext - capeNow else null
             val capeTrend = when {
+                capeDiff == null -> "نامشخص"
                 capeDiff > 100.0 -> "افزایش ناگهانی و شدید (شیب تند)"
                 capeDiff > 20.0 -> "روند افزایشی"
                 capeDiff < -20.0 -> "روند کاهشی"
                 else -> "پایدار"
             }
-            
+
             // 3. Lightning Potential Trend & Convective Fallback for non-radar regions
             val lpList = minutely15.lightningPotential
             val hasExplicitLp = lpList != null && lpList.any { it != null }
-            val wCodeNow = minutely15.weatherCode?.getOrNull(activeIdx) ?: 0
-            
+            val rawCodeNow = minutely15.weatherCode?.getOrNull(activeIdx)
+            val rawCodeNext = minutely15.weatherCode?.getOrNull(activeIdx + 1)
+            val wCodeNow: Int? = rawCodeNow
+                ?.let { WeatherCodeHelper.normalizeWeatherCode(it) }
+                ?.takeIf { it != WeatherCodeHelper.UNKNOWN_CODE }
+            val wCodeNext: Int? = rawCodeNext
+                ?.let { WeatherCodeHelper.normalizeWeatherCode(it) }
+                ?.takeIf { it != WeatherCodeHelper.UNKNOWN_CODE }
+                ?: wCodeNow
+
+            fun synthesizeLightningPotential(
+                cape: Double?,
+                code: Int?,
+                precip: Double?
+            ): Double? = when {
+                code in listOf(95, 96, 99) -> 0.75
+                cape == null -> null
+                cape > 1000.0 -> 0.60
+                cape > 500.0 -> 0.35
+                cape > 200.0 -> when {
+                    precip == null -> null
+                    precip > 0.0 -> 0.15
+                    else -> 0.0
+                }
+                cape > 80.0 -> when {
+                    precip == null -> null
+                    precip > 0.0 -> 0.05
+                    else -> 0.0
+                }
+                else -> 0.0
+            }
+
             val lpNow = if (hasExplicitLp) {
-                lpList?.getOrNull(activeIdx)
+                lpList?.getOrNull(activeIdx)?.takeIf { it.isFinite() && it >= 0.0 }
             } else {
-                // Fallback synthesis based on CAPE, weather code and precipitation when lightning_potential is null
-                when {
-                    wCodeNow in listOf(95, 96, 99) -> 0.75
-                    capeNow > 1000.0 -> 0.60
-                    capeNow > 500.0 -> 0.35
-                    capeNow > 200.0 && precNow > 0.0 -> 0.15
-                    capeNow > 80.0 && precNow > 0.0 -> 0.05
-                    else -> 0.0
-                }
+                synthesizeLightningPotential(capeNow, wCodeNow, precNow)
             }
-            
+
             val lpNext = if (hasExplicitLp) {
-                lpList?.getOrNull(activeIdx + 1) ?: lpNow
+                lpList?.getOrNull(activeIdx + 1)?.takeIf { it.isFinite() && it >= 0.0 } ?: lpNow
             } else {
-                val wCodeNext = minutely15.weatherCode?.getOrNull(activeIdx + 1) ?: wCodeNow
-                when {
-                    wCodeNext in listOf(95, 96, 99) -> 0.75
-                    capeNext > 1000.0 -> 0.60
-                    capeNext > 500.0 -> 0.35
-                    capeNext > 200.0 && precNext > 0.0 -> 0.15
-                    capeNext > 80.0 && precNext > 0.0 -> 0.05
-                    else -> 0.0
-                }
+                synthesizeLightningPotential(capeNext, wCodeNext, precNext)
             }
-            
-            val lightningTrend = if (hasExplicitLp && lpNow != null && lpNext != null) {
-                // داده صریح J/kg است؛ آستانه‌های روند بر حسب J/kg (۱۰/۱۰). شاخه سنتزشده مقیاس ۰..۱ دارد (۰.۱).
-                val lpDiff = lpNext - lpNow
-                when {
-                    lpDiff > 10.0 -> "روند افزایشی صاعقه"
-                    lpDiff < -10.0 -> "روند کاهشی صاعقه"
-                    else -> "پایدار"
+
+            val lightningTrend = when {
+                hasExplicitLp && lpNow != null && lpNext != null -> {
+                    // داده صریح J/kg است؛ آستانه‌های روند بر حسب J/kg (۱۰/۱۰). شاخه سنتزشده مقیاس ۰..۱ دارد (۰.۱).
+                    val lpDiff = lpNext - lpNow
+                    when {
+                        lpDiff > 10.0 -> "روند افزایشی صاعقه"
+                        lpDiff < -10.0 -> "روند کاهشی صاعقه"
+                        else -> "پایدار"
+                    }
                 }
-            } else {
-                when {
-                    wCodeNow in listOf(95, 96, 99) -> "هشدار فعال رعدوبرق"
-                    capeDiff > 100.0 -> "پتانسیل افزایشی همرفت و صاعقه"
-                    capeDiff < -100.0 -> "کاهش ناپایداری همرفتی"
-                    else -> "پایدار"
-                }
+                hasExplicitLp -> "نامشخص"
+                wCodeNow in listOf(95, 96, 99) -> "هشدار فعال رعدوبرق"
+                capeDiff != null && capeDiff > 100.0 -> "پتانسیل افزایشی همرفت و صاعقه"
+                capeDiff != null && capeDiff < -100.0 -> "کاهش ناپایداری همرفتی"
+                else -> "پایدار"
             }
 
             // 4. Instantaneous Peak Wind Gusts (Dynamic gust multiplier based on CAPE convective turbulence)
             val gustFactor = calculateDynamicGustFactor(capeNow)
-            val windNowRaw = normalizeWindSpeed(minutely15.windSpeed10m?.getOrNull(activeIdx), windUnit)
-            val windNextRaw = minutely15.windSpeed10m?.getOrNull(activeIdx + 1)
-                ?.let { normalizeWindSpeed(it, windUnit) } ?: windNowRaw
-            val gustNowRaw = minutely15.windGusts10m?.getOrNull(activeIdx)
-                ?.let { normalizeWindSpeed(it, gustUnit) }
-                ?: (windNowRaw * gustFactor)
-            val gustNextRaw = minutely15.windGusts10m?.getOrNull(activeIdx + 1)
-                ?.let { normalizeWindSpeed(it, gustUnit) }
-                ?: (windNextRaw * gustFactor)
+            val windNowRaw = normalizeWindSpeedOrNull(
+                minutely15.windSpeed10m?.getOrNull(activeIdx),
+                windUnit
+            )
+            val rawNextWind = minutely15.windSpeed10m?.getOrNull(activeIdx + 1)
+            val windNextRaw = if (rawNextWind != null) {
+                normalizeWindSpeedOrNull(rawNextWind, windUnit)
+            } else windNowRaw
+            val rawNowGust = minutely15.windGusts10m?.getOrNull(activeIdx)
+            val gustNowRaw = if (rawNowGust != null) {
+                normalizeWindSpeedOrNull(rawNowGust, gustUnit)
+            } else {
+                windNowRaw?.let { (it * gustFactor).takeIf { g -> g.isFinite() && g >= 0.0 && g <= 350.0 } }
+            }
+            val rawNextGust = minutely15.windGusts10m?.getOrNull(activeIdx + 1)
+            val gustNextRaw = if (rawNextGust != null) {
+                normalizeWindSpeedOrNull(rawNextGust, gustUnit)
+            } else {
+                windNextRaw?.let { (it * gustFactor).takeIf { g -> g.isFinite() && g >= 0.0 && g <= 350.0 } }
+            }
             // تصحیح باد پیوسته و تندباد به تراز انتخابی کاربر با همان قانون لایه نسبی
             val hasAltitudeTransfer = peakElevation != null && peakElevation > 0.0 && peakElevation != altitude.toDouble()
-            val windNow = if (hasAltitudeTransfer) {
-                adjustWindForAltitudeLayer(windNowRaw, peakElevation!!, altitude.toDouble(), 10.0)
-            } else windNowRaw
-            val windNext = if (hasAltitudeTransfer) {
-                adjustWindForAltitudeLayer(windNextRaw, peakElevation!!, altitude.toDouble(), 10.0)
-            } else windNextRaw
-            val gustNow = if (hasAltitudeTransfer) {
-                adjustWindForAltitudeLayer(gustNowRaw, peakElevation!!, altitude.toDouble(), 10.0)
-            } else gustNowRaw
-            val gustNext = if (hasAltitudeTransfer) {
-                adjustWindForAltitudeLayer(gustNextRaw, peakElevation!!, altitude.toDouble(), 10.0)
-            } else gustNextRaw
-            val peakWindGust = max(gustNow, gustNext)
-            val peakSustainedWind = max(windNow, windNext)
+            fun transferWind(value: Double?): Double? = value?.let {
+                if (hasAltitudeTransfer) {
+                    adjustWindForAltitudeLayer(it, peakElevation!!, altitude.toDouble(), 10.0)
+                } else it
+            }?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+            val windNow = transferWind(windNowRaw)
+            val windNext = transferWind(windNextRaw)
+            val gustNow = transferWind(gustNowRaw)
+            val gustNext = transferWind(gustNextRaw)
+            val peakWindGust = listOfNotNull(gustNow, gustNext).maxOrNull()
+            val peakSustainedWind = listOfNotNull(windNow, windNext).maxOrNull()
             // Policy sustained-wind thresholds are defined for 80 m wind; minutely
             // data only provides 10 m wind, so apply the shared vertical profile.
-            val peakSustainedWind80 = adjustWindWithAltitude(peakSustainedWind, 10.0, 80.0)
-            
-            val instantaneousWindLabel = if (peakWindGust >= 35.0) {
-                "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س (تندباد)"
-            } else if (peakWindGust >= 20.0) {
-                "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
-            } else {
-                "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س (ملایم)"
+            val peakSustainedWind80 = peakSustainedWind
+                ?.let { adjustWindWithAltitude(it, 10.0, 80.0) }
+                ?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+
+            val instantaneousWindLabel = when {
+                peakWindGust == null -> "نامشخص"
+                peakWindGust >= 35.0 ->
+                    "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س (تندباد)"
+                peakWindGust >= 20.0 ->
+                    "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
+                else ->
+                    "${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س (ملایم)"
             }
-            
+
             // 5. Peak-Sensitive Instantaneous Risk Level Evaluation (central RiskPolicy)
             // lightning_potential in Open-Meteo is J/kg; synthetic LP uses 0..1 only when missing.
-            val maxCapeFuture = minutely15.cape?.drop(activeIdx)?.take(4)?.filterNotNull()?.maxOrNull() ?: capeNow
-            val maxWcFuture = minutely15.weatherCode?.drop(activeIdx)?.take(4)?.filterNotNull()?.maxOrNull() ?: wCodeNow
-            val maxProbVal = probNow ?: 0
+            val maxCapeFuture = minutely15.cape?.drop(activeIdx)?.take(4)
+                ?.mapNotNull { sanitizeCapeOrNull(it) }?.maxOrNull()
+                ?: capeNow
+            val maxWcFuture = minutely15.weatherCode?.drop(activeIdx)?.take(4)
+                ?.map { WeatherCodeHelper.normalizeWeatherCode(it) }
+                ?.filter { it != WeatherCodeHelper.UNKNOWN_CODE }
+                ?.maxOrNull()
+                ?: wCodeNow
             val lpMaxJkg: Double? = if (hasExplicitLp) {
-                minutely15.lightningPotential?.drop(activeIdx)?.take(4)?.filterNotNull()?.maxOrNull()
-                    ?: lpNow
+                minutely15.lightningPotential?.drop(activeIdx)?.take(4)
+                    ?.mapNotNull { it?.takeIf { v -> v.isFinite() && v >= 0.0 } }
+                    ?.maxOrNull() ?: lpNow
             } else null
 
-            val minutelyPrecipLevel = RiskPolicy.precipitation(
-                probabilityPct = probNow,
-                amountMm = peakPrecipHourlyRate,
-                period = RiskPolicy.Period.HOURLY
-            )
-            val minutelyGustLevel = RiskPolicy.windGust(peakWindGust, altitude)
-            val minutelyWindLevel = RiskPolicy.windSpeed(peakSustainedWind80, altitude)
-            val minutelyCapeLevel = RiskPolicy.cape(maxCapeFuture)
-            val minutelyThunderLevel = RiskPolicy.thunder(maxWcFuture)
-            val minutelyLightningLevel = lpMaxJkg?.let { RiskPolicy.lightningPotential(it) } ?: RiskLevel.SAFE
+            val minutelyPrecipLevel = when {
+                peakPrecipHourlyRate == null -> null
+                probNow != null -> RiskPolicy.precipitationOrNull(
+                    probabilityPct = probNow,
+                    amountMm = peakPrecipHourlyRate,
+                    period = RiskPolicy.Period.HOURLY
+                )
+                else -> RiskPolicy.precipitation(
+                    probabilityPct = null,
+                    amountMm = peakPrecipHourlyRate,
+                    period = RiskPolicy.Period.HOURLY
+                )
+            }
+            val minutelyGustLevel = RiskPolicy.windGustOrNull(peakWindGust, altitude)
+            val minutelyWindLevel = RiskPolicy.windSpeedOrNull(peakSustainedWind80, altitude)
+            val minutelyCapeLevel = RiskPolicy.capeOrNull(maxCapeFuture)
+            val minutelyThunderLevel = RiskPolicy.thunderOrNull(maxWcFuture)
+            val minutelyLightningLevel = if (hasExplicitLp) {
+                RiskPolicy.lightningPotentialOrNull(lpMaxJkg)
+            } else null
             val rawLevel = RiskAggregation.worstOf(
                 minutelyPrecipLevel,
                 minutelyGustLevel,
@@ -3008,15 +3085,29 @@ object MountaineeringHelper {
                 minutelyCapeLevel,
                 minutelyThunderLevel,
                 minutelyLightningLevel
-            ) ?: RiskLevel.SAFE
+            )
+            val hasUnknownCritical = precNow == null ||
+                (rawNextPrecip != null && normalizePrecipitationOrNull(rawNextPrecip, precipUnit) == null) ||
+                capeNow == null ||
+                (rawCapeNext != null && sanitizeCapeOrNull(rawCapeNext) == null) ||
+                windNowRaw == null ||
+                (rawNextWind != null && windNextRaw == null) ||
+                wCodeNow == null ||
+                (rawCodeNext != null && wCodeNext == null) ||
+                (rawNowGust != null && gustNowRaw == null) ||
+                (rawNextGust != null && gustNextRaw == null) ||
+                (rawProb != null && probNow == null) ||
+                peakWindGust == null ||
+                peakSustainedWind80 == null
 
             val riskLevel = when {
                 overallStatus == SafetyStatus.RED || maxIndividualRisk >= 80 || rawLevel == RiskLevel.DANGER -> "بسیار بالا"
                 overallStatus == SafetyStatus.YELLOW && maxIndividualRisk >= 50 -> "بالا"
                 rawLevel == RiskLevel.CAUTION || overallStatus == SafetyStatus.YELLOW -> "متوسط"
-                else -> "عادی"
+                rawLevel == RiskLevel.SAFE && !hasUnknownCritical -> "عادی"
+                else -> "نامشخص"
             }
-            
+
             // 6. Confidence Index — فقط بر اساس «منبع داده» با سیاست یکسان در کل برنامه.
             val isNativeHighRes = isMinutely15NativeHighResolution(latitude, longitude)
             val confidence = resolveMinutelyConfidence(latitude, longitude, hasMinutelyData = true)
@@ -3027,9 +3118,9 @@ object MountaineeringHelper {
             } else {
                 "درون‌یابی Monotone Spline از داده‌های ساعتی"
             }
-            
-            val probWarningStr = if (maxProbVal >= 50) " (احتمال بارش نزدیک: ${PersianDateHelper.formatToPersianDigits(maxProbVal)}٪)" else ""
-            val altitudeWarning = if (altitude >= 3000 && (rawLevel != RiskLevel.SAFE || maxPrec > 0.0 || maxProbVal >= 40)) {
+
+            val probWarningStr = if (probNow != null && probNow >= 50) " (احتمال بارش نزدیک: ${PersianDateHelper.formatToPersianDigits(probNow)}٪)" else ""
+            val altitudeWarning = if (altitude >= 3000 && ((rawLevel != null && rawLevel != RiskLevel.SAFE) || (maxPrec ?: 0.0) > 0.0 || (probNow ?: 0) >= 40)) {
                 "هشدار تراز ارتفاعی (${PersianDateHelper.formatToPersianDigits(altitude)} متر)$probWarningStr: به دلیل صعود بالاتر از مرز درختان و افزایش پتانسیل تندبادهای لحظه‌ای و صاعقه، آستانه خطر سیستم مانیتورینگ بر اساس احتمال بارش ۱۵ دقیقه‌ای و پیک‌های لحظه‌ای محاسبه شد."
             } else {
                 null
@@ -3066,99 +3157,146 @@ object MountaineeringHelper {
             val hasUsableHourly = hourly != null && hourlyIndex in 0 until hourly.time.size
             if (hourly != null && hasUsableHourly) {
                 val tempUnit = units?.temperature2m ?: "°C"
-                val precNow = normalizePrecipitation(hourly.precipitation?.getOrNull(hourlyIndex), precipUnit)
                 val nextIdx = (hourlyIndex + 1).takeIf { it < hourly.time.size }
-                val precNext = nextIdx?.let { normalizePrecipitation(hourly.precipitation?.getOrNull(it), precipUnit) } ?: precNow
-                val maxPrecipHourlyRate = maxOf(precNow, precNext)
+                val precNow = normalizePrecipitationOrNull(
+                    hourly.precipitation?.getOrNull(hourlyIndex),
+                    precipUnit
+                )
+                val precNext = if (nextIdx != null) {
+                    normalizePrecipitationOrNull(hourly.precipitation?.getOrNull(nextIdx), precipUnit)
+                } else null
+                val maxPrecipHourlyRate = listOfNotNull(precNow, precNext).maxOrNull()
+                val hasNextPrecipObservation = nextIdx == null || precNext != null
 
                 val precipIntensity = when {
+                    maxPrecipHourlyRate == null -> "نامشخص"
                     maxPrecipHourlyRate >= 5.0 -> "شدید (برون‌یابی ساعتی)"
                     maxPrecipHourlyRate >= 1.0 -> "متوسط"
                     maxPrecipHourlyRate > 0.0 -> "ضعیف"
                     else -> "بدون بارش"
                 }
 
-                val capeNow = sanitizeCape(hourly.cape?.getOrNull(hourlyIndex))
-                val capeNext = sanitizeCape(nextIdx?.let { hourly.cape?.getOrNull(it) } ?: capeNow)
-                val capePrev = sanitizeCape(hourly.cape?.getOrNull((hourlyIndex - 1).coerceAtLeast(0)))
-                val interpCape15 = slopePreservingInterpolate(capePrev, capeNow, capeNext, 0.25, isConvective = true)
-                val peakCape = max(max(capeNow, capeNext), interpCape15)
+                val capeNow = sanitizeCapeOrNull(hourly.cape?.getOrNull(hourlyIndex))
+                val capeNext = if (nextIdx != null) {
+                    sanitizeCapeOrNull(hourly.cape?.getOrNull(nextIdx))
+                } else capeNow
+                val capePrev = sanitizeCapeOrNull(
+                    hourly.cape?.getOrNull((hourlyIndex - 1).coerceAtLeast(0))
+                )
+                val interpCape15 = if (capePrev != null && capeNow != null && capeNext != null) {
+                    slopePreservingInterpolate(capePrev, capeNow, capeNext, 0.25, isConvective = true)
+                } else null
+                val peakCape = listOfNotNull(capeNow, capeNext, interpCape15).maxOrNull()
+                val capeDiff = if (capeNow != null && capeNext != null) capeNext - capeNow else null
 
                 val capeTrend = when {
-                    capeNext - capeNow > 100.0 -> "افزایش ناگهانی (شیب تند)"
-                    capeNext - capeNow > 20.0 -> "روند افزایشی ساعتی"
-                    capeNext - capeNow < -20.0 -> "روند کاهشی ساعتی"
+                    capeDiff == null -> "نامشخص"
+                    capeDiff > 100.0 -> "افزایش ناگهانی (شیب تند)"
+                    capeDiff > 20.0 -> "روند افزایشی ساعتی"
+                    capeDiff < -20.0 -> "روند کاهشی ساعتی"
                     else -> "پایدار ساعتی"
                 }
 
                 val sourceElevationM = peakElevation?.takeIf { it.isFinite() && it > 0.0 } ?: altitude.toDouble()
-                fun hourlyTargetTemp(idx: Int): Double {
-                    val raw = normalizeTemperature(hourly.temperature2m?.getOrNull(idx), tempUnit)
-                    return raw + (sourceElevationM - altitude.toDouble()) * 0.0065
-                }
-                fun hourlyTargetWind10(idx: Int): Double {
-                    val w10 = hourly.windSpeed10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, windUnit) }
+                fun hourlyTargetTemp(idx: Int): Double? =
+                    normalizeTemperatureOrNull(hourly.temperature2m?.getOrNull(idx), tempUnit)
+                        ?.plus((sourceElevationM - altitude.toDouble()) * 0.0065)
+                fun hourlyTargetWind10(idx: Int): Double? {
+                    val w10 = normalizeWindSpeedOrNull(hourly.windSpeed10m?.getOrNull(idx), windUnit)
                     if (w10 != null) return adjustWindForAltitudeLayer(w10, sourceElevationM, altitude.toDouble(), 10.0)
-                    val w80 = hourly.windSpeed80m?.getOrNull(idx)?.let { normalizeWindSpeed(it, wind80Unit) } ?: return 0.0
+                    val w80 = normalizeWindSpeedOrNull(hourly.windSpeed80m?.getOrNull(idx), wind80Unit)
+                        ?: return null
                     val adjW80 = adjustWindForAltitudeLayer(w80, sourceElevationM, altitude.toDouble(), 80.0)
                     return adjustWindWithAltitude(adjW80, 80.0, 10.0)
                 }
-                fun hourlyTargetWind(idx: Int): Double {
-                    val w80 = hourly.windSpeed80m?.getOrNull(idx)?.let { normalizeWindSpeed(it, wind80Unit) }
+                fun hourlyTargetWind(idx: Int): Double? {
+                    val w80 = normalizeWindSpeedOrNull(hourly.windSpeed80m?.getOrNull(idx), wind80Unit)
                     if (w80 != null) return adjustWindForAltitudeLayer(w80, sourceElevationM, altitude.toDouble(), 80.0)
-                    val w10 = hourly.windSpeed10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, windUnit) } ?: return 0.0
+                    val w10 = normalizeWindSpeedOrNull(hourly.windSpeed10m?.getOrNull(idx), windUnit)
+                        ?: return null
                     val adjW10 = adjustWindForAltitudeLayer(w10, sourceElevationM, altitude.toDouble(), 10.0)
                     return adjustWindWithAltitude(adjW10, 10.0, 80.0)
                 }
-                fun hourlyTargetGust(idx: Int): Double {
-                    val gust = hourly.windGusts10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, gustUnit) }
-                    if (gust != null) return adjustWindForAltitudeLayer(gust, sourceElevationM, altitude.toDouble(), 10.0)
-                    val cape = sanitizeCape(hourly.cape?.getOrNull(idx))
-                    return hourlyTargetWind10(idx) * calculateDynamicGustFactor(cape)
+                fun hourlyTargetGust(idx: Int): Double? {
+                    val rawGust = hourly.windGusts10m?.getOrNull(idx)
+                    if (rawGust != null) {
+                        val gust = normalizeWindSpeedOrNull(rawGust, gustUnit) ?: return null
+                        return adjustWindForAltitudeLayer(gust, sourceElevationM, altitude.toDouble(), 10.0)
+                    }
+                    val cape = sanitizeCapeOrNull(hourly.cape?.getOrNull(idx))
+                    val wind10 = hourlyTargetWind10(idx) ?: return null
+                    return wind10 * calculateDynamicGustFactor(cape)
                 }
-                val peakWind = maxOf(hourlyTargetWind(hourlyIndex), nextIdx?.let { hourlyTargetWind(it) } ?: 0.0)
-                val peakWindGust = maxOf(hourlyTargetGust(hourlyIndex), nextIdx?.let { hourlyTargetGust(it) } ?: 0.0)
+                val peakWind = listOfNotNull(
+                    hourlyTargetWind(hourlyIndex),
+                    nextIdx?.let { hourlyTargetWind(it) }
+                ).maxOrNull()
+                val peakWindGust = listOfNotNull(
+                    hourlyTargetGust(hourlyIndex),
+                    nextIdx?.let { hourlyTargetGust(it) }
+                ).maxOrNull()
+                val hasNextCapeObservation = nextIdx == null || capeNext != null
 
-                val instantaneousWindLabel = if (RiskPolicy.windGust(peakWindGust, altitude) != RiskLevel.SAFE) {
-                    "تندباد ساعتی: ${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
-                } else {
-                    "پایدار (${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س)"
+                val instantaneousWindLabel = when {
+                    peakWindGust == null -> "نامشخص"
+                    RiskPolicy.windGustOrNull(peakWindGust, altitude).let {
+                        it != null && it != RiskLevel.SAFE
+                    } -> "تندباد ساعتی: ${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س"
+                    else -> "پایدار (${PersianDateHelper.formatToPersianDigits(peakWindGust.toInt())} ک‌م/س)"
                 }
 
                 val maxProb = listOfNotNull(
                     hourly.precipitationProbability?.getOrNull(hourlyIndex),
                     nextIdx?.let { hourly.precipitationProbability?.getOrNull(it) }
-                ).maxOrNull()
-                val phaseNow = adjustWeatherCodeForPhase(
-                    weatherCode = hourly.weatherCode?.getOrNull(hourlyIndex) ?: 0,
-                    tempC = hourlyTargetTemp(hourlyIndex),
-                    humidityPct = hourly.relativeHumidity2m?.getOrNull(hourlyIndex)
-                )
-                val phaseNext = nextIdx?.let {
-                    adjustWeatherCodeForPhase(
-                        weatherCode = hourly.weatherCode?.getOrNull(it) ?: 0,
-                        tempC = hourlyTargetTemp(it),
-                        humidityPct = hourly.relativeHumidity2m?.getOrNull(it)
+                ).mapNotNull { sanitizeProbabilityPercentOrNull(it) }.maxOrNull()
+                fun phaseCodeAt(idx: Int): Int? {
+                    val rawCode = hourly.weatherCode?.getOrNull(idx)
+                        ?.let { WeatherCodeHelper.normalizeWeatherCode(it) }
+                        ?.takeIf { it != WeatherCodeHelper.UNKNOWN_CODE }
+                        ?: return null
+                    val temp = hourlyTargetTemp(idx) ?: return rawCode
+                    return adjustWeatherCodeForPhase(
+                        weatherCode = rawCode,
+                        tempC = temp,
+                        humidityPct = hourly.relativeHumidity2m?.getOrNull(idx)
                     )
-                } ?: phaseNow
-                val maxPhaseCode = maxOf(phaseNow, phaseNext)
+                }
+                val phaseNow = phaseCodeAt(hourlyIndex)
+                val phaseNext = nextIdx?.let { phaseCodeAt(it) } ?: phaseNow
+                val maxPhaseCode = listOfNotNull(phaseNow, phaseNext).maxOrNull()
 
+                val precipLevel = RiskPolicy.precipitationOrNull(
+                    probabilityPct = maxProb,
+                    amountMm = maxPrecipHourlyRate,
+                    period = RiskPolicy.Period.HOURLY
+                )
+                val windLevel = RiskPolicy.windOrNull(peakWind, peakWindGust, altitude)
+                val capeLevel = RiskPolicy.capeOrNull(peakCape)
+                val thunderLevel = RiskPolicy.thunderOrNull(maxPhaseCode)
                 val rawLevel = RiskAggregation.worstOf(
-                    RiskPolicy.precipitation(
-                        probabilityPct = maxProb,
-                        amountMm = maxPrecipHourlyRate,
-                        period = RiskPolicy.Period.HOURLY
-                    ),
-                    RiskPolicy.wind(peakWind, peakWindGust, altitude),
-                    RiskPolicy.cape(peakCape),
-                    RiskPolicy.thunder(maxPhaseCode)
-                ) ?: RiskLevel.SAFE
+                    precipLevel,
+                    windLevel,
+                    capeLevel,
+                    thunderLevel
+                )
+                val criticalComplete = precNow != null &&
+                    hasNextPrecipObservation &&
+                    precipLevel != null &&
+                    peakWind != null &&
+                    peakWindGust != null &&
+                    windLevel != null &&
+                    capeNow != null &&
+                    hasNextCapeObservation &&
+                    capeLevel != null &&
+                    maxPhaseCode != null &&
+                    thunderLevel != null
 
                 val riskLevel = when {
                     overallStatus == SafetyStatus.RED || maxIndividualRisk >= 80 || rawLevel == RiskLevel.DANGER -> "بسیار بالا"
                     overallStatus == SafetyStatus.YELLOW && maxIndividualRisk >= 50 -> "بالا"
                     rawLevel == RiskLevel.CAUTION || overallStatus == SafetyStatus.YELLOW -> "متوسط"
-                    else -> "عادی"
+                    rawLevel == RiskLevel.SAFE && criticalComplete -> "عادی"
+                    else -> "نامشخص"
                 }
                 
                 val confidence = resolveHourlyFallbackConfidence()
@@ -3333,32 +3471,44 @@ object MountaineeringHelper {
         val altitudeInt = targetElevM.toInt()
         val lapseOffset = (sourceElevM - targetElevM) * 0.0065
 
+        fun validWind(value: Double?): Double? =
+            value?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+
         fun hourlyTempAt(idx: Int): Double? =
-            hourly.temperature2m?.getOrNull(idx)?.let { normalizeTemperature(it, tempUnit) }?.plus(lapseOffset)
+            normalizeTemperatureOrNull(hourly.temperature2m?.getOrNull(idx), tempUnit)
+                ?.plus(lapseOffset)
+                ?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
 
-        fun hourlyWind10At(idx: Int): Double {
-            val w10 = hourly.windSpeed10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, windUnit) }
-            if (w10 != null) return adjustWindForAltitudeLayer(w10, sourceElevM, targetElevM, 10.0)
-            val w80 = hourly.windSpeed80m?.getOrNull(idx)?.let { normalizeWindSpeed(it, wind80Unit) } ?: return 0.0
-            val adjW80 = adjustWindForAltitudeLayer(w80, sourceElevM, targetElevM, 80.0)
-            return adjustWindWithAltitude(adjW80, 80.0, 10.0)
-        }
-
-        fun hourlyWindAt(idx: Int): Double {
-            val w80 = hourly.windSpeed80m?.getOrNull(idx)?.let { normalizeWindSpeed(it, wind80Unit) }
-            if (w80 != null) return adjustWindForAltitudeLayer(w80, sourceElevM, targetElevM, 80.0)
-            val w10 = hourly.windSpeed10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, windUnit) } ?: return 0.0
-            val adjW10 = adjustWindForAltitudeLayer(w10, sourceElevM, targetElevM, 10.0)
-            return adjustWindWithAltitude(adjW10, 10.0, 80.0)
-        }
-
-        fun hourlyGustAt(idx: Int, wind10Target: Double, capeForFallback: Double): Double {
-            val explicitGust = hourly.windGusts10m?.getOrNull(idx)?.let { normalizeWindSpeed(it, gustUnit) }
-            return if (explicitGust != null) {
-                adjustWindForAltitudeLayer(explicitGust, sourceElevM, targetElevM, 10.0)
-            } else {
-                wind10Target * calculateDynamicGustFactor(capeForFallback)
+        fun hourlyWind10At(idx: Int): Double? {
+            val w10 = normalizeWindSpeedOrNull(hourly.windSpeed10m?.getOrNull(idx), windUnit)
+            if (w10 != null) {
+                return validWind(adjustWindForAltitudeLayer(w10, sourceElevM, targetElevM, 10.0))
             }
+            val w80 = normalizeWindSpeedOrNull(hourly.windSpeed80m?.getOrNull(idx), wind80Unit)
+                ?: return null
+            val adjW80 = adjustWindForAltitudeLayer(w80, sourceElevM, targetElevM, 80.0)
+            return validWind(adjustWindWithAltitude(adjW80, 80.0, 10.0))
+        }
+
+        fun hourlyWindAt(idx: Int): Double? {
+            val w80 = normalizeWindSpeedOrNull(hourly.windSpeed80m?.getOrNull(idx), wind80Unit)
+            if (w80 != null) {
+                return validWind(adjustWindForAltitudeLayer(w80, sourceElevM, targetElevM, 80.0))
+            }
+            val w10 = normalizeWindSpeedOrNull(hourly.windSpeed10m?.getOrNull(idx), windUnit)
+                ?: return null
+            val adjW10 = adjustWindForAltitudeLayer(w10, sourceElevM, targetElevM, 10.0)
+            return validWind(adjustWindWithAltitude(adjW10, 10.0, 80.0))
+        }
+
+        fun hourlyGustAt(idx: Int, wind10Target: Double?, capeForFallback: Double?): Double? {
+            val rawGust = hourly.windGusts10m?.getOrNull(idx)
+            if (rawGust != null) {
+                val explicitGust = normalizeWindSpeedOrNull(rawGust, gustUnit) ?: return null
+                return validWind(adjustWindForAltitudeLayer(explicitGust, sourceElevM, targetElevM, 10.0))
+            }
+            val wind10 = wind10Target ?: return null
+            return validWind(wind10 * calculateDynamicGustFactor(capeForFallback))
         }
 
         val next3HoursIndex = hourlyIndex until min(hourlyIndex + 4, hourly.time.size)
@@ -3366,13 +3516,14 @@ object MountaineeringHelper {
         var maxWindRisk = 0
         var maxWhiteoutRisk = 0
         var maxFrostbiteRisk = 0
-        var maxPrecip = 0.0
-        var maxSnowfall = 0.0
-        var maxCape = 0.0
+        var maxPrecip: Double? = null
+        var maxSnowfall: Double? = null
+        var maxCape: Double? = null
         var lightningDanger = false
         var windDanger = false
         var whiteoutDanger = false
         var frostbiteDanger = false
+        var hasUnknownCritical = false
 
         var earliestImpactMin: Int? = null
 
@@ -3384,32 +3535,57 @@ object MountaineeringHelper {
         if (minutely15 != null && activeMinIndex >= 0) {
             val kEnd = min(activeMinIndex + 4, minutely15.time.size)
             for (k in activeMinIndex until kEnd) {
-                val mCape = sanitizeCape(minutely15.cape?.getOrNull(k))
+                val mCape = sanitizeCapeOrNull(minutely15.cape?.getOrNull(k))
                 // lightning_potential در Open-Meteo بر حسب J/kg است.
                 val mLight = minutely15.lightningPotential?.getOrNull(k)
-                    ?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                    ?.takeIf { it.isFinite() && it >= 0.0 }
                 val mTemp = minutely15.temperature2m?.getOrNull(k)
-                    ?.let { normalizeTemperature(it, tempUnit) }?.plus(lapseOffset)
-                    ?: hourlyTempAt(hourlyIndex) ?: 0.0
-                val mWindRaw = minutely15.windSpeed10m?.getOrNull(k)
-                    ?.let { normalizeWindSpeed(it, windUnit) }
-                val mWind10 = adjustWindForAltitudeLayer(mWindRaw ?: 0.0, sourceElevM, targetElevM, 10.0)
+                    ?.let { normalizeTemperatureOrNull(it, tempUnit) }?.plus(lapseOffset)
+                    ?: hourlyTempAt(hourlyIndex)
+                val mWindRaw = normalizeWindSpeedOrNull(
+                    minutely15.windSpeed10m?.getOrNull(k),
+                    windUnit
+                )
+                val mWind10 = validWind(
+                    mWindRaw?.let { adjustWindForAltitudeLayer(it, sourceElevM, targetElevM, 10.0) }
+                )
                 // مقایسه باد پیوسته با آستانه‌های ۸۰ متری سیاست مرکزی از طریق نیمرخ عمودی.
-                val mWind = adjustWindWithAltitude(mWind10, 10.0, 80.0)
-                val mGustRaw = minutely15.windGusts10m?.getOrNull(k)?.let { normalizeWindSpeed(it, gustUnit) }
-                    ?: ((mWindRaw ?: 0.0) * calculateDynamicGustFactor(mCape))
-                val mGust = adjustWindForAltitudeLayer(mGustRaw, sourceElevM, targetElevM, 10.0)
-                val mWindLevel = RiskPolicy.wind(mWind, mGust, altitudeInt)
+                val mWind = validWind(
+                    mWind10?.let { adjustWindWithAltitude(it, 10.0, 80.0) }
+                )
+                val rawMinGust = minutely15.windGusts10m?.getOrNull(k)
+                val mGustRaw = if (rawMinGust != null) {
+                    normalizeWindSpeedOrNull(rawMinGust, gustUnit)
+                } else {
+                    validWind(mWindRaw?.let { it * calculateDynamicGustFactor(mCape) })
+                }
+                val mGust = validWind(
+                    mGustRaw?.let { adjustWindForAltitudeLayer(it, sourceElevM, targetElevM, 10.0) }
+                )
+                val mWindLevel = RiskPolicy.windOrNull(mWind, mGust, altitudeInt)
                 // نرخ ۱۵ دقیقه‌ایی به نرخ ساعتی معادل تبدیل می‌شود تا با سیاست بارش ساعتی مقایسه شود.
-                val mPrecipRateMmH = normalizePrecipitation(minutely15.precipitation?.getOrNull(k), precipUnit) * 4.0
-                val mPrecipLevel = RiskPolicy.precipitation(
+                val mPrecipRateMmH = normalizePrecipitationOrNull(
+                    minutely15.precipitation?.getOrNull(k),
+                    precipUnit
+                )?.times(4.0)?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+                val mPrecipLevel = RiskPolicy.precipitationOrNull(
                     probabilityPct = null,
                     amountMm = mPrecipRateMmH,
                     period = RiskPolicy.Period.HOURLY
                 )
-                val mCapeLevel = RiskPolicy.cape(mCape)
-                val mCodeRaw = minutely15.weatherCode?.getOrNull(k) ?: 0
-                val mCode = adjustWeatherCodeForPhase(mCodeRaw, mTemp, hourly.relativeHumidity2m?.getOrNull(hourlyIndex))
+                val mCapeLevel = RiskPolicy.capeOrNull(mCape)
+                val rawMinCode = minutely15.weatherCode?.getOrNull(k)
+                    ?.let { WeatherCodeHelper.normalizeWeatherCode(it) }
+                    ?.takeIf { it != WeatherCodeHelper.UNKNOWN_CODE }
+                val mCode = if (rawMinCode != null && mTemp != null) {
+                    adjustWeatherCodeForPhase(
+                        rawMinCode,
+                        mTemp,
+                        hourly.relativeHumidity2m?.getOrNull(hourlyIndex)
+                    )
+                } else rawMinCode
+                val mCodeLevel = RiskPolicy.thunderOrNull(mCode)
+                val mLightLevel = RiskPolicy.lightningPotentialOrNull(mLight)
                 val mVisibility = resolveVisibilityMeters(minutely15.visibility?.getOrNull(k))
                 val mVisibilityLevel = mVisibility?.let { RiskPolicy.visibility(it, null) }
 
@@ -3417,20 +3593,27 @@ object MountaineeringHelper {
                         mPrecipLevel == RiskLevel.DANGER ||
                         mCapeLevel == RiskLevel.DANGER ||
                         mVisibilityLevel == RiskLevel.DANGER ||
-                        RiskPolicy.thunder(mCode) == RiskLevel.DANGER ||
-                        RiskPolicy.lightningPotential(mLight) == RiskLevel.DANGER
+                        mCodeLevel == RiskLevel.DANGER ||
+                        mLightLevel == RiskLevel.DANGER
 
                 // A 15-minute hazard can arrive before the hourly danger slot.
                 // Propagate its category so the scenario and hazard triggers agree
                 // with the computed impact window instead of falling back to STABLE.
                 if (mWindLevel == RiskLevel.DANGER) windDanger = true
                 if (mCapeLevel == RiskLevel.DANGER ||
-                    RiskPolicy.thunder(mCode) == RiskLevel.DANGER ||
-                    RiskPolicy.lightningPotential(mLight) == RiskLevel.DANGER
+                    mCodeLevel == RiskLevel.DANGER ||
+                    mLightLevel == RiskLevel.DANGER
                 ) lightningDanger = true
                 if (mVisibilityLevel == RiskLevel.DANGER) whiteoutDanger = true
-                if (mCape > maxCape) maxCape = mCape
-                if (mPrecipRateMmH > maxPrecip) maxPrecip = mPrecipRateMmH
+                if (mCape != null) maxCape = listOfNotNull(maxCape, mCape).maxOrNull()
+                if (mPrecipRateMmH != null) {
+                    maxPrecip = listOfNotNull(maxPrecip, mPrecipRateMmH).maxOrNull()
+                }
+                if (mWindRaw == null || mGustRaw == null || mWind == null || mGust == null ||
+                    mPrecipRateMmH == null || mCape == null || mCode == null
+                ) {
+                    hasUnknownCritical = true
+                }
 
                 if (mHazardDanger) {
                     val offsetMins = ((k - activeMinIndex) + 1) * 15
@@ -3443,24 +3626,28 @@ object MountaineeringHelper {
 
         // ۲. بررسی اسلات‌های ساعتی تا ۳ ساعت آینده (همه نرمال‌سازی‌شده و منتقل‌شده به تراز فعلی)
         for ((stepCount, i) in next3HoursIndex.withIndex()) {
-            val cape = sanitizeCape(hourly.cape?.getOrNull(i))
-            if (cape > maxCape) maxCape = cape
-            val capeLevel = RiskPolicy.cape(cape)
+            val cape = sanitizeCapeOrNull(hourly.cape?.getOrNull(i))
+            if (cape != null) maxCape = listOfNotNull(maxCape, cape).maxOrNull()
+            val capeLevel = RiskPolicy.capeOrNull(cape)
 
-            val precip = normalizePrecipitation(hourly.precipitation?.getOrNull(i), precipUnit)
-            if (precip > maxPrecip) maxPrecip = precip
+            val precip = normalizePrecipitationOrNull(hourly.precipitation?.getOrNull(i), precipUnit)
+            if (precip != null) maxPrecip = listOfNotNull(maxPrecip, precip).maxOrNull()
 
-            val snow = normalizeSnowfallCm(hourly.snowfall?.getOrNull(i), snowUnit)
-            if (snow > maxSnowfall) maxSnowfall = snow
+            val snow = normalizeSnowfallCmOrNull(hourly.snowfall?.getOrNull(i), snowUnit)
+            if (snow != null) maxSnowfall = listOfNotNull(maxSnowfall, snow).maxOrNull()
 
-            val cloud = sanitizeCloudCover(hourly.cloudCover?.getOrNull(i)) ?: 0.0
-            val rawCode = hourly.weatherCode?.getOrNull(i) ?: 0
-            val temp = hourlyTempAt(i) ?: 0.0
+            val cloud = sanitizeCloudCover(hourly.cloudCover?.getOrNull(i))
+            val rawCode = hourly.weatherCode?.getOrNull(i)
+                ?.let { WeatherCodeHelper.normalizeWeatherCode(it) }
+                ?.takeIf { it != WeatherCodeHelper.UNKNOWN_CODE }
+            val temp = hourlyTempAt(i)
             val humidity = hourly.relativeHumidity2m?.getOrNull(i)
-            val code = adjustWeatherCodeForPhase(rawCode, temp, humidity)
+            val code = if (rawCode != null && temp != null) {
+                adjustWeatherCodeForPhase(rawCode, temp, humidity)
+            } else rawCode
             val freezing = hourly.freezingLevelHeight?.getOrNull(i)
                 ?.takeIf { it.isFinite() && it >= 0.0 }
-                ?: estimateFreezingLevel(temp, altitudeInt).toDouble()
+                ?: temp?.let { estimateFreezingLevelOrNull(it, altitudeInt)?.toDouble() }
 
             val lightningPot = null // در داده ساعتی موجود نیست؛ پتانسیل از CAPE/کد وضعیت برآورد می‌شود
             val lRisk = calculateLightningRisk(
@@ -3480,41 +3667,53 @@ object MountaineeringHelper {
             val windSpeed = hourlyWindAt(i)
             val wind10Target = hourlyWind10At(i)
             val windGusts = hourlyGustAt(i, wind10Target, cape)
-            val wRisk = calculateWindRisk(
-                windSpeed = windSpeed,
-                windGusts = windGusts,
-                altitude = altitudeInt
-            )
-            if (wRisk > maxWindRisk) maxWindRisk = wRisk
-            val windNowDanger = RiskPolicy.wind(windSpeed, windGusts, altitudeInt) == RiskLevel.DANGER ||
-                    RiskPolicy.hazardIndex(wRisk) == RiskLevel.DANGER
+            val wRisk = if (windSpeed != null && windGusts != null) {
+                calculateWindRisk(
+                    windSpeed = windSpeed,
+                    windGusts = windGusts,
+                    altitude = altitudeInt
+                )
+            } else null
+            if (wRisk != null && wRisk > maxWindRisk) maxWindRisk = wRisk
+            val windNowDanger = RiskPolicy.windOrNull(windSpeed, windGusts, altitudeInt) == RiskLevel.DANGER ||
+                    (wRisk != null && RiskPolicy.hazardIndex(wRisk) == RiskLevel.DANGER)
             if (windNowDanger) windDanger = true
 
             val vis = resolveVisibilityMeters(hourly.visibility?.getOrNull(i))
             val lowCloud = sanitizeCloudCover(hourly.cloudCoverLow?.getOrNull(i)) ?: cloud
             val midCloud = sanitizeCloudCover(hourly.cloudCoverMid?.getOrNull(i))
             val highCloud = sanitizeCloudCover(hourly.cloudCoverHigh?.getOrNull(i))
-            val whiteRisk = calculateWhiteoutRisk(
-                visibility = vis ?: -1.0,
-                windSpeed = windSpeed,
-                snowfall = snow,
-                cloudCoverLow = lowCloud,
-                cloudCoverTotal = cloud,
-                weatherCode = code,
-                altitude = altitudeInt,
-                cloudCoverMid = midCloud,
-                cloudCoverHigh = highCloud
-            )
-            if (whiteRisk > maxWhiteoutRisk) maxWhiteoutRisk = whiteRisk
-            val whiteoutNowDanger = RiskPolicy.hazardIndex(whiteRisk) == RiskLevel.DANGER ||
-                    vis?.let { RiskPolicy.visibility(it, cloud) } == RiskLevel.DANGER
+            val whiteRisk = if (windSpeed != null && snow != null && code != null) {
+                calculateWhiteoutRisk(
+                    visibility = vis ?: -1.0,
+                    windSpeed = windSpeed,
+                    snowfall = snow,
+                    cloudCoverLow = lowCloud,
+                    cloudCoverTotal = cloud,
+                    weatherCode = code,
+                    altitude = altitudeInt,
+                    cloudCoverMid = midCloud,
+                    cloudCoverHigh = highCloud
+                )
+            } else null
+            if (whiteRisk != null && whiteRisk > maxWhiteoutRisk) maxWhiteoutRisk = whiteRisk
+            val whiteoutNowDanger = (whiteRisk != null && RiskPolicy.hazardIndex(whiteRisk) == RiskLevel.DANGER) ||
+                    (vis != null && RiskPolicy.visibility(vis, cloud) == RiskLevel.DANGER)
             if (whiteoutNowDanger) whiteoutDanger = true
 
             val isNightHour = hourly.isDay?.getOrNull(i) == 0
-            val fRisk = calculateFrostbiteRisk(temp, windSpeed, isNight = isNightHour)
-            if (fRisk > maxFrostbiteRisk) maxFrostbiteRisk = fRisk
-            val frostbiteNowDanger = RiskPolicy.hazardIndex(fRisk) == RiskLevel.DANGER
+            val fRisk = if (temp != null && windSpeed != null) {
+                calculateFrostbiteRisk(temp, windSpeed, isNight = isNightHour)
+            } else null
+            if (fRisk != null && fRisk > maxFrostbiteRisk) maxFrostbiteRisk = fRisk
+            val frostbiteNowDanger = fRisk != null && RiskPolicy.hazardIndex(fRisk) == RiskLevel.DANGER
             if (frostbiteNowDanger) frostbiteDanger = true
+
+            if (cape == null || precip == null || snow == null || cloud == null ||
+                rawCode == null || temp == null || windSpeed == null || windGusts == null
+            ) {
+                hasUnknownCritical = true
+            }
 
             if (lightningNowDanger || windNowDanger || whiteoutNowDanger ||
                 frostbiteNowDanger || capeLevel == RiskLevel.CAUTION) {
@@ -3529,6 +3728,7 @@ object MountaineeringHelper {
         val pStart = validPressureHpa(hourly.surfacePressure?.getOrNull(hourlyIndex))
         val pEndIndex = min(hourlyIndex + 3, hourly.time.size - 1)
         val pEnd = validPressureHpa(hourly.surfacePressure?.getOrNull(pEndIndex))
+        if (pStart == null || pEnd == null) hasUnknownCritical = true
         val pressureDrop = if (pStart != null && pEnd != null) pStart - pEnd else null
         val pressureDanger = pressureDrop != null &&
             RiskPolicy.pressureTrend3h(pressureDrop) == RiskLevel.DANGER
@@ -3540,9 +3740,9 @@ object MountaineeringHelper {
         }
 
         // ۴. تفکیک سناریوی تخصصی اصلی
-        val maxCapeLevel = RiskPolicy.cape(maxCape)
-        val maxSnowLevel = RiskPolicy.snowfall(maxSnowfall, RiskPolicy.Period.HOURLY)
-        val maxPrecipLevel = RiskPolicy.precipitation(
+        val maxCapeLevel = RiskPolicy.capeOrNull(maxCape)
+        val maxSnowLevel = RiskPolicy.snowfallOrNull(maxSnowfall, RiskPolicy.Period.HOURLY)
+        val maxPrecipLevel = RiskPolicy.precipitationOrNull(
             probabilityPct = null,
             amountMm = maxPrecip,
             period = RiskPolicy.Period.HOURLY
@@ -3555,7 +3755,7 @@ object MountaineeringHelper {
                 primaryScenario = "LIGHTNING"
                 scenarioTitle = "صاعقه و تخلیه الکتریکی همرفتی"
             }
-            maxSnowLevel != RiskLevel.SAFE || whiteoutDanger || frostbiteDanger -> {
+            (maxSnowLevel != null && maxSnowLevel != RiskLevel.SAFE) || whiteoutDanger || frostbiteDanger -> {
                 primaryScenario = "BLIZZARD"
                 scenarioTitle = "کولاک برفی، وایت‌اوت و سوزباد"
             }
@@ -3579,7 +3779,7 @@ object MountaineeringHelper {
         if (whiteoutDanger || RiskPolicy.hazardIndex(maxWhiteoutRisk) == RiskLevel.DANGER) hazardTriggers.add("وایت‌اوت و دید نامشخص")
         if (frostbiteDanger || RiskPolicy.hazardIndex(maxFrostbiteRisk) == RiskLevel.DANGER) hazardTriggers.add("سوزباد و سرمازدگی آنی")
         if (pressureDanger) hazardTriggers.add("افت شدید فشار بارومتریک (${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", pressureDrop))} هکتوپاسکال)")
-        if (maxSnowLevel != RiskLevel.SAFE && windDanger) hazardTriggers.add("کولاک سنگین برف")
+        if (maxSnowLevel != null && maxSnowLevel != RiskLevel.SAFE && windDanger) hazardTriggers.add("کولاک سنگین برف")
         else if (maxPrecipLevel == RiskLevel.DANGER) hazardTriggers.add("بارش رگباری شدید")
 
         if (hazardTriggers.isNotEmpty()) {
@@ -3648,6 +3848,21 @@ object MountaineeringHelper {
                 primaryScenario = primaryScenario,
                 scenarioTitle = scenarioTitle,
                 tacticalSteps = tacticalSteps
+            )
+        } else if (hasUnknownCritical) {
+            return EscapeStrategy(
+                action = "CAUTION",
+                targetElevation = targetElevM,
+                reason = "برخی مشاهدات حیاتی جوی برای ارزیابی پنجره فرار در دسترس نیست؛ صعود تنها با احتیاط شدید و پایش مداوم شرایط جوی مجاز است و در صورت وخامت هوا باید فوراً بازگشت انجام شود.",
+                windDirectionText = windDirStr,
+                shelterDirectionText = shelterDirStr,
+                primaryScenario = "UNKNOWN",
+                scenarioTitle = "داده‌های جوی ناکافی",
+                tacticalSteps = listOf(
+                    "۱. پیش از ادامه صعود، آخرین وضعیت جوی و پیش‌بینی ساعتی معتبر را از منابع محلی بررسی کنید.",
+                    "۲. تا روشن شدن روند جوی، در نزدیکی پناهگاه یا مسیر فرار امن بمانید و از صعود به خط‌الرأس و تیغه‌ها پرهیز کنید.",
+                    "۳. در صورت مشاهده علائم طوفان، باد شدید یا کاهش دید، بلافاصله فرود یا پناه‌گیری کنید."
+                )
             )
         } else {
             return EscapeStrategy(

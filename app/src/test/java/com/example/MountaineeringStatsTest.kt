@@ -43,8 +43,8 @@ class MountaineeringStatsTest {
             units = imperialUnits,
             altitudeM = 4500
         )
-        assertEquals(10.0, windHazard.tempC, 0.01)
-        assertEquals(25.0 * 1.60934, windHazard.windSpeedKmh, 0.01)
+        assertEquals(10.0, windHazard.tempC!!, 0.01)
+        assertEquals(25.0 * 1.60934, windHazard.windSpeedKmh!!, 0.01)
         assertEquals(20.0 * 1.60934, windHazard.windGustKmh!!, 0.01)
         assertTrue(windHazard.isWindHazard)
         assertTrue(windHazard.isWeatherHazard)
@@ -95,7 +95,7 @@ class MountaineeringStatsTest {
             units = imperialUnits,
             altitudeM = 4500
         )
-        assertEquals(-23.333, coldHazard.tempC, 0.01)
+        assertEquals(-23.333, coldHazard.tempC!!, 0.01)
         assertTrue(coldHazard.isColdHazard)
         assertTrue(coldHazard.isWeatherHazard)
 
@@ -239,6 +239,70 @@ class MountaineeringStatsTest {
                 0.0
             )
         )
+    }
+
+    @Test
+    fun formatFractionalHourRejectsMissingAndNonFiniteValues() {
+        assertEquals("--:--", AstronomicalCalculator.formatFractionalHour(null))
+        assertEquals("--:--", AstronomicalCalculator.formatFractionalHour(Double.NaN))
+        assertEquals("--:--", AstronomicalCalculator.formatFractionalHour(Double.POSITIVE_INFINITY))
+        assertEquals("--:--", AstronomicalCalculator.formatFractionalHour(Double.NEGATIVE_INFINITY))
+        // Valid fractional hours still format and carry rounding across midnight.
+        assertEquals("00:00", AstronomicalCalculator.formatFractionalHour(23.999))
+        assertEquals("13:30", AstronomicalCalculator.formatFractionalHour(13.5))
+    }
+
+    @Test
+    fun daylightResolutionRejectsNonFiniteAstronomicalInputs() {
+        assertNull(resolveCurrentDaylight(true, Double.NaN, 18.0, 12.0, false, false, true))
+        assertNull(resolveCurrentDaylight(true, 6.0, Double.NaN, 12.0, false, false, true))
+        assertNull(resolveCurrentDaylight(true, 6.0, 18.0, Double.NaN, false, false, true))
+        assertNull(
+            resolveCurrentDaylight(
+                true,
+                Double.POSITIVE_INFINITY,
+                18.0,
+                12.0,
+                false,
+                false,
+                true
+            )
+        )
+    }
+
+    @Test
+    fun alpineHazardInputsCorruptCurrentCapeIsNotMaskedByHourlyFallback() {
+        val current = CurrentWeather(
+            time = "2026-08-15T13:00",
+            temperature2m = 10.0,
+            windSpeed10m = 5.0,
+            weatherCode = 1,
+            cape = -5.0
+        )
+        val hourly = HourlyData(
+            time = listOf("2026-08-15T13:00"),
+            cape = listOf(900.0)
+        )
+        val corrupt = resolveAlpineHazardInputs(current, hourly, WeatherUnits())
+        assertNull(corrupt.capeJkg)
+        assertFalse(corrupt.isConvectiveHazard)
+        assertFalse(corrupt.isWeatherHazard)
+
+        val nonFinite = resolveAlpineHazardInputs(
+            current.copy(cape = Double.NaN),
+            hourly,
+            WeatherUnits()
+        )
+        assertNull(nonFinite.capeJkg)
+        assertFalse(nonFinite.isConvectiveHazard)
+
+        val missingCurrent = resolveAlpineHazardInputs(
+            current.copy(cape = null),
+            hourly,
+            WeatherUnits()
+        )
+        assertEquals(900.0, missingCurrent.capeJkg!!, 0.001)
+        assertTrue(missingCurrent.isConvectiveHazard)
     }
 
     @Test

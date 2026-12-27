@@ -219,6 +219,28 @@ class GoldenWindowRiskTest {
     }
 
     @Test
+    fun malformedOrMissingNextHourNeverFabricatesClockLabel() {
+        val malformedNext = hourly(hours = 2).copy(
+            time = listOf("2026-01-01T12:00", "not-a-time")
+        )
+        val malformedWindows = findGoldenWindows(
+            hourly = malformedNext,
+            altitude = mountain.altitude,
+            mountain = mountain
+        )
+        assertEquals(1, malformedWindows.size)
+        assertEquals("نامشخص", malformedWindows[0].endTime)
+
+        val singleHour = hourly(hours = 1)
+        val singleWindow = findGoldenWindows(
+            hourly = singleHour,
+            altitude = mountain.altitude,
+            mountain = mountain
+        ).single()
+        assertEquals("نامشخص", singleWindow.endTime)
+    }
+
+    @Test
     fun usableRangeRequiresAtLeastOneCompleteHourInsideIt() {
         val partial = hourly(hours = 6).copy(
             temperature2m = listOf(null, null, 0.0, 0.0, 0.0, 0.0)

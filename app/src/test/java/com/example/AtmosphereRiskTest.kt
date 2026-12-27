@@ -328,7 +328,7 @@ class AtmosphereRiskTest {
             apiUtcOffsetSeconds = 0
         )
 
-        assertEquals(20.0 * 1.60934, stats.windSpeed80m, 0.01)
+        assertEquals(20.0 * 1.60934, stats.windSpeed80m!!, 0.01)
         assertEquals(RiskLevel.CAUTION, stats.risks.gust)
         assertEquals(2.54, stats.snowfall!!, 0.001)
         assertEquals(0.0, stats.dewPoint!!, 0.001)
@@ -425,6 +425,61 @@ class AtmosphereRiskTest {
                 daily = null
             )!!,
             0.001
+        )
+    }
+
+    @Test
+    fun corruptOrOutOfRangeUvObservationsStayUnknown() {
+        val noon = CurrentWeather(time = "2026-08-15T12:00", isDay = 1)
+        val corruptDaily = DailyData(
+            time = listOf("2026-08-15"),
+            uvIndexMax = listOf(99.0)
+        )
+        assertNull(
+            MountaineeringHelper.calculateResolvedUvIndexOrNull(
+                current = noon,
+                hourly = null,
+                altitude = 3000,
+                daily = corruptDaily
+            )
+        )
+        val nanDaily = DailyData(
+            time = listOf("2026-08-15"),
+            uvIndexMax = listOf(Double.NaN)
+        )
+        assertNull(
+            MountaineeringHelper.calculateResolvedUvIndexOrNull(
+                current = noon,
+                hourly = null,
+                altitude = 3000,
+                daily = nanDaily
+            )
+        )
+        val extremeDaily = DailyData(
+            time = listOf("2026-08-15"),
+            uvIndexMax = listOf(25.0)
+        )
+        assertNull(
+            MountaineeringHelper.calculateResolvedUvIndexOrNull(
+                current = noon,
+                hourly = null,
+                altitude = 6000,
+                daily = extremeDaily
+            )
+        )
+        val corruptRadiation = HourlyData(
+            time = listOf("2026-08-15T12:00"),
+            isDay = listOf(1),
+            shortwaveRadiation = listOf(100000.0),
+            cloudCover = listOf(0.0)
+        )
+        assertNull(
+            MountaineeringHelper.calculateResolvedUvIndexOrNull(
+                current = noon,
+                hourly = corruptRadiation,
+                altitude = 3000,
+                hourlyIndex = 0
+            )
         )
     }
 
@@ -852,6 +907,60 @@ class AtmosphereRiskTest {
         assertNull(adjusted.windDirection80m)
         assertNull(adjusted.surfacePressure)
         assertNull(MountaineeringHelper.sanitizeCapeOrNull(adjusted.cape))
+    }
+
+    @Test
+    fun buildPressureStormPointsPresentCorruptStepZeroAndLookbackStayUnknown() {
+        val current = CurrentWeather(
+            time = testTimes[0],
+            temperature2m = 10.0,
+            relativeHumidity2m = 50.0,
+            precipitation = 0.0,
+            weatherCode = 1,
+            windSpeed10m = 10.0,
+            windGusts10m = -5.0,
+            surfacePressure = 700.0,
+            pressureMsl = null,
+            freezingLevelHeight = 99999.0,
+            visibility = 10000.0,
+            cloudCover = 150.0,
+            isDay = 1,
+            cape = -5.0
+        )
+        val hourly = HourlyData(
+            time = testTimes,
+            temperature2m = listOf(Double.NaN, 10.0, 10.0, 10.0),
+            relativeHumidity2m = List(4) { 50.0 },
+            precipitationProbability = List(4) { 10 },
+            precipitation = List(4) { 0.0 },
+            weatherCode = List(4) { 1 },
+            windSpeed10m = List(4) { 10.0 },
+            windGusts10m = List(4) { 20.0 },
+            surfacePressure = List(4) { 700.0 },
+            pressureMsl = List(4) { null },
+            freezingLevelHeight = List(4) { 4500.0 },
+            visibility = List(4) { 10000.0 },
+            cloudCover = List(4) { 20.0 },
+            isDay = List(4) { 1 },
+            cape = List(4) { 900.0 }
+        )
+        val points = buildPressureStormPoints(
+            hourly = hourly,
+            altitude = 3000,
+            mountain = testMountain,
+            current = current,
+            apiUtcOffsetSeconds = 0
+        )
+        assertEquals(4, points.size)
+        val first = points[0]
+        // Present-but-corrupt current CAPE/gust must stay unknown instead of
+        // being masked by valid hourly observations or fabricated from wind.
+        assertNull(first.cape)
+        assertNull(first.windGusts)
+        assertEquals(700.0, first.pressure!!, 0.001)
+        // The 3h lookback temperature at index 0 is present-but-corrupt and
+        // there is no QNH fallback, so the pressure trend cannot be derived.
+        assertNull(points[3].p3hDrop)
     }
 
     @Test

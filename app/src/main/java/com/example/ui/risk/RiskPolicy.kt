@@ -640,6 +640,12 @@ object RiskPolicy {
     fun lightningPotentialOrNull(lightningPotentialJKg: Double?): RiskLevel? =
         lightningPotentialJKg?.takeIf { it.isFinite() && it >= 0.0 }?.let(::lightningPotential)
 
+    /** Strict UV risk: missing/non-finite/out-of-range indices stay unknown. */
+    fun uvOrNull(index: Double?, isNight: Boolean = false): RiskLevel? {
+        val valid = index?.takeIf { it.isFinite() && it >= 0.0 && it <= 25.0 } ?: return null
+        return uv(valid, isNight)
+    }
+
     /** Most severe of two levels; used to stay independent of aggregation package. */
     private fun mostSevere(a: RiskLevel, b: RiskLevel): RiskLevel =
         if (a.severity >= b.severity) a else b

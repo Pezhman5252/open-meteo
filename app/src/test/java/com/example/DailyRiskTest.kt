@@ -342,6 +342,63 @@ class DailyRiskTest {
     }
 
     @Test
+    fun corruptDailyObservationsStayUnknownAndNeverCertifySafe() {
+        val corrupt = daily(
+            tempMax = 999.0,
+            tempMin = -999.0,
+            appMin = Double.NaN,
+            appMax = 999.0,
+            wind = -5.0,
+            gust = Double.NaN,
+            prob = 150,
+            precipSum = -3.0,
+            snowfall = 700.0,
+            weatherCode = 150,
+            uv = 99.0
+        )
+        assertNull(corrupt.wind)
+        assertNull(corrupt.gust)
+        assertNull(corrupt.temperature)
+        assertNull(corrupt.apparent)
+        assertNull(corrupt.precipitation)
+        assertNull(corrupt.snowfall)
+        assertNull(corrupt.uv)
+        assertNull(corrupt.thunder)
+        assertNull(corrupt.overall)
+        assertFalse(corrupt.criticalObservationsComplete)
+
+        // Present-but-corrupt probability/amount must not be clamped into a
+        // hazard or silently dropped to certify the remaining observation.
+        assertNull(daily(prob = 150, precipSum = 10.0).precipitation)
+        assertNull(daily(prob = 0, precipSum = -1.0).precipitation)
+        assertNull(daily(prob = 101, precipSum = null).precipitation)
+    }
+
+    @Test
+    fun partialOrIncompleteDaysCannotCertifyOverallSafe() {
+        val partialProb = daily(prob = 39, precipSum = null)
+        assertNull(partialProb.precipitation)
+        assertNull(partialProb.overall)
+        assertFalse(partialProb.criticalObservationsComplete)
+
+        val partialAmount = daily(prob = null, precipSum = 0.0)
+        assertNull(partialAmount.precipitation)
+        assertNull(partialAmount.overall)
+        assertFalse(partialAmount.criticalObservationsComplete)
+
+        // Known hazards stay visible even when other critical observations are missing.
+        val dangerousPartial = daily(prob = 80, precipSum = null)
+        assertEquals(RiskLevel.DANGER, dangerousPartial.precipitation)
+        assertEquals(RiskLevel.DANGER, dangerousPartial.overall)
+
+        // Merging an incomplete day into a complete day keeps the overall unknown
+        // when the worst known metric would otherwise be SAFE.
+        val mergedIncomplete = mergeDailyRisks(daily(), partialProb)
+        assertFalse(mergedIncomplete.criticalObservationsComplete)
+        assertNull(mergedIncomplete.overall)
+    }
+
+    @Test
     fun centralDailyRiskOverridesGreenEngineStatus() {
         val dailyRisk = daily(precipSum = 20.0)
         assertEquals(

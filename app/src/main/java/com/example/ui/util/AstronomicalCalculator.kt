@@ -552,8 +552,9 @@ object AstronomicalCalculator {
 
     // ---------- UTILITY: Formatting ----------
     fun formatFractionalHour(hourFraction: Double?): String {
-        if (hourFraction == null) return "--:--"
+        if (hourFraction == null || !hourFraction.isFinite()) return "--:--"
         val normalized = normalizeHour(hourFraction)
+        if (!normalized.isFinite()) return "--:--"
         var h = floor(normalized).toInt()
         // گرد کردن دقیقه‌ها می‌تواند به ۶۰ برسد؛ ساعت باید حمل (carry) شود (23:59.7 → 00:00 نه 23:00)
         var m = round((normalized - floor(normalized)) * 60.0).toInt()
