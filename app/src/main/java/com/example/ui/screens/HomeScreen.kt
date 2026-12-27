@@ -4029,64 +4029,76 @@ fun MountainHeroCard(
                     
                     Spacer(modifier = Modifier.height(16.dp))
                     
-                    // The Sleek Custom Track Gauge
+                    // The Sleek Custom Track Gauge. The outer box is slightly taller
+                    // than the track so the freeze-level marker can protrude like a
+                    // slider notch and stay legible over the gradient in both themes.
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(12.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isDark) Color(0xFF090D14) else Color(0xFFE2E8F0))
-                            .border(0.5.dp, getTextColor(0.08f), RoundedCornerShape(6.dp))
+                            .height(18.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        // Active progress fill up to activeAltitude
                         Box(
                             modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(markerRatio.toFloat())
-                                .align(Alignment.CenterStart)
+                                .fillMaxWidth()
+                                .height(12.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isDark) Color(0xFF090D14) else Color(0xFFE2E8F0))
+                                .border(0.5.dp, getTextColor(0.08f), RoundedCornerShape(6.dp))
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            colors = listOf(
-                                                Color(0xFF4A00E0).copy(alpha = 0.6f),
-                                                getAccentColor().copy(alpha = 0.9f)
-                                            )
-                                        )
-                                    )
-                            )
-                            // Thin needle marking the currently selected altitude on the climb
+                            // Active progress fill up to activeAltitude
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
-                                    .width(2.dp)
-                                    .align(Alignment.CenterEnd)
-                                    .background(getTextColor(0.9f))
-                            )
+                                    .fillMaxWidth(markerRatio.toFloat())
+                                    .align(Alignment.CenterStart)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = listOf(
+                                                    Color(0xFF4A00E0).copy(alpha = 0.6f),
+                                                    getAccentColor().copy(alpha = 0.9f)
+                                                )
+                                            )
+                                        )
+                                )
+                                // Thin needle marking the currently selected altitude on the climb
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .width(2.dp)
+                                        .align(Alignment.CenterEnd)
+                                        .background(getTextColor(0.9f))
+                                )
+                            }
+
+                            // Gradient overlay for the freeze zone (from freezingLevelHeight upwards)
+                            freezingLevelHeight?.takeIf { it < maxGaugeElevation }?.let { freezeHeight ->
+                                val freezeStartRatio = ((freezeHeight - minGaugeElevation).coerceAtLeast(0.0) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(1f - freezeStartRatio.toFloat())
+                                        .align(Alignment.CenterEnd)
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = if (isDark) listOf(
+                                                    Color(0xFF00E5FF).copy(alpha = 0.25f),
+                                                    Color(0xFF02AABD).copy(alpha = 0.05f)
+                                                ) else listOf(
+                                                    Color(0xFF38BDF8).copy(alpha = 0.45f),
+                                                    Color(0xFF0EA5E9).copy(alpha = 0.14f)
+                                                )
+                                            )
+                                        )
+                                )
+                            }
                         }
 
-                        // Gradient overlay for freeze zone (from freezingLevelHeight upwards)
-                        freezingLevelHeight?.takeIf { it < maxGaugeElevation }?.let { freezeHeight ->
-                            val freezeStartRatio = ((freezeHeight - minGaugeElevation).coerceAtLeast(0.0) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(1f - freezeStartRatio.toFloat())
-                                    .align(Alignment.CenterEnd)
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            colors = listOf(
-                                                Color(0xFF00E5FF).copy(alpha = if (isDark) 0.25f else 0.35f),
-                                                Color(0xFF02AABD).copy(alpha = if (isDark) 0.05f else 0.1f)
-                                            )
-                                        )
-                                    )
-                            )
-                        }
-                        
-                        // Freezing level tick line mark on the bar
+                        // Freezing level marker: high-contrast notch over the track
                         freezingLevelHeight?.takeIf {
                             it in (minGaugeElevation.toDouble()..maxGaugeElevation.toDouble())
                         }?.let { freezeHeight ->
@@ -4099,11 +4111,24 @@ fun MountainHeroCard(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxHeight()
-                                        .width(2.5.dp)
-                                        .background(freezeColor)
                                         .align(Alignment.CenterEnd)
-                                )
+                                        // Center the 6dp pill exactly on the threshold line.
+                                        .absoluteOffset(x = (-3).dp)
+                                        .width(6.dp)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(if (isDark) Color(0xFF0A0F18) else Color.White)
+                                        .border(1.dp, freezeColor, RoundedCornerShape(3.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(2.dp)
+                                            .height(8.dp)
+                                            .clip(RoundedCornerShape(1.dp))
+                                            .background(freezeColor)
+                                    )
+                                }
                             }
                         }
                     }
