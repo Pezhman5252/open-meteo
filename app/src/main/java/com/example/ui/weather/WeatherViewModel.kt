@@ -1573,7 +1573,7 @@ class WeatherViewModel(
      * from then on the app makes ZERO ticket requests until the next ticket.
      * No polling, no push/FCM, no server-side queue — server cost is one KV
      * read per 15 min while a ticket awaits a reply (within the existing
-     * ticketget:<ip> 20/5min rate limit), then zero.
+     * ticketget:<ip> 60/5min rate limit), then zero.
      */
     fun maybeCheckTicketForNewUpdate() {
         val id = _ticketId.value

@@ -826,7 +826,9 @@ async function createTicket(request, env, allowedOrigins) {
     updated_at:  now,
     ip:          ip,
   };
-  await env.TICKETS.put(key, JSON.stringify(ticket));
+  await env.TICKETS.put(key, JSON.stringify(ticket), {
+    metadata: { created_at: now, status: "open" }
+  });
   // created_at is returned so the app can seed its "unread" watermark
   // (ticket_reply_seen_at) with the exact submission instant; without it the
   // app would fall back to its own clock.
@@ -882,26 +884,52 @@ async function listTickets(request, env, allowedOrigins) {
   const url   = new URL(request.url);
   const status = (url.searchParams.get("status") || "").trim();
   const limit = parseListLimit(url.searchParams.get("limit"), MAX_LIST_ITEMS);
+  const rawOffset = parseInt(url.searchParams.get("offset") || "0", 10);
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
 
-  const items = [];
+  // Ticket keys are random hex ids, so KV list order is not chronological.
+  // Collect lightweight metadata for all tickets (falling back to a read for
+  // legacy tickets written before metadata was stored), sort newest-first,
+  // then read only the requested page. This keeps newest tickets visible even
+  // after the first page fills up.
+  const entries = [];
   let cursor;
   do {
-    const result = await env.TICKETS.list({ prefix: TICKET_KEY_PREFIX, limit: 100, cursor });
+    const result = await env.TICKETS.list({ prefix: TICKET_KEY_PREFIX, limit: 1000, cursor });
     for (const key of result.keys) {
-      if (items.length >= MAX_LIST_ITEMS) break;
-      const raw = await env.TICKETS.get(key.name);
-      if (!raw) continue;
-      const t = ticketFromKV(key.name, raw);
-      if (!t) continue;
-      if (status && t.status !== status) continue;
-      items.push(t);
+      let meta = key.metadata;
+      if (!meta || typeof meta !== "object" || typeof meta.created_at !== "string") {
+        const raw = await env.TICKETS.get(key.name);
+        if (!raw) continue;
+        const t = ticketFromKV(key.name, raw);
+        if (!t) continue;
+        meta = { created_at: t.created_at || "", status: t.status };
+      }
+      const ticketStatus = meta.status || "open";
+      if (status && ticketStatus !== status) continue;
+      entries.push({ name: key.name, created_at: meta.created_at || "" });
     }
     cursor = result.cursor;
-  } while (cursor && items.length < MAX_LIST_ITEMS);
+  } while (cursor);
 
-  // newest first
-  items.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-  return json({ items: items.slice(0, limit), total: items.length }, 200, {}, request, allowedOrigins);
+  entries.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
+  const total = entries.length;
+  const pageKeys = entries.slice(offset, offset + limit);
+  const items = [];
+  for (const entry of pageKeys) {
+    const raw = await env.TICKETS.get(entry.name);
+    if (!raw) continue;
+    const t = ticketFromKV(entry.name, raw);
+    if (t) items.push(t);
+  }
+  const nextOffset = offset + pageKeys.length;
+  return json({
+    items,
+    total,
+    offset,
+    has_more: nextOffset < total,
+    next_offset: nextOffset
+  }, 200, {}, request, allowedOrigins);
 }
 
 // -------------------------------------------------------------
@@ -937,7 +965,9 @@ async function updateTicket(request, env, ticketId, allowedOrigins) {
     data.reply = ticketText(body.reply, TICKET_MAX_REPLY) || null;
   }
   data.updated_at = new Date().toISOString();
-  await env.TICKETS.put(key, JSON.stringify(data));
+  await env.TICKETS.put(key, JSON.stringify(data), {
+    metadata: { created_at: data.created_at || data.updated_at, status: data.status || "open" }
+  });
   return json({ success: true, ticket: ticketFromKV(ticketId, JSON.stringify(data)) }, 200, {}, request, allowedOrigins);
 }
 
@@ -2257,7 +2287,7 @@ function getAdminHTML() {
       <div x-show="activeTab === 'tickets'" class="card">
         <div class="card-head">
           <div class="card-title"><span class="card-title-dot"></span><span>تیکت‌های پشتیبانی</span></div>
-          <span class="card-meta" x-text="toPersianDigits(filteredTickets.length) + ' / ' + toPersianDigits(tickets.length)"></span>
+          <span class="card-meta" x-text="toPersianDigits(filteredTickets.length) + ' / ' + toPersianDigits(ticketTotal)"></span>
         </div>
 
         <div class="toolbar">
@@ -2357,6 +2387,13 @@ function getAdminHTML() {
                 </template>
               </table>
             </div>
+          </div>
+
+          <div class="load-more-wrap" x-show="ticketHasMore">
+            <button class="btn" @click="loadMoreTickets()" :disabled="ticketIsLoadingMore">
+              <span x-show="!ticketIsLoadingMore">بارگذاری بیشتر</span>
+              <span x-show="ticketIsLoadingMore" class="spinner"></span>
+            </button>
           </div>
         </div>
       </div>
@@ -2706,7 +2743,11 @@ function getAdminHTML() {
       subSearchTimeout: null,
 
       tickets: [],
+      ticketTotal: 0,
+      ticketOffset: 0,
+      ticketHasMore: false,
       ticketLoading: false,
+      ticketIsLoadingMore: false,
       ticketUnavailable: false,
       ticketSearchQuery: '',
       ticketFilter: 'all',
@@ -3091,21 +3132,45 @@ function getAdminHTML() {
       },
 
       // ---------- Tickets ----------
-      async loadTickets() {
-        if (this.ticketLoading) return;
-        this.ticketLoading = true;
+      async loadTickets(append = false) {
+        if (this.ticketLoading || this.ticketIsLoadingMore) return;
+        const isLoadingMore = append && this.ticketHasMore;
+        if (isLoadingMore) this.ticketIsLoadingMore = true;
+        else this.ticketLoading = true;
         try {
-          const res = await fetch('/api/tickets', { credentials: 'same-origin' });
+          const offset = append ? this.ticketOffset : 0;
+          const res = await fetch('/api/tickets?limit=20&offset=' + offset, { credentials: 'same-origin' });
           if (res.status === 401) { this.loggedIn = false; return; }
-          if (res.status === 503) { this.ticketUnavailable = true; this.tickets = []; return; }
+          if (res.status === 503) {
+            this.ticketUnavailable = true;
+            this.tickets = [];
+            this.ticketHasMore = false;
+            return;
+          }
           if (!res.ok) throw new Error('HTTP ' + res.status);
           const data = await res.json();
-          this.tickets = data.items || [];
+          const items = data.items || [];
+          if (append) {
+            const seen = new Set(this.tickets.map(t => t.id));
+            this.tickets = this.tickets.concat(items.filter(t => !seen.has(t.id)));
+          } else {
+            this.tickets = items;
+          }
+          this.ticketTotal = typeof data.total === 'number' ? data.total : this.tickets.length;
+          this.ticketOffset = typeof data.next_offset === 'number' ? data.next_offset : offset + items.length;
+          this.ticketHasMore = data.has_more || false;
           this.ticketUnavailable = false;
         } catch (e) {
-          this.showToast('خطا در بارگذاری تیکت‌ها', 'error');
+          if (!append) this.showToast('خطا در بارگذاری تیکت‌ها', 'error');
         } finally {
           this.ticketLoading = false;
+          this.ticketIsLoadingMore = false;
+        }
+      },
+
+      async loadMoreTickets() {
+        if (this.ticketHasMore && !this.ticketIsLoadingMore && !this.ticketLoading) {
+          await this.loadTickets(true);
         }
       },
 
@@ -3175,6 +3240,8 @@ function getAdminHTML() {
           });
           if (!res.ok) throw new Error('HTTP ' + res.status);
           this.tickets = this.tickets.filter(t => t.id !== tk.id);
+          this.ticketTotal = Math.max(0, this.ticketTotal - 1);
+          this.ticketOffset = Math.max(0, this.ticketOffset - 1);
           if (this.ticketDetailId === tk.id) this.ticketDetailId = null;
           this.showToast('تیکت حذف شد', 'success');
         } catch (e) {
@@ -3316,10 +3383,14 @@ function getAdminHTML() {
         this.codes = [];
         this.subscriptions = [];
         this.tickets = [];
+        this.ticketTotal = 0;
+        this.ticketOffset = 0;
+        this.ticketHasMore = false;
         this.ticketDetailId = null;
         this.ticketReplyDraft = '';
         this.ticketUnavailable = false;
         this.ticketLoading = false;
+        this.ticketIsLoadingMore = false;
         this.lastCreated = '';
         this.password = '';
         this.loginError = '';
