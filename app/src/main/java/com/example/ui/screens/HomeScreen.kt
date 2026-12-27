@@ -4522,7 +4522,7 @@ fun MountainHeroCard(
                                     onAltitudeSelected(step)
                                 }
                             },
-                            modifier = Modifier.width(150.dp),
+                            modifier = Modifier.width(146.dp),
                             shape = RoundedCornerShape(16.dp),
                             border = stepCardBorder,
                             colors = CardDefaults.cardColors(containerColor = stepCardBg)
