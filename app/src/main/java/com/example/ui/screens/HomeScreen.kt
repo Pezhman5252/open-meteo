@@ -2980,23 +2980,6 @@ fun MountainHeroCard(
     }
     val heroAlertLevel = heroAlert.level
 
-    // Dynamic Freezing Level Assessment
-    val freezingSummary = remember(freezingLevelHeight, mountain.altitude) {
-        val fLevel = freezingLevelHeight?.toInt()
-        when {
-            fLevel == null -> "تراز انجماد نامشخص است (داده دمای معتبر در دسترس نیست)"
-            fLevel >= mountain.altitude -> {
-                "تراز صفر درجه بالاتر از قله صعود است (مسیر صعود کاملاً بالای صفر درجه و عاری از یخبندان سطحی اتمسفری)"
-            }
-            fLevel <= 1000 -> {
-                "کل مخروط کوهستان زیر صفر درجه قرار دارد (یخبندان یکپارچه از کوهپایه تا قله)"
-            }
-            else -> {
-                "خط صفر درجه (تراز انجماد): ارتفاع ${PersianDateHelper.formatToPersianDigits(fLevel)} متر (از این ارتفاع به بالا جبهه‌های صخره‌ای مستعد انجماد و برف منجمد هستند)"
-            }
-        }
-    }
-
     // Generate altitudes in descending order: start from peak/summit altitude down to 1000m
     val altitudeSteps = remember(mountain.altitude) {
         val steps = mutableListOf<Int>()
@@ -3992,6 +3975,7 @@ fun MountainHeroCard(
                 val maxGaugeElevation = mountain.altitude.coerceAtLeast(minGaugeElevation + 1)
                 val rangeGauge = (maxGaugeElevation - minGaugeElevation).coerceAtLeast(1)
                 val markerRatio = ((activeAltitude - minGaugeElevation).coerceAtLeast(0) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
+                val freezeColor = if (isDark) Color(0xFF00FFE0) else Color(0xFF0E7490)
 
                 Column(
                     modifier = Modifier
@@ -4003,10 +3987,14 @@ fun MountainHeroCard(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.Explore,
                                 contentDescription = null,
@@ -4017,7 +4005,9 @@ fun MountainHeroCard(
                                 text = "نیم‌رخ ارتفاعی صعود:",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = getTextColor(0.85f)
+                                color = getTextColor(0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         
@@ -4031,7 +4021,8 @@ fun MountainHeroCard(
                                 text = "سنجش جاری: ${PersianDateHelper.formatToPersianDigits(activeAltitude)} متر",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Black,
-                                color = getAccentColor()
+                                color = getAccentColor(),
+                                maxLines = 1
                             )
                         }
                     }
@@ -4047,7 +4038,36 @@ fun MountainHeroCard(
                             .background(if (isDark) Color(0xFF090D14) else Color(0xFFE2E8F0))
                             .border(0.5.dp, getTextColor(0.08f), RoundedCornerShape(6.dp))
                     ) {
-                        // Background gradient for freeze zone (from freezingLevelHeight upwards)
+                        // Active progress fill up to activeAltitude
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(markerRatio.toFloat())
+                                .align(Alignment.CenterStart)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            colors = listOf(
+                                                Color(0xFF4A00E0).copy(alpha = 0.6f),
+                                                getAccentColor().copy(alpha = 0.9f)
+                                            )
+                                        )
+                                    )
+                            )
+                            // Thin needle marking the currently selected altitude on the climb
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .width(2.dp)
+                                    .align(Alignment.CenterEnd)
+                                    .background(getTextColor(0.9f))
+                            )
+                        }
+
+                        // Gradient overlay for freeze zone (from freezingLevelHeight upwards)
                         freezingLevelHeight?.takeIf { it < maxGaugeElevation }?.let { freezeHeight ->
                             val freezeStartRatio = ((freezeHeight - minGaugeElevation).coerceAtLeast(0.0) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
                             Box(
@@ -4066,22 +4086,6 @@ fun MountainHeroCard(
                             )
                         }
                         
-                        // Active progress fill up to activeAltitude
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(markerRatio.toFloat())
-                                .align(Alignment.CenterStart)
-                                .background(
-                                    Brush.horizontalGradient(
-                                        colors = listOf(
-                                            Color(0xFF4A00E0).copy(alpha = 0.6f),
-                                            getAccentColor().copy(alpha = 0.9f)
-                                        )
-                                    )
-                                )
-                        )
-                        
                         // Freezing level tick line mark on the bar
                         freezingLevelHeight?.takeIf {
                             it in (minGaugeElevation.toDouble()..maxGaugeElevation.toDouble())
@@ -4097,7 +4101,7 @@ fun MountainHeroCard(
                                     modifier = Modifier
                                         .fillMaxHeight()
                                         .width(2.5.dp)
-                                        .background(if (isDark) Color(0xFF00FFE0) else Color(0xFF0891B2))
+                                        .background(freezeColor)
                                         .align(Alignment.CenterEnd)
                                 )
                             }
@@ -4114,14 +4118,14 @@ fun MountainHeroCard(
                     ) {
                         Text(
                             text = "کوهپایه (${PersianDateHelper.formatToPersianDigits(minGaugeElevation)} متر)",
-                            fontSize = 8.5.sp,
-                            color = getTextColor(0.5f),
+                            fontSize = 9.5.sp,
+                            color = getTextColor(0.55f),
                             fontWeight = FontWeight.Bold
                         )
                         
                         Text(
                             text = "🏔️ قله (${PersianDateHelper.formatToPersianDigits(maxGaugeElevation)} متر)",
-                            fontSize = 8.5.sp,
+                            fontSize = 9.5.sp,
                             color = getTextColor(0.85f),
                             fontWeight = FontWeight.Black
                         )
@@ -4129,28 +4133,81 @@ fun MountainHeroCard(
                     
                     Spacer(modifier = Modifier.height(12.dp))
                     
-                    // Freezing summary text
+                    // Freezing level summary — tinted by route freeze state so the
+                    // mountaineer can read the risk at a glance without decoding an emoji.
+                    val freezeTitle: String
+                    val freezeDescription: String
+                    val freezeTint: Color
+                    if (freezingLevelHeight == null) {
+                        freezeTitle = "تراز انجماد نامشخص"
+                        freezeDescription = "داده دمای معتبر در دسترس نیست؛ وضعیت یخبندان مسیر را میدانی بررسی کنید."
+                        freezeTint = RiskPalette.tint(null, isDark)
+                    } else {
+                        val freezeLevel = freezingLevelHeight
+                        val freezeLevelText = PersianDateHelper.formatToPersianDigits(freezeLevel.toInt())
+                        when {
+                            freezeLevel > maxGaugeElevation.toDouble() -> {
+                                freezeTitle = "تراز انجماد: $freezeLevelText متر (بالاتر از قله)"
+                                freezeDescription = "کل مسیر صعود عاری از یخبندان سطحی است."
+                                freezeTint = RiskPalette.tint(RiskLevel.SAFE, isDark)
+                            }
+                            freezeLevel <= minGaugeElevation.toDouble() -> {
+                                freezeTitle = "تراز انجماد: $freezeLevelText متر (زیر کوهپایه)"
+                                freezeDescription = "یخبندان از کوهپایه تا قله؛ پوشش زمستانی و یخ‌شکن همراه داشته باشید."
+                                freezeTint = freezeColor
+                            }
+                            else -> {
+                                freezeTitle = "تراز انجماد: $freezeLevelText متر"
+                                freezeDescription = "از این ارتفاع به بالا احتمال یخبندان و برف منجمد؛ یخ‌شکن و پوشش زمستانی همراه داشته باشید."
+                                freezeTint = freezeColor
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.Black.copy(alpha = if (isDark) 0.15f else 0.02f))
-                            .padding(8.dp),
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(freezeTint.copy(alpha = if (isDark) 0.08f else 0.06f))
+                            .border(
+                                0.5.dp,
+                                freezeTint.copy(alpha = if (isDark) 0.20f else 0.18f),
+                                RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
-                        Text(
-                            text = "🚨",
-                            fontSize = 11.sp
-                        )
-                        Text(
-                            text = freezingSummary,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.55f),
-                            lineHeight = 14.sp,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(freezeTint.copy(alpha = if (isDark) 0.14f else 0.10f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = WeatherMetricIcons.Frost,
+                                contentDescription = null,
+                                tint = freezeTint,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = freezeTitle,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                color = freezeTint,
+                                lineHeight = 14.sp
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = freezeDescription,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = getTextColor(0.58f),
+                                lineHeight = 14.5.sp
+                            )
+                        }
                     }
                 }
 
