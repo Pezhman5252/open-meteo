@@ -313,7 +313,6 @@ fun HomeScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .statusBarsPadding()
             .testTag("home_screen_root")
     ) {
         when (val state = uiState) {

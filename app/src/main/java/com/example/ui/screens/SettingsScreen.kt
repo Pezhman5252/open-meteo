@@ -176,7 +176,6 @@ fun SettingsScreen(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
             .testTag("settings_screen_root")
     ) {
         // ===== Top bar =====
