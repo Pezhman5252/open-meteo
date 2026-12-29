@@ -12,7 +12,6 @@ import retrofit2.converter.moshi.MoshiConverterFactory
 import java.util.concurrent.TimeUnit
 
 object RetrofitHelper {
-    private const val DIRECT_OPEN_METEO_URL = "https://api.open-meteo.com/"
     private val BASE_URL: String = getBaseUrl()
 
     private fun getBaseUrl(): String {
@@ -21,11 +20,7 @@ object RetrofitHelper {
         } catch (e: Throwable) {
             null
         }
-        val finalUrl = if (configUrl.isNullOrBlank() || configUrl == "OPEN_METEO_BASE_URL" || configUrl.contains("MY_")) {
-            "https://mountain-weather-api.iranmountainweather.ir/"
-        } else {
-            if (configUrl.endsWith("/")) configUrl else "$configUrl/"
-        }
+        val finalUrl = ApiConfig.resolveWeatherProxyBaseUrl(configUrl)
         Log.d("RetrofitHelper", "Configured OpenMeteo Base URL: $finalUrl")
         return finalUrl
     }
@@ -67,7 +62,7 @@ object RetrofitHelper {
 
     val directApiService: OpenMeteoApiService by lazy {
         Retrofit.Builder()
-            .baseUrl(DIRECT_OPEN_METEO_URL)
+            .baseUrl(ApiConfig.DIRECT_OPEN_METEO_BASE_URL)
             .client(okHttpClient)
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()

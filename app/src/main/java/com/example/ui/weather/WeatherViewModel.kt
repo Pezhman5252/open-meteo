@@ -7,11 +7,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.MountainEntity
+import com.example.data.remote.ApiConfig
 import com.example.data.remote.OpenMeteoApiException
 import com.example.data.remote.WeatherResponse
 import com.example.data.repository.MountainRepository
 import com.example.data.repository.WeatherRepository
+import com.example.ui.util.BazaarUpdaterManager
 import com.example.ui.util.PersianDateHelper
+import com.farsitel.bazaar.updater.AutoUpdateState
+import com.farsitel.bazaar.updater.NewVersionState
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.File
@@ -63,7 +67,7 @@ class WeatherViewModel(
         buttonText = "ارتقاء به اشتراک طلایی از کافه‌بازار"
     )
 
-    // قیمت‌های آفلاین: بازتاب قیمت‌های فعلی ورکر ir-mountain-weather-billing.
+    // قیمت‌های آفلاین: بازتاب قیمت‌های فعلی ورکر ir-mountain-weather-billing-v2.
     // منبع اصلی و زنده قیمت همیشه /api/billing/plans است (بدون آپدیت اپ تغییر می‌کند)؛
     // این مقادیر فقط برای اولین اجرا/آفلاین هستند و باید هنگام تغییر قیمت در ورکر به‌روز شوند.
     private val defaultPlans = mapOf(
@@ -87,7 +91,7 @@ class WeatherViewModel(
             discountBadge = "۱۰٪ تخفیف",
             badgeType = "red",
             originalPriceText = "۵۳۰،۰۰۰ ت",
-            isPopular = true
+            isPopular = false
         ),
         "annual" to SubscriptionPlanConfig(
             productId = "annual_gold_sub",
@@ -325,9 +329,13 @@ class WeatherViewModel(
     private val _ticketLookupState = MutableStateFlow<TicketLookupUiState>(TicketLookupUiState.Idle)
     val ticketLookupState = _ticketLookupState.asStateFlow()
 
-    // Bazaar update reminder (soft, dismissible, at most once a day per candidate version)
-    private val _updateReminderVersion = MutableStateFlow(0L)
-    val updateReminderVersion = _updateReminderVersion.asStateFlow()
+    // Bazaar update reminder (soft, dismissible, at most once a day per reminder state)
+    private val _updateReminderState = MutableStateFlow<NewVersionState?>(null)
+    val updateReminderState = _updateReminderState.asStateFlow()
+
+    // Bazaar Auto Update status shown in Settings. null = query in progress.
+    private val _bazaarAutoUpdateState = MutableStateFlow<AutoUpdateState?>(null)
+    val bazaarAutoUpdateState = _bazaarAutoUpdateState.asStateFlow()
 
     fun resetTicketUiState() {
         _ticketUiState.value = TicketUiState.Idle
@@ -338,66 +346,56 @@ class WeatherViewModel(
     }
 
     /**
-     * «بررسی به‌روزبودن برنامه» (راهنمای رسمی بازار): bind کوتاه به سرویس
-     * بازار، پرسیدن آخرین versionCode و مقایسه با نسخه‌ی نصب‌شده.
-     * فقط یک بار در روز (برای هر نسخه‌ی جدید) و کاملاً بی‌صدا در خطا/نبود بازار.
+     * «بررسی به‌روزبودن برنامه» از طریق BazaarUpdater SDK: بازار خودش
+     * وجود نسخه‌ی جدید یا دانلودشدن آن را برمی‌گرداند. نمایش یادآور
+     * با سیاست «یک بار در روز / تغییر وضعیت به دانلودشده» انجام می‌شود
+     * و در خطا/نبود بازار کاملاً بی‌صدا است.
      */
     fun checkForBazaarUpdate(activity: android.app.Activity) {
-        val pkg = activity.packageName
-        val appVersionCode = try {
-            val pi = activity.packageManager.getPackageInfo(pkg, 0)
-            if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt() else pi.versionCode
-        } catch (e: Exception) {
-            null
-        } ?: return
-        viewModelScope.launch {
-            val candidate = runCatching {
-                com.example.ui.util.BazaarUpdateChecker.checkLatestVersionCode(activity, pkg)
-            }.getOrNull()
-            if (candidate == null) {
-                Log.d("WeatherViewModel", "Bazaar update check: no answer (Bazaar absent / not bound). Silent.")
-                return@launch // بازار نیست / پاسخ نبود -> سکوت
-            }
-            Log.d("WeatherViewModel", "Bazaar update check: candidate=$candidate current=$appVersionCode")
-            val dismissed = settingsDataStore.updateDismissedVersion.first()
-            val lastShown = settingsDataStore.updateLastShownAt.first()
-            if (com.example.ui.util.BazaarUpdateChecker.shouldShowUpdateReminder(
-                    candidateVersionCode = candidate,
-                    currentVersionCode = appVersionCode,
-                    dismissedVersionCode = dismissed,
-                    lastShownAtMillis = lastShown,
-                    nowMillis = System.currentTimeMillis()
-                )) {
-                _updateReminderVersion.value = candidate
-                settingsDataStore.markUpdateShown(candidate)
+        BazaarUpdaterManager.checkForUpdate(activity) { state ->
+            viewModelScope.launch {
+                val lastShown = settingsDataStore.updateLastShownAt.first()
+                val lastState = settingsDataStore.updateLastNotifiedState.first()
+                if (BazaarUpdaterManager.shouldShowUpdateReminder(
+                        candidateState = state,
+                        lastShownState = lastState,
+                        lastShownAtMillis = lastShown,
+                        nowMillis = System.currentTimeMillis()
+                    )
+                ) {
+                    _updateReminderState.value = state
+                    settingsDataStore.markUpdateShown(state.name)
+                }
             }
         }
     }
 
-    /** «بعداً» — همان نسخه دیگر تا یک روز دیگر پیشنهاد نمی‌شود. */
+    /** «بعداً» — همان وضعیت یادآوری تا یک روز دیگر پیشنهاد نمی‌شود. */
     fun dismissUpdateReminder() {
-        _updateReminderVersion.value = 0L
+        _updateReminderState.value = null
     }
 
-    /** «به‌روزرسانی» — ارجاع به صفحه‌ی اپ در کافه‌بازار. */
-    fun openBazaarPage(activity: android.app.Activity) {
-        _updateReminderVersion.value = 0L
-        runCatching {
-            val intent = android.content.Intent(
-                android.content.Intent.ACTION_VIEW,
-                android.net.Uri.parse("market://details?id=${activity.packageName}")
-            )
-            activity.startActivity(intent)
-        }.onFailure {
-            // بازار روی این دستگاه نیست -> صفحه‌ی وب بازار
-            runCatching {
-                val web = android.content.Intent(
-                    android.content.Intent.ACTION_VIEW,
-                    android.net.Uri.parse("https://cafebazaar.ir/app/${activity.packageName}")
-                )
-                activity.startActivity(web)
-            }
+    /** «به‌روزرسانی/نصب» — اجرای جریان به‌روزرسانی درون‌برنامه‌ای BazaarUpdater. */
+    fun updateFromBazaar(activity: android.app.Activity) {
+        val state = _updateReminderState.value
+        _updateReminderState.value = null
+        when (state) {
+            NewVersionState.NEW_VERSION_DOWNLOADED ->
+                BazaarUpdaterManager.installDownloadedUpdate(activity)
+            else -> BazaarUpdaterManager.startUpdate(activity)
         }
+    }
+
+    /** بررسی وضعیت «به‌روزرسانی خودکار» کافه‌بازار برای نمایش در تنظیمات. */
+    fun refreshBazaarAutoUpdateState(context: android.content.Context) {
+        BazaarUpdaterManager.checkAutoUpdateState(context) { state ->
+            _bazaarAutoUpdateState.value = state
+        }
+    }
+
+    /** باز کردن صفحه‌ی فعال‌سازی به‌روزرسانی خودکار در کافه‌بازار. */
+    fun enableBazaarAutoUpdate(context: android.content.Context) {
+        BazaarUpdaterManager.enableAutoUpdate(context)
     }
 
     fun resetActivationUiState() {
@@ -530,9 +528,9 @@ class WeatherViewModel(
 
     companion object {
         // URL پیشفرض همگامسازی اطلس = ورکر mountain-api (دیتابیس قلل)؛
-        // mountain-weather-api پروکسی Open-Meteo است و پاسخ / آن شکل MountainSyncResponse ندارد.
-        const val PRODUCTION_WORKER_URL = "https://mountain-api.iranmountainweather.ir/"
-        const val BILLING_WORKER_URL = "https://ir-mountain-weather-billing.iranmountainweather.ir/"
+        // mountain-weather-api-v2 پروکسی Open-Meteo است و پاسخ / آن شکل MountainSyncResponse ندارد.
+        const val PRODUCTION_WORKER_URL = ApiConfig.ATLAS_SYNC_URL
+        const val BILLING_WORKER_URL = ApiConfig.BILLING_BASE_URL
         // «پاسخ جدید از پشتیبانی» — حداقل فاصله‌ی زمانی بین دو چک بی‌صدا
         // (throttling). فقط وقتی تیکتِ arm‌شده‌ی فعال وجود دارد و اپ foreground
         // است اجرا می‌شود؛ بعد از دیده‌شدن پاسخ، درخواست صفر می‌شود.
@@ -543,7 +541,7 @@ class WeatherViewModel(
         context.getSharedPreferences("mountain_sync_prefs", android.content.Context.MODE_PRIVATE)
 
     fun getSyncUrl(context: android.content.Context): String {
-        return getPrefs(context).getString("sync_url", PRODUCTION_WORKER_URL) ?: PRODUCTION_WORKER_URL
+        return ApiConfig.resolveAtlasSyncUrl(getPrefs(context).getString("sync_url", null))
     }
 
     fun setSyncUrl(context: android.content.Context, url: String) {
@@ -551,7 +549,7 @@ class WeatherViewModel(
     }
 
     fun getBillingUrl(context: android.content.Context): String {
-        return getPrefs(context).getString("billing_url", BILLING_WORKER_URL) ?: BILLING_WORKER_URL
+        return ApiConfig.resolveBillingUrl(getPrefs(context).getString("billing_url", null))
     }
 
     fun setBillingUrl(context: android.content.Context, url: String) {
@@ -1269,7 +1267,7 @@ class WeatherViewModel(
 
         viewModelScope.launch {
             try {
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/verify"
+                val url = ApiConfig.activationUrl("api/verify")
                 val moshi = Moshi.Builder()
                     .add(KotlinJsonAdapterFactory())
                     .build()
@@ -1383,7 +1381,7 @@ class WeatherViewModel(
         _ticketUiState.value = TicketUiState.Loading
         viewModelScope.launch {
             try {
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/tickets"
+                val url = ApiConfig.activationUrl("api/tickets")
                 val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
 
                 val deviceInfo = mapOf(
@@ -1505,7 +1503,7 @@ class WeatherViewModel(
         _ticketLookupState.value = TicketLookupUiState.Loading
         viewModelScope.launch {
             try {
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/tickets/" + id
+                val url = ApiConfig.activationUrl("api/tickets/$id")
                 val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
                 val client = okhttp3.OkHttpClient.Builder()
                     .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
@@ -1575,7 +1573,7 @@ class WeatherViewModel(
      * from then on the app makes ZERO ticket requests until the next ticket.
      * No polling, no push/FCM, no server-side queue — server cost is one KV
      * read per 15 min while a ticket awaits a reply (within the existing
-     * ticketget:<ip> 20/5min rate limit), then zero.
+     * ticketget:<ip> 60/5min rate limit), then zero.
      */
     fun maybeCheckTicketForNewUpdate() {
         val id = _ticketId.value
@@ -1591,7 +1589,7 @@ class WeatherViewModel(
                 // Reply text the user last saw — compares with the fetched reply
                 // to word the alert (new reply vs. status-only change).
                 val seenReply = settingsDataStore.ticketReplySeenReply.first()
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/tickets/" + id
+                val url = ApiConfig.activationUrl("api/tickets/$id")
                 val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
                 val client = okhttp3.OkHttpClient.Builder()
                     .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
@@ -1689,7 +1687,7 @@ class WeatherViewModel(
             Log.d("WeatherViewModel", "Local activation info found. Checking subscription status on server...")
 
             try {
-                val url = "https://activation-codes-admin.iranmountainweather.ir/api/check-subscription"
+                val url = ApiConfig.activationUrl("api/check-subscription")
                 val moshi = Moshi.Builder()
                     .add(KotlinJsonAdapterFactory())
                     .build()

@@ -1,6 +1,7 @@
 package com.example
 
-import com.example.ui.util.BazaarUpdateChecker
+import com.example.ui.util.BazaarUpdaterManager
+import com.farsitel.bazaar.updater.NewVersionState
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -8,73 +9,110 @@ import org.junit.Test
 /**
  * Pure-JVM tests for the Bazaar update-reminder policy
  * (the only logic that decides WHETHER to show the dialog —
- * the bind/service part is exercised live on device).
+ * the SDK service calls are exercised live on device).
  */
 class BazaarUpdateReminderPolicyTest {
 
     private val now = 1_000_000_000_000L
-    private val current = 5
 
     @Test
-    fun `no answer from bazaar means no reminder`() {
-        // -1 = "no update / app not on bazaar"; 0 = treated as absent
-        assertFalse(BazaarUpdateChecker.shouldShowUpdateReminder(-1, current, "", 0L, now))
-        assertFalse(BazaarUpdateChecker.shouldShowUpdateReminder(0, current, "", 0L, now))
-    }
-
-    @Test
-    fun `candidate not newer than installed means no reminder`() {
-        assertFalse(BazaarUpdateChecker.shouldShowUpdateReminder(current.toLong(), current, "", 0L, now))
-        assertFalse(BazaarUpdateChecker.shouldShowUpdateReminder((current - 1).toLong(), current, "", 0L, now))
-    }
-
-    @Test
-    fun `newer candidate never shown means reminder`() {
-        assertTrue(BazaarUpdateChecker.shouldShowUpdateReminder((current + 1).toLong(), current, "", 0L, now))
-    }
-
-    @Test
-    fun `dismissed candidate is not repeated within one day`() {
-        val dismissed = (current + 1).toLong()
-        val oneHourAgo = now - 60 * 60 * 1000L
+    fun `no update state means no reminder`() {
         assertFalse(
-            BazaarUpdateChecker.shouldShowUpdateReminder(dismissed, current, dismissed.toString(), oneHourAgo, now)
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.NO_NEW_VERSION, "", 0L, now
+            )
+        )
+        assertFalse(
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.UNKNOWN, "", 0L, now
+            )
         )
     }
 
     @Test
-    fun `dismissed candidate comes back after one full day`() {
-        val dismissed = (current + 1).toLong()
-        val oneDayPlusOneSec = now - (BazaarUpdateChecker.DAY_MS + 1000L)
+    fun `available update never shown means reminder`() {
         assertTrue(
-            BazaarUpdateChecker.shouldShowUpdateReminder(dismissed, current, dismissed.toString(), oneDayPlusOneSec, now)
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.NEW_VERSION_AVAILABLE, "", 0L, now
+            )
+        )
+    }
+
+    @Test
+    fun `available update shown once is not repeated within one day`() {
+        val oneHourAgo = now - 60 * 60 * 1000L
+        assertFalse(
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.NEW_VERSION_AVAILABLE,
+                NewVersionState.NEW_VERSION_AVAILABLE.name,
+                oneHourAgo,
+                now
+            )
+        )
+    }
+
+    @Test
+    fun `available update comes back after one full day`() {
+        val oneDayPlusOneSec = now - (BazaarUpdaterManager.DAY_MS + 1000L)
+        assertTrue(
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.NEW_VERSION_AVAILABLE,
+                NewVersionState.NEW_VERSION_AVAILABLE.name,
+                oneDayPlusOneSec,
+                now
+            )
         )
     }
 
     @Test
     fun `exactly one day elapsed is enough to re-remind`() {
-        val dismissed = (current + 1).toLong()
-        val exactlyOneDay = now - BazaarUpdateChecker.DAY_MS
+        val exactlyOneDay = now - BazaarUpdaterManager.DAY_MS
         assertTrue(
-            BazaarUpdateChecker.shouldShowUpdateReminder(dismissed, current, dismissed.toString(), exactlyOneDay, now)
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.NEW_VERSION_AVAILABLE,
+                NewVersionState.NEW_VERSION_AVAILABLE.name,
+                exactlyOneDay,
+                now
+            )
         )
     }
 
     @Test
-    fun `a different newer version always reminds even if old one was dismissed yesterday`() {
-        // user dismissed v6 yesterday; v7 now -> remind immediately
-        val yesterday = now - BazaarUpdateChecker.DAY_MS
+    fun `download completion reminds immediately even if available was dismissed today`() {
+        val oneHourAgo = now - 60 * 60 * 1000L
         assertTrue(
-            BazaarUpdateChecker.shouldShowUpdateReminder(7L, current, "6", yesterday, now)
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.NEW_VERSION_DOWNLOADED,
+                NewVersionState.NEW_VERSION_AVAILABLE.name,
+                oneHourAgo,
+                now
+            )
         )
     }
 
     @Test
-    fun `bigger jump while a smaller one is dismissed still reminds`() {
-        // dismissed v6 an hour ago, but market now has v8
-        val hourAgo = now - 60 * 60 * 1000L
+    fun `downloaded reminder shown once is not repeated within one day`() {
+        val oneHourAgo = now - 60 * 60 * 1000L
+        assertFalse(
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.NEW_VERSION_DOWNLOADED,
+                NewVersionState.NEW_VERSION_DOWNLOADED.name,
+                oneHourAgo,
+                now
+            )
+        )
+    }
+
+    @Test
+    fun `downloaded reminder comes back after one day`() {
+        val yesterday = now - BazaarUpdaterManager.DAY_MS
         assertTrue(
-            BazaarUpdateChecker.shouldShowUpdateReminder(8L, current, "6", hourAgo, now)
+            BazaarUpdaterManager.shouldShowUpdateReminder(
+                NewVersionState.NEW_VERSION_DOWNLOADED,
+                NewVersionState.NEW_VERSION_DOWNLOADED.name,
+                yesterday,
+                now
+            )
         )
     }
 }

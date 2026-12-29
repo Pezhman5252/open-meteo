@@ -37,7 +37,7 @@ class SettingsDataStore(private val context: Context) {
         // REPLY apart from a STATUS-ONLY change (drives badge/snackbar text).
         val TICKET_REPLY_SEEN_REPLY = stringPreferencesKey("ticket_reply_seen_reply")
         val UPDATE_LAST_SHOWN_AT = longPreferencesKey("update_last_shown_at")
-        val UPDATE_DISMISSED_VERSION = stringPreferencesKey("update_dismissed_version")
+        val UPDATE_LAST_NOTIFIED_STATE = stringPreferencesKey("update_last_notified_state")
     }
 
     val isPremium: Flow<Boolean> = context.settingsDataStore.data
@@ -95,9 +95,9 @@ class SettingsDataStore(private val context: Context) {
             preferences[UPDATE_LAST_SHOWN_AT] ?: 0L
         }
 
-    val updateDismissedVersion: Flow<String> = context.settingsDataStore.data
+    val updateLastNotifiedState: Flow<String> = context.settingsDataStore.data
         .map { preferences ->
-            preferences[UPDATE_DISMISSED_VERSION] ?: ""
+            preferences[UPDATE_LAST_NOTIFIED_STATE] ?: ""
         }
 
     suspend fun setTicketId(id: String) {
@@ -147,11 +147,11 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
-    /** Called when the update reminder is shown OR dismissed for a candidate version. */
-    suspend fun markUpdateShown(candidateVersionCode: Long) {
+    /** Called when the update reminder is shown for an update state. */
+    suspend fun markUpdateShown(candidateState: String) {
         context.settingsDataStore.edit { preferences ->
             preferences[UPDATE_LAST_SHOWN_AT] = System.currentTimeMillis()
-            preferences[UPDATE_DISMISSED_VERSION] = candidateVersionCode.toString()
+            preferences[UPDATE_LAST_NOTIFIED_STATE] = candidateState
         }
     }
 

@@ -429,8 +429,8 @@ object AstronomicalCalculator {
                 }
 
                 val exactLocalHour = (tLow + tHigh) / 2.0
-                // Convert back to UTC to fit the existing code expectations
-                val exactUT = exactLocalHour - tzOffset
+                // Convert back to UTC and normalize to the documented 0..24 contract.
+                val exactUT = normalizeHour(exactLocalHour - tzOffset)
                 if (yPrev < 0.0) {
                     if (riseUT == null) riseUT = exactUT
                 } else {
@@ -552,8 +552,9 @@ object AstronomicalCalculator {
 
     // ---------- UTILITY: Formatting ----------
     fun formatFractionalHour(hourFraction: Double?): String {
-        if (hourFraction == null) return "--:--"
+        if (hourFraction == null || !hourFraction.isFinite()) return "--:--"
         val normalized = normalizeHour(hourFraction)
+        if (!normalized.isFinite()) return "--:--"
         var h = floor(normalized).toInt()
         // گرد کردن دقیقه‌ها می‌تواند به ۶۰ برسد؛ ساعت باید حمل (carry) شود (23:59.7 → 00:00 نه 23:00)
         var m = round((normalized - floor(normalized)) * 60.0).toInt()

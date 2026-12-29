@@ -1,14 +1,18 @@
 package com.example.ui.theme
 
+import android.app.Activity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.core.view.WindowCompat
 
 // Premium, ultra-high-contrast Dark Palette designed for dark trailheads, tents, and night navigation
 private val DarkColorScheme = darkColorScheme(
@@ -123,6 +127,19 @@ fun MyApplicationTheme(
 ) {
     val baseColorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
     val colorScheme = animateColorScheme(baseColorScheme)
+
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            // Keep status/navigation bar icons readable against the app's own
+            // theme, independent of the device's system dark-mode setting.
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !darkTheme
+                isAppearanceLightNavigationBars = !darkTheme
+            }
+        }
+    }
 
     MaterialTheme(
         colorScheme = colorScheme,

@@ -41,6 +41,7 @@ secretsGradlePlugin = "2.0.1"
 detekt = "1.23.8"
 ktlintGradle = "14.2.0"
 desugarJdkLibs = "2.1.5"
+bazaarUpdater = "1.2.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -92,6 +93,7 @@ roborazzi-junit-rule = { group = "io.github.takahirom.roborazzi", name = "robora
 firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
 firebase-ai = { group = "com.google.firebase", name = "firebase-ai" }
 poolakey = { group = "com.github.cafebazaar.Poolakey", name = "poolakey", version = "2.2.0" }
+bazaar-updater = { group = "com.github.cafebazaar", name = "bazaarUpdater", version.ref = "bazaarUpdater" }
 desugar-jdk-libs = { group = "com.android.tools", name = "desugar_jdk_libs", version.ref = "desugarJdkLibs" }
 
 [plugins]

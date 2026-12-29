@@ -6,6 +6,7 @@ import com.example.data.remote.HourlyData
 import com.example.data.remote.Minutely15Data
 import com.example.data.remote.WeatherUnits
 import com.example.ui.util.MountaineeringHelper
+import com.example.ui.util.SafetyStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -126,6 +127,45 @@ class MountaineeringSafetyLogicTest {
             "LP=25 J/kg must not be classified as extreme lightning risk",
             report.lightningRisk < 80
         )
+    }
+
+    @Test
+    fun testMinutely15Risk_missingDataIsUnknownNotSafe() {
+        // No minutely15 and no usable hourly index -> short-term state is unknown.
+        val greenFallback = MountaineeringHelper.analyzeMinutely15Risk(
+            minutely15 = null,
+            altitude = 3000,
+            currentTime = "2026-08-15T12:00",
+            hourly = null,
+            hourlyIndex = -1,
+            overallStatus = SafetyStatus.GREEN,
+            maxIndividualRisk = 0
+        )
+        assertEquals("نامشخص", greenFallback.immediateRiskLevel)
+        assertEquals("داده‌های کوتاه‌مدت در دسترس نیست.", greenFallback.sourceWarning)
+
+        // Existing red/yellow escalation is preserved when the engine has a warning.
+        val yellowFallback = MountaineeringHelper.analyzeMinutely15Risk(
+            minutely15 = null,
+            altitude = 3000,
+            currentTime = "2026-08-15T12:00",
+            hourly = null,
+            hourlyIndex = -1,
+            overallStatus = SafetyStatus.YELLOW,
+            maxIndividualRisk = 35
+        )
+        assertEquals("متوسط", yellowFallback.immediateRiskLevel)
+
+        val redFallback = MountaineeringHelper.analyzeMinutely15Risk(
+            minutely15 = null,
+            altitude = 3000,
+            currentTime = "2026-08-15T12:00",
+            hourly = null,
+            hourlyIndex = -1,
+            overallStatus = SafetyStatus.RED,
+            maxIndividualRisk = 80
+        )
+        assertEquals("بسیار بالا", redFallback.immediateRiskLevel)
     }
 
     @Test

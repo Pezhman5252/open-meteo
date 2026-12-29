@@ -27,7 +27,7 @@ const STORAGE_TTL_FORECAST = 86400; // ۱ روز
 const STORAGE_TTL_ARCHIVE = 86400 * 7; // ۷ روز
 const STORAGE_TTL_GEOCODING = 86400 * 7; // ۷ روز
 
-const REQUEST_TIMEOUT_MS = 5000; // 5 ثانیه
+const REQUEST_TIMEOUT_MS = 12000; // 12 ثانیه
 
 const TARGET_DOMAINS = {
   forecast: "https://api.open-meteo.com",
@@ -100,31 +100,57 @@ export default {
       return new Response(JSON.stringify({ error: true, reason: "Method not allowed" }), {
         status: 405,
         headers: { 
-          "Content-Type": "application/json", 
+          "Content-Type": "application/json",
+          "Allow": "GET, HEAD, OPTIONS",
+          "Cache-Control": "no-store",
           ...CORS_HEADERS, 
           ...SECURITY_HEADERS 
         }
       });
     }
 
-    // تشخیص نوع درخواست و انتخاب دامنه و TTL مناسب
-    let targetBaseUrl = TARGET_DOMAINS.forecast;
-    let freshnessTTL = FORECAST_FRESHNESS_TTL;
-    let storageTTL = STORAGE_TTL_FORECAST;
-    const pathname = url.pathname;
-    
-    if (pathname.startsWith("/v1/archive")) {
-      targetBaseUrl = TARGET_DOMAINS.archive;
-      freshnessTTL = ARCHIVE_FRESHNESS_TTL;
-      storageTTL = STORAGE_TTL_ARCHIVE;
-    } else if (pathname.startsWith("/v1/search")) {
-      targetBaseUrl = TARGET_DOMAINS.geocoding;
-      freshnessTTL = GEOCODING_FRESHNESS_TTL;
-      storageTTL = STORAGE_TTL_GEOCODING;
+    // تشخیص نوع درخواست و انتخاب دامنه و TTL مناسب.
+    // فقط مسیرهای مشخص‌شده مجازند؛ بدون allowlist مسیرهایی مثل //evil.com
+    // می‌توانند resolve شده و به میزبان دلخواه پروکسی شوند.
+    const normalizedPath = url.pathname.length > 1 && url.pathname.endsWith("/")
+      ? url.pathname.slice(0, -1)
+      : url.pathname;
+    const ROUTES = {
+      "/v1/forecast": {
+        baseUrl: TARGET_DOMAINS.forecast,
+        freshnessTTL: FORECAST_FRESHNESS_TTL,
+        storageTTL: STORAGE_TTL_FORECAST
+      },
+      "/v1/archive": {
+        baseUrl: TARGET_DOMAINS.archive,
+        freshnessTTL: ARCHIVE_FRESHNESS_TTL,
+        storageTTL: STORAGE_TTL_ARCHIVE
+      },
+      "/v1/search": {
+        baseUrl: TARGET_DOMAINS.geocoding,
+        freshnessTTL: GEOCODING_FRESHNESS_TTL,
+        storageTTL: STORAGE_TTL_GEOCODING
+      }
+    };
+    const route = ROUTES[normalizedPath];
+    if (!route) {
+      return new Response(JSON.stringify({ error: true, reason: "Not Found" }), {
+        status: 404,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          ...CORS_HEADERS,
+          ...SECURITY_HEADERS
+        }
+      });
     }
 
+    const targetBaseUrl = route.baseUrl;
+    const freshnessTTL = route.freshnessTTL;
+    const storageTTL = route.storageTTL;
+
     // ساخت URL مقصد (Open-Meteo)
-    const targetUrl = new URL(pathname + url.search, targetBaseUrl);
+    const targetUrl = new URL(normalizedPath + url.search, targetBaseUrl);
     
     // ساخت کلید کش نرمال‌سازی شده
     const normalizedKeyUrl = getNormalizedUrl(request);
@@ -173,8 +199,7 @@ export default {
         headers: {
           "User-Agent": request.headers.get("User-Agent") || "Mountain-Weather-Secure-Proxy/1.0",
           // هدر Accept ثابت روی JSON برای جلوگیری از کش شدن فرمت‌های دیگر (مانند CSV)
-          "Accept": "application/json",
-          "Accept-Encoding": "gzip" // درخواست فشرده‌سازی از سرور اصلی
+          "Accept": "application/json"
         },
         signal: controller.signal,
         redirect: "follow"
@@ -209,16 +234,27 @@ export default {
           });
         }
         // در غیر این صورت (سایر خطاهای ۴xx) خطا را به کاربر برگردان
-        return addHeaders(response, { "X-Cache-Status": "ERROR - Upstream Failed" });
+        return addHeaders(response, {
+          "X-Cache-Status": "ERROR - Upstream Failed",
+          "Cache-Control": "no-store"
+        });
       }
 
       // 4. ذخیره در کش با TTL طولانی (برای مواقع اضطراری)
-      const responseToCache = response.clone();
-      responseToCache.headers.set("Cache-Control", `public, max-age=${storageTTL}`);
+      const cacheHeaders = new Headers(response.headers);
+      // هدرهای Response ناشی از fetch() در Cloudflare Workers غیرقابل تغییر
+      // (Immutable) هستند؛ باید از Headers جدید استفاده شود، وگرنه هر درخواست موفق ۵۰۴ می‌شود.
+      cacheHeaders.set("Cache-Control", `public, max-age=${storageTTL}`);
       // ثبت زمان دقیق برای محاسبات Freshness در آینده
-      responseToCache.headers.set("X-Cached-At", new Date().toUTCString());
+      cacheHeaders.set("X-Cached-At", new Date().toUTCString());
       // استفاده از Vary استاندارد برای مدیریت فشردهسازی توسط Edge
-      responseToCache.headers.set("Vary", "Accept-Encoding");
+      cacheHeaders.set("Vary", "Accept-Encoding");
+
+      const responseToCache = new Response(response.clone().body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: cacheHeaders
+      });
       
       ctx.waitUntil(
         cache.put(cacheKey, responseToCache).catch(e => console.error("Cache write failed", e))
@@ -252,11 +288,16 @@ export default {
       }
 
       // اگر کشی در دسترس نباشد، خطای 504 را با پیام مناسب برگردان
-      const msg = error.name === "AbortError" ? "Gateway Timeout (5s limit)" : "Network Unreachable";
+      const msg = error.name === "AbortError"
+        ? `Gateway Timeout (${REQUEST_TIMEOUT_MS / 1000}s limit)`
+        : "Network Unreachable";
       return addHeaders(new Response(JSON.stringify({ error: true, reason: msg }), {
         status: 504,
         headers: { "Content-Type": "application/json" }
-      }), { "X-Cache-Status": "ERROR - No Cache Available" });
+      }), {
+        "X-Cache-Status": "ERROR - No Cache Available",
+        "Cache-Control": "no-store"
+      });
     }
   }
 };

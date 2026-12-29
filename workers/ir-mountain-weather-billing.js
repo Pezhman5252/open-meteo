@@ -1,37 +1,39 @@
 /**
  * Cloudflare Worker for Iran Mountain Weather - Subscription & Promo Management
- * 
+ *
  * This worker manages subscription plans and promo card configurations in real-time.
  * It is fully compatible with both the updated unified response format (BillingConfigResponse)
  * and legacy map-based parsing in older client versions.
  */
 
-addEventListener('fetch', event => {
-  event.respondWith(handleRequest(event.request))
-})
+export default {
+  async fetch(request, env, ctx) {
+    return handleRequest(request);
+  }
+};
 
 async function handleRequest(request) {
-  const url = new URL(request.url)
-  const path = url.pathname
+  const url = new URL(request.url);
+  const path = url.pathname;
 
   // CORS headers for secure, dynamic communication
   const corsHeaders = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Accept, User-Agent',
-    'Content-Type': 'application/json; charset=utf-8'
-  }
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Accept, User-Agent",
+    "Access-Control-Max-Age": "86400"
+  };
 
   // Handle preflight OPTIONS request
-  if (request.method === 'OPTIONS') {
+  if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
       headers: corsHeaders
-    })
+    });
   }
 
   // Routing for Billing and Promo Endpoint
-  if (path === '/api/billing/plans') {
+  if (path === "/api/billing/plans" && (request.method === "GET" || request.method === "HEAD")) {
     // Dynamic Pricing and Promo Data Configuration
     const data = {
       // 1. Subscription Plans Configuration (rendered in BillingDialog)
@@ -44,7 +46,8 @@ async function handleRequest(request) {
           priceValue: 179000,
           discountBadge: null,
           badgeType: null,
-          originalPriceText: null
+          originalPriceText: null,
+          isPopular: false
         },
         seasonal: {
           productId: "seasonal_gold_sub",
@@ -54,7 +57,8 @@ async function handleRequest(request) {
           priceValue: 479000,
           discountBadge: "۱۰٪ تخفیف",
           badgeType: "red",
-          originalPriceText: "۵۳۰،۰۰۰ ت" // Strike-through original price
+          originalPriceText: "۵۳۰،۰۰۰ ت", // Strike-through original price
+          isPopular: false
         },
         annual: {
           productId: "annual_gold_sub",
@@ -76,21 +80,42 @@ async function handleRequest(request) {
         description: "با خرید اشتراک طلایی صعود، امکانات رادار ریسک حاد قله (بهمن، رعد و برق و سرمازدگی)، ترازهای ارتفاعی پیشرفته و پیش‌بینی ۱۶ روزه را باز کنید.",
         buttonText: "ارتقاء به اشتراک طلایی از کافه‌بازار"
       }
-    }
+    };
 
-    return new Response(JSON.stringify(data, null, 2), {
+    const body = request.method === "HEAD" ? null : JSON.stringify(data, null, 2);
+    return new Response(body, {
       status: 200,
       headers: {
         ...corsHeaders,
-        // قیمتها باید همیشه تازه باشند؛ اپ هم با ?t= کش‌شکن میخواند
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+        // قیمت‌ها باید همیشه تازه باشند؛ اپ هم با ?t= کش‌شکن می‌خواند
         "Cache-Control": "no-cache, no-store, must-revalidate"
       }
-    })
+    });
+  }
+
+  if (path === "/api/billing/plans") {
+    return new Response(JSON.stringify({ error: "Method Not Allowed" }), {
+      status: 405,
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json; charset=utf-8",
+        "Allow": "GET, HEAD, OPTIONS",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff"
+      }
+    });
   }
 
   // Fallback for unknown endpoints
   return new Response(JSON.stringify({ error: "Not Found" }), {
     status: 404,
-    headers: corsHeaders
-  })
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
 }

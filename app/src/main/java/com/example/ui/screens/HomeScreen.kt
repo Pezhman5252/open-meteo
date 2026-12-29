@@ -7,7 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
@@ -70,10 +70,19 @@ import com.example.data.local.MountainEntity
 import com.example.data.remote.WeatherResponse
 import com.example.data.remote.HourlyData
 import com.example.data.remote.CurrentWeather
+import com.example.data.remote.WeatherUnits
 import com.example.ui.util.MountaineeringHelper
 import com.example.ui.util.SafetyStatus
 import com.example.ui.util.PersianDateHelper
 import com.example.ui.util.WeatherCodeHelper
+import com.example.ui.util.WeatherMetricIcons
+import com.example.ui.risk.RiskAggregation
+import com.example.ui.risk.RiskAssessment
+import com.example.ui.risk.RiskLevel
+import com.example.ui.risk.RiskMetric
+import com.example.ui.risk.RiskPalette
+import com.example.ui.risk.RiskPolicy
+import com.example.ui.risk.RiskReason
 import com.example.ui.weather.WeatherUiState
 import com.example.ui.weather.WeatherViewModel
 import com.example.ui.theme.*
@@ -93,9 +102,136 @@ fun getAccentColor(): Color {
 }
 
 @Composable
-fun getGreenAccentColor(): Color {
+fun getPrecipitationAccentColor(active: Boolean, isSnow: Boolean = false): Color {
     val isDark = MaterialTheme.colorScheme.background.isDark
-    return if (isDark) Color(0xFF00FF87) else Color(0xFF2E7D32)
+    if (!active) return getTextColor(0.45f)
+    // Rain and snow use the same phenomenon accents as the condition icon core
+    // so the precipitation summary never disagrees with the sky-condition card.
+    return WeatherCodeHelper.getConditionAccentColor(
+        code = if (isSnow) 71 else 61,
+        isDay = 1,
+        isDark = isDark
+    )
+}
+
+internal data class PrecipitationOutlook(
+    val probabilityAvailable: Boolean,
+    val probability: Int,
+    val weatherCode: Int,
+    val temperatureC: Double?,
+    val isSnow: Boolean,
+    val snowAmountCm: Double?,
+    val phaseKnown: Boolean = false
+)
+
+private fun validOutlookTemperature(value: Double?): Double? =
+    value?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+
+/**
+ * Resolves the highest precipitation probability across the current hour and the
+ * following [hours] window, together with the weather code/temperature of that
+ * representative hour so rain vs snow is shown consistently across all cards.
+ *
+ * Missing/corrupt probability entries stay unknown instead of becoming 0%/100%;
+ * the outlook reports `probabilityAvailable = false` when no valid entry exists.
+ * Invalid snow/temperature/code values are preserved as unknown (null/-1).
+ */
+internal fun resolvePrecipitationOutlook(
+    hourly: HourlyData?,
+    index: Int,
+    fallbackWeatherCode: Int,
+    fallbackTemperatureC: Double?,
+    fallbackSnowfallCm: Double? = null,
+    temperatureOffsetC: Double = 0.0,
+    hours: Int = 3,
+    currentHourWeatherCode: Int? = null,
+    currentHourTemperatureC: Double? = null,
+    snowfallUnit: String? = "cm"
+): PrecipitationOutlook {
+    fun fallbackOutlook(): PrecipitationOutlook {
+        val temperatureC = validOutlookTemperature(fallbackTemperatureC)
+        val fallbackCode = WeatherCodeHelper.normalizeWeatherCode(fallbackWeatherCode)
+            .takeIf { it in 0..99 }
+            ?.let { WeatherCodeHelper.normalizePrecipitationCode(it, temperatureC) }
+            ?: WeatherCodeHelper.UNKNOWN_CODE
+        val snowAmountCm = MountaineeringHelper.normalizeSnowfallCmOrNull(fallbackSnowfallCm, snowfallUnit)
+        val phaseKnown = WeatherCodeHelper.isPrecipitationCode(fallbackCode) ||
+            (snowAmountCm != null && snowAmountCm > 0.05)
+        return PrecipitationOutlook(
+            probabilityAvailable = false,
+            probability = 0,
+            weatherCode = fallbackCode,
+            temperatureC = temperatureC,
+            isSnow = (snowAmountCm != null && snowAmountCm > 0.05) ||
+                (fallbackCode in 0..99 &&
+                    WeatherCodeHelper.isSnowOrIcePrecipitation(fallbackCode, temperatureC)),
+            snowAmountCm = snowAmountCm,
+            phaseKnown = phaseKnown
+        )
+    }
+
+    val probabilities = hourly?.precipitationProbability
+    if (hourly == null || probabilities == null || index !in probabilities.indices) {
+        return fallbackOutlook()
+    }
+
+    val endExclusive = (index + hours.coerceAtLeast(1)).coerceAtMost(probabilities.size)
+    var bestIdx: Int? = null
+    var bestProb = -1
+    for (i in index until endExclusive) {
+        val candidate = MountaineeringHelper.sanitizeProbabilityPercentOrNull(probabilities.getOrNull(i))
+            ?: continue
+        if (bestIdx == null || candidate > bestProb) {
+            bestIdx = i
+            bestProb = candidate
+        }
+    }
+
+    val probabilityAvailable = bestIdx != null
+    val targetIdx = bestIdx ?: index
+    val targetTemperatureRaw = if (targetIdx == index && currentHourTemperatureC != null) {
+        currentHourTemperatureC
+    } else {
+        hourly.temperature2m.getOrNull(targetIdx)?.plus(temperatureOffsetC)
+    }
+    val temperatureC = if (targetTemperatureRaw != null) {
+        // A present-but-corrupt target-hour temperature stays unknown rather
+        // than borrowing the fallback/current-hour temperature.
+        validOutlookTemperature(targetTemperatureRaw)
+    } else {
+        validOutlookTemperature(fallbackTemperatureC)
+    }
+    val rawCode = if (targetIdx == index && currentHourWeatherCode != null) {
+        currentHourWeatherCode
+    } else {
+        hourly.weatherCode.getOrNull(targetIdx) ?: fallbackWeatherCode
+    }
+    val normalizedRawCode = WeatherCodeHelper.normalizeWeatherCode(rawCode)
+    val normalizedCode = if (normalizedRawCode in 0..99) {
+        WeatherCodeHelper.normalizePrecipitationCode(normalizedRawCode, temperatureC)
+    } else {
+        WeatherCodeHelper.UNKNOWN_CODE
+    }
+    val hourlySnowRaw = hourly.snowfall?.getOrNull(targetIdx)
+    val snowAmountCm = when {
+        hourlySnowRaw != null -> MountaineeringHelper.normalizeSnowfallCmOrNull(hourlySnowRaw, snowfallUnit)
+        targetIdx == index ->
+            MountaineeringHelper.normalizeSnowfallCmOrNull(fallbackSnowfallCm, snowfallUnit)
+        else -> null
+    }
+    val phaseKnown = WeatherCodeHelper.isPrecipitationCode(normalizedCode) ||
+        (snowAmountCm != null && snowAmountCm > 0.05)
+    return PrecipitationOutlook(
+        probabilityAvailable = probabilityAvailable,
+        probability = if (probabilityAvailable) bestProb.coerceIn(0, 100) else 0,
+        weatherCode = normalizedCode,
+        temperatureC = temperatureC,
+        isSnow = (snowAmountCm != null && snowAmountCm > 0.05) ||
+            (normalizedCode in 0..99 &&
+                WeatherCodeHelper.isSnowOrIcePrecipitation(normalizedCode, temperatureC)),
+        snowAmountCm = snowAmountCm,
+        phaseKnown = phaseKnown
+    )
 }
 
 @Composable
@@ -177,7 +313,6 @@ fun HomeScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .statusBarsPadding()
             .testTag("home_screen_root")
     ) {
         when (val state = uiState) {
@@ -681,16 +816,17 @@ fun HomeScreen(
                                                                 color = textColor
                                                             )
                                                             if (isSelected) {
+                                                                val activeTone = RiskPalette.tone(RiskLevel.SAFE, isDark)
                                                                 Surface(
                                                                     shape = RoundedCornerShape(100),
-                                                                    color = Color(0xFF00FF87).copy(alpha = 0.1f),
-                                                                    border = BorderStroke(0.6.dp, Color(0xFF00FF87).copy(alpha = 0.25f))
+                                                                    color = activeTone.container,
+                                                                    border = BorderStroke(0.6.dp, activeTone.border)
                                                                 ) {
                                                                     Text(
                                                                         text = "رادار فعال",
                                                                         fontSize = 8.sp,
                                                                         fontWeight = FontWeight.Black,
-                                                                        color = Color(0xFF00FF87),
+                                                                        color = activeTone.tint,
                                                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                                     )
                                                                 }
@@ -1059,119 +1195,20 @@ fun HomeScreenContent(
         }
     }
 
-    // Compute altitude step meteorological metrics dynamically using physical and barometric lapse rates
-    val adjustedCurrent = remember(weather.current, weather.hourly, mountain, activeAltitude) {
+    // Compute altitude step meteorological metrics dynamically using the same
+    // lapse-rate / relative-layer wind / wet-bulb phase contract as the safety core.
+    val adjustedCurrent = remember(weather.current, weather.hourly, weather.utcOffsetSeconds, weather.hourlyUnits, mountain, activeAltitude) {
         val current = weather.current ?: return@remember null
-        val diff = mountain.altitude - activeAltitude
-
-        // 1. Temperature scales with the standard lapse rate (+0.65°C per 100 meters down)
-        val adjTemp = current.temperature2m + (diff * 0.0065)
-
-        // 2. Wind speeds using Power Law (instead of linear interpolation)
-        val peakWind80m = current.windSpeed80m ?: current.windSpeed10m
-        val baseWind10m = current.windSpeed10m
-
-        // استفاده از Power Law برای باد (نسبت ارتفاع هدف به ارتفاع پایه)
-        val adjWind80m = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = peakWind80m,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = activeAltitude.toDouble(),
-            alpha = null
-        )
-
-        val adjWind10m = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = baseWind10m,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = activeAltitude.toDouble(),
-            alpha = null
-        )
-
-        // Apparent Temperature: تصحیح بر اساس دمای جدید و باد جدید
-        val adjApparent = MountaineeringHelper.calculateWindChill(adjTemp, adjWind80m)
-
-        // فشار با دمای تصحیح‌شده و QNH محلی
-        val qnhVal = current.pressureMsl ?: 1013.25
-        val adjPressure = MountaineeringHelper.calculateBarometricPressure(
-            basePressure = current.surfacePressure,
-            baseTemp = current.temperature2m,
-            baseAltitude = mountain.altitude,
+        MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+            cur = current,
+            hourly = weather.hourly,
+            mountainAltitude = mountain.altitude,
             targetAltitude = activeAltitude,
-            targetTemp = adjTemp,
-            qnh = qnhVal
-        )
-
-        // رطوبت: تصحیح با ارتفاع
-        val humidityVal = current.relativeHumidity2m ?: 60.0
-        val adjHumidity = MountaineeringHelper.adjustHumidityWithAltitude(
-            baseHumidity = humidityVal,
-            baseTemp = current.temperature2m,
-            basePressure = current.surfacePressure ?: 1013.25,
-            targetTemp = adjTemp,
-            targetPressure = adjPressure
-        )
-
-        val adjDewPoint = MountaineeringHelper.calculateDewPoint(adjTemp, adjHumidity)
-
-        // Gusts
-        val baseWindGusts = current.windGusts10m ?: (baseWind10m * MountaineeringHelper.calculateDynamicGustFactor(current.cape))
-        val adjWindGusts = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = baseWindGusts,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = activeAltitude.toDouble(),
-            alpha = null
-        )
-
-        // Visibility & Cloud Cover fallbacks — زنجیرهی آفست استاندارد (متادیتای DST-aware)
-        val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
+            mountainName = mountain.name,
+            lat = mountain.latitude,
+            lon = mountain.longitude,
             apiUtcOffsetSeconds = weather.utcOffsetSeconds,
-            name = mountain.name,
-            latitude = mountain.latitude,
-            longitude = mountain.longitude
-        )
-        val currentHourIdx = MountaineeringHelper.findHourlyIndexForCurrent(current, weather.hourly, offsetHours)
-        val fallbackVisibility = weather.hourly?.visibility?.getOrNull(currentHourIdx)
-        val fallbackCloudCover = weather.hourly?.cloudCover?.getOrNull(currentHourIdx)?.toDouble()
-
-        val adjVisibility = current.visibility ?: fallbackVisibility
-        val adjCloudCover = current.cloudCover ?: fallbackCloudCover
-        
-        // تفکیک فاز بارش بر اساس دمای مرطوب (Wet-Bulb) مطابق استاندارد WMO به‌جای دمای خشک سطحی:
-        // - دمای مرطوب زیر ۱- درجه → بارش جامد (برف)
-        // - دمای مرطوب بالای ۰.۵+ درجه → بارش مایع (باران)
-        // - بازه میانی (باران یخ‌زده/بارش مخلوط) → کد وضعیت اصلی حفظ می‌شود
-        val adjWetBulb = MountaineeringHelper.wetBulbTemp(adjTemp, adjHumidity)
-        var finalWeatherCode = current.weatherCode
-        when {
-            adjWetBulb < -1.0 -> {
-                finalWeatherCode = when (finalWeatherCode) {
-                    61, 80 -> 71
-                    63, 81 -> 73
-                    65, 82 -> 75
-                    else -> finalWeatherCode
-                }
-            }
-            adjWetBulb > 0.5 -> {
-                finalWeatherCode = when (finalWeatherCode) {
-                    71, 85 -> 61
-                    73, 86 -> 63
-                    75 -> 65
-                    else -> finalWeatherCode
-                }
-            }
-        }
-
-        current.copy(
-            temperature2m = adjTemp,
-            apparentTemperature = adjApparent,
-            relativeHumidity2m = adjHumidity,
-            windSpeed80m = adjWind80m,
-            windSpeed10m = adjWind10m,
-            surfacePressure = adjPressure,
-            dewPoint2m = adjDewPoint,
-            windGusts10m = adjWindGusts,
-            visibility = adjVisibility,
-            cloudCover = adjCloudCover,
-            weatherCode = finalWeatherCode
+            units = weather.hourlyUnits
         )
     }
 
@@ -1302,7 +1339,9 @@ fun HomeScreenContent(
                             hourly = weather.hourly,
                             daily = weather.daily,
                             altitude = activeAltitude,
-                            mountain = mountain
+                            mountain = mountain,
+                            units = weather.hourlyUnits,
+                            apiUtcOffsetSeconds = weather.utcOffsetSeconds
                         )
                     }
                 }
@@ -1316,6 +1355,7 @@ fun HomeScreenContent(
                             daily = weather.daily,
                             hourly = weather.hourly,
                             mountain = mountain,
+                            units = weather.hourlyUnits,
                             apiUtcOffsetSeconds = weather.utcOffsetSeconds,
                             minuteTick = minuteTick
                         )
@@ -1330,7 +1370,9 @@ fun HomeScreenContent(
                             hourly = hourly,
                             altitude = activeAltitude,
                             mountain = mountain,
+                            minutely15 = weather.minutely15,
                             daily = weather.daily,
+                            units = weather.hourlyUnits,
                             apiUtcOffsetSeconds = weather.utcOffsetSeconds,
                             minuteTick = minuteTick
                         )
@@ -1347,6 +1389,7 @@ fun HomeScreenContent(
                         mountain = mountain,
                         selectedDaysCount = goldenWindowDaysCount,
                         onDaysCountChanged = { days -> viewModel.setGoldenWindowDaysCount(days) },
+                        units = weather.hourlyUnits,
                         apiUtcOffsetSeconds = weather.utcOffsetSeconds,
                         minuteTick = minuteTick
                     )
@@ -1470,55 +1513,225 @@ data class GoldenWindow(
         }
 }
 
+/**
+ * An hour can only be certified as an ideal golden-window slot when the
+ * critical observations are present and finite. Missing/corrupt fields must
+ * never be coerced into friendly defaults (0°C, calm wind, clear sky).
+ */
+internal fun hasRequiredGoldenWindowObservations(
+    hourly: HourlyData?,
+    index: Int,
+    units: com.example.data.remote.WeatherUnits? = null
+): Boolean {
+    if (hourly == null || index !in hourly.time.indices) return false
+    val tempUnit = units?.temperature2m
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val wind80Unit = units?.windSpeed80m ?: windUnit
+    val gustUnit = units?.windGusts10m ?: windUnit
+    val precipUnit = units?.precipitation ?: "mm"
+    val snowUnit = units?.snowfall ?: "cm"
+
+    val timestampOk = parseGoldenHourMinute(hourly.time.getOrNull(index)) != null
+    val temperatureOk = MountaineeringHelper.normalizeTemperatureOrNull(
+        hourly.temperature2m?.getOrNull(index),
+        tempUnit
+    ) != null
+    val windOk = MountaineeringHelper.normalizeWindSpeedOrNull(
+        hourly.windSpeed10m?.getOrNull(index),
+        windUnit
+    ) != null
+    // Optional fallback layers may be absent, but a present corrupt value must
+    // never silently fall back to a fabricated calm/dry reading.
+    val wind80Raw = hourly.windSpeed80m?.getOrNull(index)
+    val wind80Ok = wind80Raw == null ||
+        MountaineeringHelper.normalizeWindSpeedOrNull(wind80Raw, wind80Unit) != null
+    val gustRaw = hourly.windGusts10m?.getOrNull(index)
+    val gustOk = gustRaw == null ||
+        MountaineeringHelper.normalizeWindSpeedOrNull(gustRaw, gustUnit) != null
+    val weatherOk = hourly.weatherCode?.getOrNull(index)?.let { it in 0..99 } == true
+    val precipitationOk = MountaineeringHelper.normalizePrecipitationOrNull(
+        hourly.precipitation?.getOrNull(index),
+        precipUnit
+    ) != null
+    val snowfallOk = MountaineeringHelper.normalizeSnowfallCmOrNull(
+        hourly.snowfall?.getOrNull(index),
+        snowUnit
+    ) != null
+    val probabilityOk = hourly.precipitationProbability?.getOrNull(index)?.let { it in 0..100 } == true
+    val humidityRaw = hourly.relativeHumidity2m?.getOrNull(index)
+    val humidityOk = humidityRaw == null ||
+        MountaineeringHelper.sanitizeHumidityOrNull(humidityRaw) != null
+    val visibilityRaw = hourly.visibility?.getOrNull(index)
+    val visibilityOk = visibilityRaw == null ||
+        MountaineeringHelper.resolveVisibilityMeters(visibilityRaw) != null
+    val isDayRaw = hourly.isDay?.getOrNull(index)
+    val isDayOk = isDayRaw == null || isDayRaw == 0 || isDayRaw == 1
+    // Visibility may legitimately be missing on some models; cloud cover is the
+    // documented fallback proxy, so only cloud cover is mandatory here.
+    val cloudOk = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCover?.getOrNull(index)) != null
+    val freezingLevelOk = MountaineeringHelper.validFreezingLevelMeters(
+        hourly.freezingLevelHeight?.getOrNull(index)
+    ) != null
+    val capeOk = MountaineeringHelper.sanitizeCapeOrNull(hourly.cape?.getOrNull(index)) != null
+    return timestampOk && temperatureOk && windOk && wind80Ok && gustOk &&
+        weatherOk && precipitationOk && snowfallOk && probabilityOk &&
+        humidityOk && visibilityOk && isDayOk && cloudOk && freezingLevelOk && capeOk
+}
+
+/** True when at least one hour in the range has complete observations for evaluation. */
+internal fun hasUsableGoldenWindowData(
+    hourly: HourlyData?,
+    startIdx: Int,
+    endIdx: Int,
+    units: com.example.data.remote.WeatherUnits? = null
+): Boolean {
+    if (hourly == null) return false
+    val start = startIdx.coerceIn(0, hourly.time.size)
+    val end = endIdx.coerceIn(start, hourly.time.size)
+    if (start >= end) return false
+    return (start until end).any { hasRequiredGoldenWindowObservations(hourly, it, units) }
+}
+
+/**
+ * Free accounts only expose 3-day golden windows; premium keeps 7/16-day
+ * selections. Invalid/stale values fall back to the always-allowed 3 days.
+ */
+internal fun resolveEffectiveGoldenWindowDays(
+    selectedDaysCount: Int,
+    isPremium: Boolean
+): Int {
+    if (selectedDaysCount == 3) return 3
+    if (isPremium && (selectedDaysCount == 7 || selectedDaysCount == 16)) {
+        return selectedDaysCount
+    }
+    return 3
+}
+
+/**
+ * Index-based day range used only when hourly timestamps cannot be matched to a
+ * forecast date. When `currentHourIdx` is unknown (-1), day zero starts at 0
+ * instead of shifting the range into the previous day.
+ */
+internal fun resolveFallbackGoldenDayRange(currentHourIdx: Int, dayIndex: Int): Pair<Int, Int> {
+    val safeDayIndex = dayIndex.coerceAtLeast(0)
+    val baseDayStart = if (currentHourIdx >= 0) (currentHourIdx / 24) * 24 else 0
+    val dayStart = baseDayStart + 24 * safeDayIndex
+    val start = if (safeDayIndex == 0 && currentHourIdx >= 0) {
+        maxOf(dayStart, currentHourIdx)
+    } else {
+        dayStart
+    }
+    return Pair(start, dayStart + 24)
+}
+
+private fun parseGoldenHourMinute(rawTime: String?): String? {
+    if (rawTime.isNullOrBlank()) return null
+    val match = Regex("""^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2})""").find(rawTime) ?: return null
+    val hour = match.groupValues[1].toIntOrNull() ?: return null
+    val minute = match.groupValues[2].toIntOrNull() ?: return null
+    if (hour !in 0..23 || minute !in 0..59) return null
+    return String.format(java.util.Locale.US, "%02d:%02d", hour, minute)
+}
+
 fun findGoldenWindows(
     hourly: HourlyData?,
     altitude: Int,
     mountain: MountainEntity,
     startIdxParam: Int = 0,
-    endIdxParam: Int = 24
+    endIdxParam: Int = 24,
+    units: com.example.data.remote.WeatherUnits? = null
 ): List<GoldenWindow> {
-    if (hourly == null) return emptyList()
+    if (hourly == null || hourly.time.isEmpty()) return emptyList()
 
-    val startIdx = startIdxParam.coerceAtLeast(0)
-    val endIdx = endIdxParam.coerceAtMost(hourly.time.size)
+    val startIdx = startIdxParam.coerceIn(0, hourly.time.size)
+    val endIdx = endIdxParam.coerceIn(startIdx, hourly.time.size)
 
-    val diff = mountain.altitude - altitude
+    val sourceElev = mountain.altitude.toDouble()
+    val targetElev = altitude.toDouble()
+    val lapseOffset = (sourceElev - targetElev) * 0.0065
+    val tempUnit = units?.temperature2m ?: "°C"
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+    val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+    val precipUnit = units?.precipitation ?: "mm"
+    val snowUnit = units?.snowfall ?: "cm"
 
     val windows = mutableListOf<GoldenWindow>()
     var currentWindow: GoldenWindow? = null
 
     for (i in startIdx until endIdx) {
-        val rawTemp = hourly.temperature2m.getOrNull(i) ?: 0.0
-        val adjTemp = rawTemp + (diff * 0.0065)
-        val rawWind = hourly.windSpeed10m?.getOrNull(i) ?: 0.0
-        val rawWind80 = hourly.windSpeed80m?.getOrNull(i) ?: rawWind
-        val adjWind = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = rawWind80,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = altitude.toDouble(),
-            alpha = null
+        val rawTemp = MountaineeringHelper.normalizeTemperatureOrNull(
+            hourly.temperature2m?.getOrNull(i),
+            tempUnit
         )
-        val isNight = hourly.isDay?.getOrNull(i) == 0
-        val windChill = MountaineeringHelper.calculateWindChill(adjTemp, adjWind, isNight = isNight)
-        val precipitation = hourly.precipitation?.getOrNull(i) ?: 0.0
-        val visibility = hourly.visibility?.getOrNull(i) ?: -1.0
+        val adjTemp = rawTemp?.plus(lapseOffset)
+        val rawWind10 = MountaineeringHelper.normalizeWindSpeedOrNull(
+            hourly.windSpeed10m?.getOrNull(i),
+            windUnit
+        )
+        val rawWind80Present = hourly.windSpeed80m?.getOrNull(i) != null
+        val rawWind80 = MountaineeringHelper.normalizeWindSpeedOrNull(
+            hourly.windSpeed80m?.getOrNull(i),
+            wind80Unit
+        )
+        val adjWind10 = rawWind10?.let {
+            MountaineeringHelper.adjustWindForAltitudeLayer(it, sourceElev, targetElev, 10.0)
+        }
+        val adjWind = if (rawWind80Present) {
+            // A present-but-corrupt 80m wind stays unknown; never fall back to
+            // the 10m wind as if it were a valid 80m observation.
+            rawWind80?.let {
+                MountaineeringHelper.adjustWindForAltitudeLayer(it, sourceElev, targetElev, 80.0)
+            }
+        } else {
+            adjWind10?.let { MountaineeringHelper.adjustWindWithAltitude(it, 10.0, 80.0) }
+        }
+        val humidity = MountaineeringHelper.sanitizeHumidityOrNull(
+            hourly.relativeHumidity2m?.getOrNull(i)
+        )
+        val isDay = hourly.isDay?.getOrNull(i)
+        val isNight = isDay == 0
+        val apparent = MountaineeringHelper.calculateApparentTemperatureOrNull(
+            temp = adjTemp,
+            windSpeed = adjWind10,
+            humidityPct = humidity,
+            isNight = isNight
+        )
+        val precipitation = MountaineeringHelper.normalizePrecipitationOrNull(
+            hourly.precipitation?.getOrNull(i),
+            precipUnit
+        )
+        val visibility = MountaineeringHelper.resolveVisibilityMeters(hourly.visibility?.getOrNull(i))
 
-        val cape = hourly.cape?.getOrNull(i) ?: 0.0
-        val cloudCover = hourly.cloudCover?.getOrNull(i) ?: 0.0
-        val freezingLevel = hourly.freezingLevelHeight?.getOrNull(i) ?: 0.0
-        val weatherCode = hourly.weatherCode.getOrNull(i) ?: 0
+        val cape = MountaineeringHelper.sanitizeCapeOrNull(hourly.cape?.getOrNull(i))
+        val cloudCover = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCover?.getOrNull(i))
+        val freezingLevel = MountaineeringHelper.validFreezingLevelMeters(
+            hourly.freezingLevelHeight?.getOrNull(i)
+        )
+        // Unknown/corrupt daytime state must not be treated as daylight for UV;
+        // isNight only influences wind-chill shading, which stays conservative.
+        val rawWeatherCode = hourly.weatherCode?.getOrNull(i)?.takeIf { it in 0..99 }
+        val weatherCode = if (rawWeatherCode != null && adjTemp != null) {
+            MountaineeringHelper.adjustWeatherCodeForPhase(rawWeatherCode, adjTemp, humidity)
+        } else rawWeatherCode
 
         // تصحیح ارتفاع تندباد نیز مانند سرعت باد — تا هر دو کمیت در تراز صعود
         // مقایسه شوند؛ در غیر این صورت در ترازهای پایینتر، باد relaxed میشد ولی
         // تندباد در سطح قله باقی میماند (ناسازگاری فیزیکی)
-        val rawGustsAdjInput = hourly.windGusts10m?.getOrNull(i)
-            ?: (adjWind * MountaineeringHelper.calculateDynamicGustFactor(cape))
-        val adjWindGusts = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = rawGustsAdjInput,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = altitude.toDouble(),
-            alpha = null
+        val gustRawPresent = hourly.windGusts10m?.getOrNull(i) != null
+        val explicitGust = MountaineeringHelper.normalizeWindSpeedOrNull(
+            hourly.windGusts10m?.getOrNull(i),
+            gustUnit
         )
+        val adjWindGusts = if (gustRawPresent) {
+            // Present-but-corrupt gust stays unknown; do not fabricate a
+            // derived gust from the sustained wind.
+            explicitGust?.let {
+                MountaineeringHelper.adjustWindForAltitudeLayer(it, sourceElev, targetElev, 10.0)
+            }
+        } else {
+            (adjWind10 ?: adjWind)?.times(MountaineeringHelper.calculateDynamicGustFactor(cape))
+        }
 
         val lightningRisk = MountaineeringHelper.calculateLightningRisk(
             cape = cape,
@@ -1530,78 +1743,71 @@ fun findGoldenWindows(
             lightningPotential = null
         )
 
-        val precipProb = hourly.precipitationProbability?.getOrNull(i) ?: 0
+        val precipProb = hourly.precipitationProbability?.getOrNull(i)?.takeIf { it in 0..100 }
         val windGusts = adjWindGusts
-        val snowfall = MountaineeringHelper.normalizeSnowfallCm(hourly.snowfall?.getOrNull(i))
-
-        val windRisk = MountaineeringHelper.calculateWindRisk(
-            windSpeed = adjWind,
-            windGusts = windGusts,
-            altitude = altitude
+        val snowfall = MountaineeringHelper.normalizeSnowfallCmOrNull(
+            hourly.snowfall?.getOrNull(i),
+            snowUnit
         )
-        
+
         // Dynamic safety thresholds strictly adjusted by summit/target altitude
         val maxWindLimit = if (altitude >= 3800) 28.0 else if (altitude >= 2800) 35.0 else 40.0
         val maxGustLimit = if (altitude >= 3800) 38.0 else if (altitude >= 2800) 45.0 else 50.0
         val minVisLimit = if (altitude >= 3800) 5000.0 else if (altitude >= 2800) 4000.0 else 3000.0
         val minWindChillLimit = if (altitude >= 3800) -25.0 else if (altitude >= 2800) -20.0 else -15.0
 
-        // Zero-tolerance policy for lightning hazard in Golden Window
-        val isLightningSafe = lightningRisk <= 5 && cape < 300.0
+        // Zero-tolerance policy for lightning hazard in Golden Window.
+        // Missing/corrupt CAPE or freezing level is rejected as unknown by
+        // hasRequiredGoldenWindowObservations instead of being certified safe.
+        val isLightningSafe = cape != null && freezingLevel != null &&
+            lightningRisk <= 5 && cape < 300.0
 
         // دید افقی: مدلهای غیر HRRR/ICON-D2 گاهی visibility را null برمیگردانند
         // (اسکیل §31: دادهی غایب ≠ دادهی خطرناک). اگر cloud_cover موجود است، از آن
         // بهعنوان شاخص جانبی استفاده میکنیم؛ فقط ابرهای پایینِ متراکم ناپسند تلقی میشوند.
         // اگر visibility موجود است، آستانهی سخت اعمال میشود.
-        val isVisSafe = if (hourly.visibility?.getOrNull(i) != null) {
-            visibility >= minVisLimit
-        } else {
-            cloudCover < 70.0
+        val isVisSafe = when {
+            visibility != null -> visibility >= minVisLimit
+            cloudCover != null -> cloudCover < 70.0
+            else -> false
         }
 
         // Professional criteria for Golden Window (ideal summit push) - Worst-case scan per hour
-        val isSafe = isLightningSafe &&
-                adjWind <= maxWindLimit &&
-                windGusts <= maxGustLimit &&
+        val isSafe = hasRequiredGoldenWindowObservations(hourly, i, units) &&
+                isLightningSafe &&
+                adjWind != null && adjWind <= maxWindLimit &&
+                windGusts != null && windGusts <= maxGustLimit &&
                 isVisSafe &&
-                windChill >= minWindChillLimit &&
-                precipitation <= 0.05 &&   // Dry
-                snowfall <= 0.05 &&        // No active snowfall
-                precipProb <= 15 &&        // Low probability of precip
-                (weatherCode in 0..3)      // Clear or cloudy only, no fog/rain/snow
+                apparent != null && apparent >= minWindChillLimit &&
+                precipitation != null && precipitation <= 0.05 &&   // Dry
+                snowfall != null && snowfall <= 0.05 &&        // No active snowfall
+                precipProb != null && precipProb <= 15 &&        // Low probability of precip
+                weatherCode != null && weatherCode in 0..3      // Clear or cloudy only, no fog/rain/snow
 
-        val timeString = hourly.time.getOrNull(i) ?: ""
-        val hourText = try {
-            val parts = timeString.split("T")
-            if (parts.size > 1) {
-                parts[1].substring(0, 5)
-            } else {
-                timeString
-            }
-        } catch (e: Exception) {
-            ""
-        }
-        val formattedHourText = "\u200E" + PersianDateHelper.formatToPersianDigits(hourText)
+        val timeString = hourly.time.getOrNull(i).orEmpty()
+        val parsedHourText = parseGoldenHourMinute(timeString)
+        val formattedHourText = parsedHourText
+            ?.let { "\u200E" + PersianDateHelper.formatToPersianDigits(it) }
+            ?: "نامشخص"
 
-        val nextTimeString = hourly.time.getOrNull(i + 1) ?: ""
-        val nextHourText = try {
-            val parts = nextTimeString.split("T")
-            val currentHour = hourText.substringBefore(":").toIntOrNull() ?: 0
-            if (currentHour == 23) {
-                "24:00"
-            } else if (parts.size > 1) {
-                val nextHourStr = parts[1].substring(0, 5)
-                if (nextHourStr == "00:00") "24:00" else nextHourStr
-            } else {
-                val nextHour = (currentHour + 1) % 24
-                if (nextHour == 0) "24:00" else String.format(java.util.Locale.US, "%02d:00", nextHour)
+        val parsedNextHourText = parseGoldenHourMinute(hourly.time.getOrNull(i + 1))
+        val currentHourValue = parsedHourText?.substringBefore(":")?.toIntOrNull()
+        val nextHourText = if (parsedHourText == null || currentHourValue == null) {
+            "نامشخص"
+        } else {
+            when {
+                currentHourValue == 23 -> "24:00"
+                parsedNextHourText != null -> if (parsedNextHourText == "00:00") "24:00" else parsedNextHourText
+                // A missing/malformed next-hour timestamp cannot be replaced
+                // by a fabricated clock label derived from the current hour.
+                else -> "نامشخص"
             }
-        } catch (e: Exception) {
-            val currentHour = hourText.substringBefore(":").toIntOrNull() ?: 0
-            val nextHour = (currentHour + 1) % 24
-            if (nextHour == 0) "24:00" else String.format(java.util.Locale.US, "%02d:00", nextHour)
         }
-        val formattedNextHourText = "\u200E" + PersianDateHelper.formatToPersianDigits(nextHourText)
+        val formattedNextHourText = if (nextHourText == "نامشخص") {
+            nextHourText
+        } else {
+            "\u200E" + PersianDateHelper.formatToPersianDigits(nextHourText)
+        }
 
         if (isSafe) {
             if (currentWindow == null) {
@@ -1666,13 +1872,14 @@ fun getActiveHoursForDate(
 @Composable
 fun DayTimelineBar(
     windows: List<GoldenWindow>,
-    statusColor: Color,
+    statusLevel: RiskLevel?,
     currentHour: Float = -1f,
     targetDate: String = "",
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.background.isDark
-    val trackBg = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFFE2E8F0)
+    val statusTone = RiskPalette.tone(statusLevel, isDark)
+    val trackBg = statusTone.track
     val accentColor = getAccentColor()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     
@@ -1695,17 +1902,17 @@ fun DayTimelineBar(
             val activeHours = if (targetDate.isNotEmpty() && window.startRawTime.isNotEmpty() && window.endRawTime.isNotEmpty()) {
                 getActiveHoursForDate(targetDate, window.startRawTime, window.endRawTime)
             } else {
-                val hStart = try {
-                    window.startRawTime.substringAfter("T").substringBefore(":").toInt()
-                } catch (e: Exception) {
-                    0
-                }
-                val hEnd = try {
-                    window.endRawTime.substringAfter("T").substringBefore(":").toInt()
-                } catch (e: Exception) {
-                    0
-                }
-                Pair(hStart, hEnd)
+                val hStart = window.startRawTime
+                    .substringAfter("T", "")
+                    .substringBefore(":")
+                    .toIntOrNull()
+                    ?.takeIf { it in 0..23 }
+                val hEnd = window.endRawTime
+                    .substringAfter("T", "")
+                    .substringBefore(":")
+                    .toIntOrNull()
+                    ?.takeIf { it in 0..23 }
+                if (hStart != null && hEnd != null) Pair(hStart, hEnd) else null
             }
             
             if (activeHours != null) {
@@ -1723,7 +1930,7 @@ fun DayTimelineBar(
                 
                 if (endClamped > startClamped) {
                     drawLine(
-                        color = statusColor,
+                        color = statusTone.tint,
                         start = Offset(startClamped, height / 2),
                         end = Offset(endClamped, height / 2),
                         strokeWidth = strokeWidth,
@@ -1769,17 +1976,15 @@ fun DayGoldenSummary(
     isBestDay: Boolean = false,
     currentHour: Float = -1f,
     dateSubtext: String? = null,
-    dateStr: String = ""
+    dateStr: String = "",
+    hasUsableData: Boolean = true
 ) {
     var isExpanded by remember { mutableStateOf(false) }
     val totalSafeHours = windows.sumOf { it.durationHours }
     val isDark = MaterialTheme.colorScheme.background.isDark
     
-    val statusColor = when {
-        totalSafeHours >= 8 -> if (isDark) Color(0xFF00FF87) else Color(0xFF2E7D32)
-        totalSafeHours >= 4 -> if (isDark) Color(0xFFFFD54F) else Color(0xFFF57F17)
-        else -> if (isDark) Color(0xFFFF5252) else Color(0xFFD32F2F)
-    }
+    val summaryLevel = if (hasUsableData) RiskPolicy.goldenWindow(totalSafeHours) else null
+    val statusColor = RiskPalette.tint(summaryLevel, isDark)
 
     val animatedBgColor by androidx.compose.animation.animateColorAsState(
         targetValue = if (isExpanded) {
@@ -1872,7 +2077,7 @@ fun DayGoldenSummary(
                 ) {
                     DayTimelineBar(
                         windows = windows,
-                        statusColor = statusColor,
+                        statusLevel = summaryLevel,
                         currentHour = if (isToday) currentHour else -1f,
                         targetDate = dateStr,
                         modifier = Modifier.fillMaxWidth()
@@ -1918,10 +2123,10 @@ fun DayGoldenSummary(
                             .background(statusColor)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    val safeHoursText = if (totalSafeHours > 0) {
-                        "\u200E${PersianDateHelper.formatToPersianDigits(totalSafeHours)} ساعت"
-                    } else {
-                        "غیر ایمن"
+                    val safeHoursText = when {
+                        !hasUsableData -> "داده ناکافی"
+                        totalSafeHours > 0 -> "\u200E${PersianDateHelper.formatToPersianDigits(totalSafeHours)} ساعت"
+                        else -> "غیر ایمن"
                     }
                     Text(
                         text = safeHoursText,
@@ -1973,12 +2178,21 @@ fun DayGoldenSummary(
                 Spacer(modifier = Modifier.height(6.dp))
                 
                 if (windows.isEmpty()) {
-                    Text(
-                        text = "⚠️ هیچ بازه ایمنی در این روز یافت نشد. شرایط جوی قله شامل سرعت باد، صاعقه یا دید افقی در وضعیت بحرانی قرار دارد. صعود به هیچ عنوان توصیه نمی‌شود.",
-                        fontSize = 9.sp,
-                        lineHeight = 14.sp,
-                        color = if (isDark) Color(0xFFFF8A80) else Color(0xFFB91C1C)
-                    )
+                    if (hasUsableData) {
+                        Text(
+                            text = "⚠️ هیچ بازه ایمنی در این روز یافت نشد. شرایط جوی قله شامل سرعت باد، صاعقه یا دید افقی در وضعیت بحرانی قرار دارد. صعود به هیچ عنوان توصیه نمی‌شود.",
+                            fontSize = 9.sp,
+                            lineHeight = 14.sp,
+                            color = RiskPalette.tint(RiskLevel.DANGER, isDark)
+                        )
+                    } else {
+                        Text(
+                            text = "دادهٔ ساعتی کافی برای این روز در دسترس نیست؛ وضعیت این روز نامشخص است و نه ایمن و نه پرخطر ارزیابی می‌شود.",
+                            fontSize = 9.sp,
+                            lineHeight = 14.sp,
+                            color = RiskPalette.tint(null, isDark)
+                        )
+                    }
                 } else {
                     windows.forEach { window ->
                         val startDay = window.startRawTime.substringBefore("T")
@@ -1996,10 +2210,10 @@ fun DayGoldenSummary(
                     
                     Spacer(modifier = Modifier.height(6.dp))
                     
-                    val tipText = when {
-                        totalSafeHours >= 8 -> "🟢 شرایط فوق‌العاده پایدار: پنجره طولانی‌مدت برای برنامه‌ریزی صعودهای سنگین و هم‌هوایی بدون عجله بسیار مناسب است."
-                        totalSafeHours >= 4 -> "🟡 پنجره صعود محدود: شرایط جوی فقط برای چند ساعت پایدار است. پیشنهاد می‌شود به صعود سبکبار (Fast & Light) و کوتاه بسنده کنید."
-                        else -> "🟠 شرایط بسیار حساس: بازه زمانی صعود به شدت کوتاه است. فقط برای جابه‌جایی‌های جزئی بین کمپ‌ها یا کوهپیمایی ارتفاع پایین مناسب است."
+                    val tipText = when (summaryLevel ?: RiskLevel.DANGER) {
+                        RiskLevel.SAFE -> "🟢 شرایط فوق‌العاده پایدار: پنجره طولانی‌مدت برای برنامه‌ریزی صعودهای سنگین و هم‌هوایی بدون عجله بسیار مناسب است."
+                        RiskLevel.CAUTION -> "🟡 پنجره صعود محدود: شرایط جوی فقط برای چند ساعت پایدار است. پیشنهاد می‌شود به صعود سبکبار (Fast & Light) و کوتاه بسنده کنید."
+                        RiskLevel.DANGER -> "🔴 شرایط بسیار حساس: بازه زمانی صعود به شدت کوتاه است. فقط برای جابه‌جایی‌های جزئی بین کمپ‌ها یا کوهپیمایی ارتفاع پایین مناسب است."
                     }
                     
                     Text(
@@ -2017,6 +2231,348 @@ fun DayGoldenSummary(
                     color = getTextColor(0.4f),
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+internal enum class HeroAlertLevel { SAFE, CAUTION, DANGER }
+
+internal fun RiskLevel.toHeroAlertLevel(): HeroAlertLevel = when (this) {
+    RiskLevel.SAFE -> HeroAlertLevel.SAFE
+    RiskLevel.CAUTION -> HeroAlertLevel.CAUTION
+    RiskLevel.DANGER -> HeroAlertLevel.DANGER
+}
+
+/**
+ * Per-metric risk breakdown behind the hero safety banner.
+ *
+ * Every threshold comes from the central [RiskPolicy] and the overall level is
+ * produced by [RiskAggregation], so the hero banner can never disagree with the
+ * gauges, hourly cards or daily cards for the same altitude.
+ */
+internal data class HeroAlertAssessment(
+    val wind: RiskLevel,
+    val gusts: RiskLevel,
+    val cold: RiskLevel,
+    val heat: RiskLevel,
+    val oxygen: RiskLevel,
+    val precipitation: RiskLevel?,
+    val thunder: RiskLevel
+) {
+    val windLevel: RiskLevel
+        get() = RiskAggregation.worstOf(wind, gusts) ?: RiskLevel.SAFE
+    val thermalLevel: RiskLevel
+        get() = RiskAggregation.worstOf(cold, heat) ?: RiskLevel.SAFE
+
+    val reasons: List<RiskReason> = buildList {
+        add(RiskReason(RiskMetric.WIND, if (wind.severity >= gusts.severity) wind else gusts))
+        add(RiskReason(RiskMetric.TEMPERATURE, if (cold.severity >= heat.severity) cold else heat))
+        add(RiskReason(RiskMetric.OXYGEN, oxygen))
+        precipitation?.let { add(RiskReason(RiskMetric.PRECIPITATION, it)) }
+        add(RiskReason(RiskMetric.THUNDER, thunder))
+    }
+
+    val assessment: RiskAssessment = RiskAggregation.assess(reasons)
+
+    val riskLevel: RiskLevel get() = assessment.level
+    val level: HeroAlertLevel get() = riskLevel.toHeroAlertLevel()
+}
+
+/**
+ * Evaluates the hero alert from the raw altitude-adjusted conditions using the
+ * centralized risk policy. Kept pure so it can be unit-tested without Compose.
+ */
+internal fun evaluateHeroAlert(
+    windSpeed: Double,
+    windGusts: Double,
+    apparentTemp: Double,
+    airTemp: Double,
+    oxygenPct: Double,
+    precipitationProbability: Int?,
+    weatherCode: Int,
+    altitudeM: Int
+): HeroAlertAssessment {
+    val wind = RiskPolicy.windSpeed(windSpeed, altitudeM)
+    val gusts = RiskPolicy.windGust(windGusts, altitudeM)
+    val cold = RiskPolicy.cold(airTemp, apparentTemp)
+    val heat = RiskPolicy.heat(airTemp, apparentTemp)
+    val oxygen = RiskPolicy.oxygen(oxygenPct)
+    val precipitation = precipitationProbability?.let { RiskPolicy.precipitation(it, 0.0) }
+    val thunder = RiskPolicy.thunder(weatherCode)
+    return HeroAlertAssessment(
+        wind = wind,
+        gusts = gusts,
+        cold = cold,
+        heat = heat,
+        oxygen = oxygen,
+        precipitation = precipitation,
+        thunder = thunder
+    )
+}
+
+/**
+ * Resolves a single, always-visible hero status from the current altitude-adjusted
+ * conditions. Keeping the status space permanent prevents layout jumps while the
+ * user switches between altitude steps.
+ */
+internal fun resolveHeroAlertLevel(
+    windSpeed: Double,
+    windGusts: Double,
+    apparentTemp: Double,
+    airTemp: Double,
+    oxygenPct: Double,
+    precipitationProbability: Int? = null,
+    weatherCode: Int = 0,
+    altitudeM: Int
+): HeroAlertLevel = evaluateHeroAlert(
+    windSpeed = windSpeed,
+    windGusts = windGusts,
+    apparentTemp = apparentTemp,
+    airTemp = airTemp,
+    oxygenPct = oxygenPct,
+    precipitationProbability = precipitationProbability,
+    weatherCode = weatherCode,
+    altitudeM = altitudeM
+).level
+
+/** Observation timestamp freshness shown by the hero badge. */
+internal enum class HeroObservationFreshness { LIVE, DELAYED, UNKNOWN }
+
+internal fun resolveHeroObservationFreshness(
+    currentTime: String?,
+    utcOffsetSeconds: Int?,
+    nowMillis: Long
+): HeroObservationFreshness {
+    val raw = currentTime?.trim()
+    if (raw.isNullOrEmpty()) return HeroObservationFreshness.UNKNOWN
+    if (utcOffsetSeconds == null) return HeroObservationFreshness.UNKNOWN
+    return try {
+        val localDateTime = java.time.LocalDateTime.parse(
+            raw,
+            java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME
+        )
+        val offset = java.time.ZoneOffset.ofTotalSeconds(utcOffsetSeconds)
+        val instant = localDateTime.toInstant(offset)
+        val diffMinutes = kotlin.math.abs(nowMillis - instant.toEpochMilli()) / (1000 * 60)
+        if (diffMinutes <= 35) HeroObservationFreshness.LIVE else HeroObservationFreshness.DELAYED
+    } catch (e: Exception) {
+        HeroObservationFreshness.UNKNOWN
+    }
+}
+
+/**
+ * Shared hero pressure resolver: valid adjusted pressure wins, otherwise a
+ * valid station pressure + temperature (hypsometric) or QNH is used. Missing
+ * or corrupt observations stay `null` instead of fabricating ISA pressure.
+ */
+internal fun resolveHeroPressureHpa(
+    adjustedPressureHpa: Double?,
+    current: CurrentWeather?,
+    mountainAltitudeM: Int,
+    targetAltitudeM: Int,
+    baseTempC: Double?,
+    targetTempC: Double?
+): Double? {
+    MountaineeringHelper.validPressureHpa(adjustedPressureHpa)?.let { return it }
+    val cur = current ?: return null
+    val surface = MountaineeringHelper.validPressureHpa(cur.surfacePressure)
+    val qnh = MountaineeringHelper.validPressureHpa(cur.pressureMsl)
+    return when {
+        surface != null && targetAltitudeM == mountainAltitudeM -> surface
+        surface != null && baseTempC != null && baseTempC.isFinite() ->
+            MountaineeringHelper.calculateBarometricPressure(
+                basePressure = surface,
+                baseTemp = baseTempC,
+                baseAltitude = mountainAltitudeM.toDouble(),
+                targetAltitude = targetAltitudeM.toDouble(),
+                targetTemp = targetTempC,
+                qnh = qnh ?: 1013.25
+            ).let { MountaineeringHelper.validPressureHpa(it) }
+        qnh != null -> MountaineeringHelper.calculateBarometricPressure(
+            basePressure = null,
+            baseTemp = baseTempC?.takeIf { it.isFinite() } ?: 15.0, // unused on the QNH-only branch
+            baseAltitude = mountainAltitudeM.toDouble(),
+            targetAltitude = targetAltitudeM.toDouble(),
+            targetTemp = targetTempC,
+            qnh = qnh
+        ).let { MountaineeringHelper.validPressureHpa(it) }
+        else -> null
+    }
+}
+
+/**
+ * Shared hero humidity resolver: valid adjusted humidity wins, otherwise the
+ * base humidity is scaled only when every required observation is available.
+ */
+internal fun resolveHeroHumidityPct(
+    adjustedHumidityPct: Double?,
+    current: CurrentWeather?,
+    mountainAltitudeM: Int,
+    targetAltitudeM: Int,
+    baseTempC: Double?,
+    targetTempC: Double?,
+    targetPressureHpa: Double?
+): Double? {
+    MountaineeringHelper.sanitizeHumidityOrNull(adjustedHumidityPct)?.let { return it }
+    val baseHumidity = MountaineeringHelper.sanitizeHumidityOrNull(current?.relativeHumidity2m)
+        ?: return null
+    if (targetAltitudeM == mountainAltitudeM) return baseHumidity
+    val bTemp = baseTempC?.takeIf { it.isFinite() } ?: return null
+    val tTemp = targetTempC?.takeIf { it.isFinite() } ?: return null
+    val targetPressure = MountaineeringHelper.validPressureHpa(targetPressureHpa) ?: return null
+    val basePressure = resolveHeroPressureHpa(
+        adjustedPressureHpa = null,
+        current = current,
+        mountainAltitudeM = mountainAltitudeM,
+        targetAltitudeM = mountainAltitudeM,
+        baseTempC = bTemp,
+        targetTempC = bTemp
+    ) ?: return null
+    return MountaineeringHelper.adjustHumidityWithAltitude(
+        baseHumidity = baseHumidity,
+        baseTemp = bTemp,
+        basePressure = basePressure,
+        targetTemp = tTemp,
+        targetPressure = targetPressure
+    )
+}
+
+/**
+ * Unknown-aware hero risk assessment. Nullable metric levels distinguish
+ * missing/corrupt observations from SAFE; the overall level is `null` when
+ * critical observations are incomplete and no known hazard overrides it.
+ */
+internal data class HeroConditionsAssessment(
+    val wind: RiskLevel?,
+    val gusts: RiskLevel?,
+    val cold: RiskLevel?,
+    val heat: RiskLevel?,
+    val oxygen: RiskLevel?,
+    val precipitation: RiskLevel?,
+    val thunder: RiskLevel?,
+    val missingCriticalMetrics: List<RiskMetric>
+) {
+    val windLevel: RiskLevel? get() = RiskAggregation.worstOf(wind, gusts)
+    val thermalLevel: RiskLevel? get() = RiskAggregation.worstOf(cold, heat)
+
+    val reasons: List<RiskReason> = buildList {
+        windLevel?.let { add(RiskReason(RiskMetric.WIND, it)) }
+        thermalLevel?.let { add(RiskReason(RiskMetric.TEMPERATURE, it)) }
+        oxygen?.let { add(RiskReason(RiskMetric.OXYGEN, it)) }
+        precipitation?.let { add(RiskReason(RiskMetric.PRECIPITATION, it)) }
+        thunder?.let { add(RiskReason(RiskMetric.THUNDER, it)) }
+    }
+
+    val assessment: RiskAssessment get() = RiskAggregation.assess(reasons)
+
+    val riskLevel: RiskLevel?
+        get() {
+            val worstKnown = RiskAggregation.worstOf(
+                wind, gusts, cold, heat, oxygen, precipitation, thunder
+            ) ?: return null
+            return if (worstKnown == RiskLevel.SAFE && missingCriticalMetrics.isNotEmpty()) {
+                null
+            } else {
+                worstKnown
+            }
+        }
+
+    val level: HeroAlertLevel? get() = riskLevel?.toHeroAlertLevel()
+}
+
+internal fun evaluateHeroConditions(
+    windSpeed: Double?,
+    windGusts: Double?,
+    apparentTemp: Double?,
+    airTemp: Double?,
+    oxygenPct: Double?,
+    precipitationProbability: Int?,
+    weatherCode: Int?,
+    altitudeM: Int
+): HeroConditionsAssessment {
+    val wind = RiskPolicy.windSpeedOrNull(windSpeed, altitudeM)
+    val gusts = RiskPolicy.windGustOrNull(windGusts, altitudeM)
+    val cold = RiskPolicy.coldOrNull(airTemp, apparentTemp)
+    val heat = RiskPolicy.heatOrNull(airTemp, apparentTemp)
+    val oxygen = RiskPolicy.oxygenOrNull(oxygenPct)
+    val precipitation = RiskPolicy.precipitationProbabilityOrNull(precipitationProbability)
+    val thunder = RiskPolicy.thunderOrNull(weatherCode)
+
+    fun validTempC(value: Double?): Boolean =
+        value != null && value.isFinite() && value >= -90.0 && value <= 60.0
+
+    val missingCritical = buildList {
+        if (wind == null || gusts == null) add(RiskMetric.WIND)
+        if (!validTempC(airTemp) || !validTempC(apparentTemp)) add(RiskMetric.TEMPERATURE)
+        if (oxygen == null) add(RiskMetric.OXYGEN)
+        if (precipitation == null) add(RiskMetric.PRECIPITATION)
+        if (thunder == null) add(RiskMetric.THUNDER)
+    }.distinct()
+
+    return HeroConditionsAssessment(
+        wind = wind,
+        gusts = gusts,
+        cold = cold,
+        heat = heat,
+        oxygen = oxygen,
+        precipitation = precipitation,
+        thunder = thunder,
+        missingCriticalMetrics = missingCritical
+    )
+}
+
+@Composable
+private fun HeroMetricItem(
+    modifier: Modifier = Modifier,
+    icon: ImageVector,
+    label: String,
+    value: String,
+    color: Color,
+    mutedColor: Color,
+    unit: String? = null
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = color.copy(alpha = 0.9f),
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = mutedColor,
+                maxLines = 1
+            )
+        }
+        Spacer(modifier = Modifier.height(5.dp))
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                text = value,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Black,
+                color = color,
+                maxLines = 1
+            )
+            if (unit != null) {
+                Spacer(modifier = Modifier.width(2.dp))
+                Text(
+                    text = unit,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = mutedColor,
+                    modifier = Modifier.padding(bottom = 2.dp),
+                    maxLines = 1
                 )
             }
         }
@@ -2087,165 +2643,342 @@ fun MountainHeroCard(
     }
     val activeAltitude = selectedAltitude ?: mountain.altitude
     val current = weather.current
-    val peakTemp = current?.temperature2m ?: 0.0
-    val rawWind10m = current?.windSpeed10m ?: 0.0
-    val rawWind80m = current?.windSpeed80m ?: rawWind10m
+    val tempUnit = weather.hourlyUnits?.temperature2m ?: "°C"
+    val windUnit = weather.hourlyUnits?.windSpeed10m ?: "km/h"
+    val wind80Unit = weather.hourlyUnits?.windSpeed80m ?: windUnit
+    val gustUnit = weather.hourlyUnits?.windGusts10m ?: windUnit
+    val snowUnit = weather.hourlyUnits?.snowfall ?: "cm"
     // Open-Meteo hourly.time starts at 00:00 today (timezone=auto), so firstOrNull() would be
     // midnight's wind — NOT the current hour. Per the array-alignment rule (hourly.time[i] ↔
     // hourly.windSpeed10m[i]), resolve the index that matches current.time first.
-    val hourlyWindFallback = remember(weather.current?.time, weather.hourly) {
-        val hourly = weather.hourly
+    val hourlyCurrentIdx = remember(weather.current, weather.hourly, weather.utcOffsetSeconds) {
         val cur = weather.current
-        val windArr = hourly?.windSpeed10m
-        if (cur != null && windArr != null && hourly.time.isNotEmpty()) {
+        val hourly = weather.hourly
+        if (cur != null && hourly != null && hourly.time.isNotEmpty()) {
             // Open-Meteo skill §11/§19: prefer the response's own utc_offset_seconds
             // metadata over any timezone guessing when resolving the hourly index.
-            val idx = MountaineeringHelper.findHourlyIndexForCurrent(
+            MountaineeringHelper.findHourlyIndexForCurrent(
                 current = cur,
                 hourly = hourly,
                 utcOffsetSeconds = weather.utcOffsetSeconds
             )
-            if (idx in windArr.indices) (windArr.getOrNull(idx) ?: 0.0) else 0.0
         } else {
-            0.0
+            -1
         }
     }
-    val baseWind10m = if (rawWind10m > 0.0) rawWind10m else if (hourlyWindFallback > 0.0) hourlyWindFallback else 12.0
-    val peakWind80m = maxOf(rawWind80m, baseWind10m)
-    val baseGusts10m = current?.windGusts10m ?: (baseWind10m * MountaineeringHelper.calculateDynamicGustFactor(current?.cape))
+    val peakTempC: Double? = remember(current, weather.hourly, hourlyCurrentIdx, tempUnit) {
+        current?.let {
+            MountaineeringHelper.normalizeTemperatureOrNull(it.temperature2m, tempUnit)
+        } ?: weather.hourly?.temperature2m?.getOrNull(hourlyCurrentIdx)?.let {
+            MountaineeringHelper.normalizeTemperatureOrNull(it, tempUnit)
+        }
+    }
+    val rawWind10m: Double? = current?.let {
+        MountaineeringHelper.normalizeWindSpeedOrNull(it.windSpeed10m, windUnit)
+    }
+    val rawWind80m: Double? = when {
+        current?.windSpeed80m != null ->
+            MountaineeringHelper.normalizeWindSpeedOrNull(current.windSpeed80m, wind80Unit)
+        rawWind10m != null ->
+            MountaineeringHelper.adjustWindWithAltitude(rawWind10m, 10.0, 80.0)
+        else -> null
+    }
+    val hourlyWindFallback: Double? = remember(hourlyCurrentIdx, weather.hourly, windUnit) {
+        val windArr = weather.hourly?.windSpeed10m
+        if (hourlyCurrentIdx >= 0 && windArr != null && hourlyCurrentIdx in windArr.indices) {
+            MountaineeringHelper.normalizeWindSpeedOrNull(windArr.getOrNull(hourlyCurrentIdx), windUnit)
+        } else {
+            null
+        }
+    }
+    val baseWind10m: Double? = when {
+        rawWind10m != null && rawWind10m > 0.0 -> rawWind10m
+        hourlyWindFallback != null && hourlyWindFallback > 0.0 -> hourlyWindFallback
+        else -> rawWind10m ?: hourlyWindFallback
+    }
+    val peakWind80m: Double? = listOfNotNull(rawWind80m, baseWind10m).maxOrNull()
+    val baseGusts10m: Double? = when {
+        // An explicit corrupt gust stays unknown; only absent gust data derives
+        // from a valid wind observation.
+        current?.windGusts10m != null ->
+            MountaineeringHelper.normalizeWindSpeedOrNull(current.windGusts10m, gustUnit)
+        else -> baseWind10m?.times(
+            MountaineeringHelper.calculateDynamicGustFactor(
+                MountaineeringHelper.sanitizeCapeOrNull(current?.cape)
+            )
+        )
+    }
 
     // 4. Nowcast vs Forecast Badge (Validation of observational timestamp vs current time)
     // current.time is in the PEAK'S LOCAL time (timezone=auto). Convert it to a UTC instant using
     // the response's utc_offset_seconds before comparing with the device's UTC wall clock.
-    val isNowcastLive = remember(weather.current?.time, lastUpdatedTime, tick) {
-        val curTimeStr = weather.current?.time
-        if (curTimeStr.isNullOrEmpty()) {
-            true
+    val observationFreshness = remember(weather.current?.time, weather.utcOffsetSeconds, tick) {
+        resolveHeroObservationFreshness(
+            currentTime = weather.current?.time,
+            utcOffsetSeconds = weather.utcOffsetSeconds,
+            nowMillis = System.currentTimeMillis()
+        )
+    }
+
+    val rawFreezingLevelHeight = current?.freezingLevelHeight
+    val freezingLevelHeight: Double? = remember(current, mountain.altitude, peakTempC) {
+        if (rawFreezingLevelHeight != null) {
+            // A present-but-corrupt freezing level stays unknown; only an
+            // absent observation may be estimated from the valid temperature.
+            MountaineeringHelper.validFreezingLevelMeters(rawFreezingLevelHeight)
         } else {
-            try {
-                val localDateTime = java.time.LocalDateTime.parse(
-                    curTimeStr,
-                    java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME
-                )
-                val utcOffset = java.time.ZoneOffset.ofTotalSeconds(weather.utcOffsetSeconds ?: 0)
-                val instant = localDateTime.toInstant(utcOffset)
-                val diffMinutes = Math.abs(System.currentTimeMillis() - instant.toEpochMilli()) / (1000 * 60)
-                diffMinutes <= 35
-            } catch (e: Exception) {
-                true
+            peakTempC?.let {
+                MountaineeringHelper.estimateFreezingLevelOrNull(
+                    temp = it,
+                    baseAltitude = mountain.altitude
+                )?.toDouble()
             }
         }
     }
 
-    val freezingLevelHeight: Double = remember(current, mountain.altitude, peakTemp) {
-        if (current?.freezingLevelHeight != null) {
-            current.freezingLevelHeight.toDouble()
-        } else {
-            MountaineeringHelper.estimateFreezingLevel(
-                temp = peakTemp,
-                baseAltitude = mountain.altitude
-            ).toDouble()
+    val activeAdjustedCurrent = remember(
+        current,
+        weather.hourly,
+        mountain.altitude,
+        activeAltitude,
+        mountain.name,
+        mountain.latitude,
+        mountain.longitude,
+        weather.utcOffsetSeconds,
+        weather.hourlyUnits
+    ) {
+        current?.let {
+            MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+                cur = it,
+                hourly = weather.hourly,
+                mountainAltitude = mountain.altitude,
+                targetAltitude = activeAltitude,
+                mountainName = mountain.name,
+                lat = mountain.latitude,
+                lon = mountain.longitude,
+                apiUtcOffsetSeconds = weather.utcOffsetSeconds,
+                units = weather.hourlyUnits
+            )
         }
     }
 
     // 1 & 2. Linear Altitude Interpolation with Worst-Case Safety Locking
     // Environmental Lapse Rate (0.0065°C/m) + Conservative Hypothermia Protection Lock
-    val activeTemp = remember(mountain.altitude, activeAltitude, peakTemp) {
-        val activeDiff = mountain.altitude - activeAltitude
-        val interpolatedTemp = peakTemp + (activeDiff * 0.0065)
-        if (activeAltitude > mountain.altitude) {
-            minOf(interpolatedTemp, peakTemp)
-        } else {
-            interpolatedTemp
+    val activeTemp: Double? = remember(activeAdjustedCurrent, mountain.altitude, activeAltitude, peakTempC, tempUnit) {
+        activeAdjustedCurrent?.let {
+            MountaineeringHelper.normalizeTemperatureOrNull(it.temperature2m, tempUnit)
+        } ?: peakTempC?.let { peakTemp ->
+            val activeDiff = mountain.altitude - activeAltitude
+            val interpolatedTemp = peakTemp + (activeDiff * 0.0065)
+            if (!interpolatedTemp.isFinite()) null
+            else if (activeAltitude > mountain.altitude) minOf(interpolatedTemp, peakTemp)
+            else interpolatedTemp
         }
     }
 
-    // Power Law Wind Scaling with Worst-Case Safety Lock (Always pick maximum wind for safety)
-    val activeWind = remember(peakWind80m, baseWind10m, mountain.altitude, activeAltitude) {
-        val calculatedWind = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = peakWind80m,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = activeAltitude.toDouble(),
-            alpha = null
+    // 3-hour precipitation outlook for the selected altitude (free feature, within the
+    // 6-hour free window; snow/rain phase is adjusted by the active altitude).
+    val precipitationOutlook = remember(
+        weather.hourly,
+        hourlyCurrentIdx,
+        current?.time,
+        current?.weatherCode,
+        current?.temperature2m,
+        current?.snowfall,
+        mountain.altitude,
+        activeAltitude,
+        activeTemp,
+        snowUnit
+    ) {
+        resolvePrecipitationOutlook(
+            hourly = weather.hourly,
+            index = hourlyCurrentIdx,
+            fallbackWeatherCode = current?.let {
+                WeatherCodeHelper.normalizeWeatherCode(it.weatherCode)
+            } ?: WeatherCodeHelper.UNKNOWN_CODE,
+            fallbackTemperatureC = if (current != null) activeTemp else null,
+            fallbackSnowfallCm = current?.snowfall,
+            temperatureOffsetC = (mountain.altitude - activeAltitude) * 0.0065,
+            hours = 3,
+            currentHourWeatherCode = current?.weatherCode,
+            currentHourTemperatureC = if (current != null) activeTemp else null,
+            snowfallUnit = snowUnit
         )
-        maxOf(calculatedWind, baseWind10m)
     }
 
-    val activeGusts = remember(baseGusts10m, current?.cape, mountain.altitude, activeAltitude, activeWind) {
-        // Power-law altitude scaling from the summit gust — same model as the wind,
-        // so gusts DO decrease on the lower slopes instead of staying pinned to the summit value.
-        val calculatedGusts = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = baseGusts10m,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = activeAltitude.toDouble(),
-            alpha = null
+    // Shared altitude model: hero readout uses the same relative-layer wind/gust,
+    // lapse temperature, pressure and apparent-temperature core as the safety engine.
+    val activeWind: Double? = remember(
+        activeAdjustedCurrent,
+        peakWind80m,
+        baseWind10m,
+        mountain.altitude,
+        activeAltitude,
+        windUnit,
+        wind80Unit
+    ) {
+        val explicitWind80Present = current?.windSpeed80m != null
+        val adjusted80 = MountaineeringHelper.normalizeWindSpeedOrNull(
+            activeAdjustedCurrent?.windSpeed80m,
+            wind80Unit
         )
-        // No summit-value floor here. Only enforce the physical invariant that a gust is
-        // never weaker than the CAPE-scaled local wind (which itself already varies by altitude).
-        maxOf(calculatedGusts, activeWind * MountaineeringHelper.calculateDynamicGustFactor(current?.cape))
+        val adjusted10 = MountaineeringHelper.normalizeWindSpeedOrNull(
+            activeAdjustedCurrent?.windSpeed10m,
+            windUnit
+        )
+        when {
+            activeAdjustedCurrent != null && adjusted80 != null -> adjusted80
+            // Present-but-corrupt 80m wind stays unknown; do not re-derive it
+            // from the 10m wind.
+            explicitWind80Present -> null
+            activeAdjustedCurrent != null && adjusted10 != null ->
+                MountaineeringHelper.adjustWindWithAltitude(adjusted10, 10.0, 80.0)
+            peakWind80m != null -> {
+                val calculatedWind = MountaineeringHelper.adjustWindWithAltitude(
+                    referenceWind = peakWind80m,
+                    referenceElevation = mountain.altitude.toDouble(),
+                    targetAltitude = activeAltitude.toDouble(),
+                    alpha = null
+                )
+                baseWind10m?.let { maxOf(calculatedWind, it) } ?: calculatedWind
+            }
+            else -> null
+        }
     }
 
-    val activePressure = remember(current, mountain.altitude, activeAltitude, activeTemp) {
-        if (current != null) {
-            val qnhVal = current.pressureMsl ?: 1013.25
-            MountaineeringHelper.calculateBarometricPressure(
-                basePressure = current.surfacePressure,
-                baseTemp = current.temperature2m,
-                baseAltitude = mountain.altitude,
-                targetAltitude = activeAltitude,
-                targetTemp = activeTemp,
-                qnh = qnhVal
+    val activeGusts: Double? = remember(
+        activeAdjustedCurrent,
+        baseGusts10m,
+        current?.cape,
+        mountain.altitude,
+        activeAltitude,
+        activeWind,
+        gustUnit
+    ) {
+        val explicitGustPresent = current?.windGusts10m != null
+        val adjustedGust = MountaineeringHelper.normalizeWindSpeedOrNull(
+            activeAdjustedCurrent?.windGusts10m,
+            gustUnit
+        )
+        if (activeAdjustedCurrent != null && adjustedGust != null) {
+            adjustedGust
+        } else if (explicitGustPresent) {
+            // A present-but-corrupt explicit gust stays unknown; never replace
+            // it with a wind-derived estimate.
+            null
+        } else {
+            // Power-law altitude scaling from the summit gust — same model as the wind,
+            // so gusts DO decrease on the lower slopes instead of staying pinned to the summit value.
+            val calculatedGusts = baseGusts10m?.let { baseGust ->
+                MountaineeringHelper.adjustWindWithAltitude(
+                    referenceWind = baseGust,
+                    referenceElevation = mountain.altitude.toDouble(),
+                    targetAltitude = activeAltitude.toDouble(),
+                    alpha = null
+                )
+            }
+            val windComponent = activeWind?.times(
+                MountaineeringHelper.calculateDynamicGustFactor(
+                    MountaineeringHelper.sanitizeCapeOrNull(current?.cape)
+                )
             )
-        } else {
-            1013.25 * Math.pow(1.0 - 0.0000225577 * activeAltitude, 5.25588)
+            when {
+                // No summit-value floor here. Only enforce the physical invariant that a gust is
+                // never weaker than the CAPE-scaled local wind (which itself already varies by altitude).
+                calculatedGusts != null && windComponent != null -> maxOf(calculatedGusts, windComponent)
+                calculatedGusts != null -> calculatedGusts
+                else -> null
+            }
         }
     }
 
-    val activeHumidity = remember(current, mountain.altitude, activeAltitude, activeTemp, activePressure) {
-        val baseHumidity = (current?.relativeHumidity2m ?: 50.0).toDouble()
-        val qnhVal = current?.pressureMsl ?: 1013.25
-        val basePressure = current?.surfacePressure ?: MountaineeringHelper.calculateBarometricPressure(null, peakTemp, mountain.altitude, mountain.altitude, qnh = qnhVal)
-        MountaineeringHelper.adjustHumidityWithAltitude(
-            baseHumidity = baseHumidity,
-            baseTemp = peakTemp,
-            basePressure = basePressure,
-            targetTemp = activeTemp,
-            targetPressure = activePressure
+    val activePressure: Double? = remember(
+        activeAdjustedCurrent,
+        current,
+        mountain.altitude,
+        activeAltitude,
+        peakTempC,
+        activeTemp
+    ) {
+        resolveHeroPressureHpa(
+            adjustedPressureHpa = activeAdjustedCurrent?.surfacePressure,
+            current = current,
+            mountainAltitudeM = mountain.altitude,
+            targetAltitudeM = activeAltitude,
+            baseTempC = peakTempC,
+            targetTempC = activeTemp
+        )
+    }
+
+    val activeHumidity: Double? = remember(
+        activeAdjustedCurrent,
+        current,
+        mountain.altitude,
+        activeAltitude,
+        peakTempC,
+        activeTemp,
+        activePressure
+    ) {
+        resolveHeroHumidityPct(
+            adjustedHumidityPct = activeAdjustedCurrent?.relativeHumidity2m,
+            current = current,
+            mountainAltitudeM = mountain.altitude,
+            targetAltitudeM = activeAltitude,
+            baseTempC = peakTempC,
+            targetTempC = activeTemp,
+            targetPressureHpa = activePressure
         )
     }
 
     // 6. RealFeel Composite (Wind Chill for cold, Heat Index for hot, Dry Bulb otherwise)
-    val activeApparent = remember(activeTemp, activeWind, activeHumidity) {
-        MountaineeringHelper.calculateApparentTemperature(
+    val activeApparent: Double? = remember(
+        activeAdjustedCurrent,
+        activeTemp,
+        activeWind,
+        activeHumidity,
+        tempUnit
+    ) {
+        activeAdjustedCurrent?.apparentTemperature?.let {
+            MountaineeringHelper.normalizeTemperatureOrNull(it, tempUnit)
+        } ?: MountaineeringHelper.calculateApparentTemperatureOrNull(
             temp = activeTemp,
             windSpeed = activeWind,
-            humidity = activeHumidity,
+            humidityPct = activeHumidity,
             isNight = false
         )
     }
 
-    val activeOxygenPct = remember(activePressure) {
-        (activePressure / 1013.25) * 100.0
+    val activeOxygenPct: Double? = remember(activePressure) {
+        activePressure?.let { (it / 1013.25) * 100.0 }
     }
 
-    // 5. Rapid Change Safety Threshold Alert
-    val isHazardousLevel = activeWind >= 38.0 || activeGusts >= 55.0 || activeApparent <= -15.0 || activeTemp <= -20.0
-
-    // Dynamic Freezing Level Assessment
-    val freezingSummary = remember(freezingLevelHeight, mountain.altitude) {
-        val fLevel = freezingLevelHeight.toInt()
-        when {
-            fLevel >= mountain.altitude -> {
-                "تراز صفر درجه بالاتر از قله صعود است (مسیر صعود کاملاً بالای صفر درجه و عاری از یخبندان سطحی اتمسفری)"
-            }
-            fLevel <= 1000 -> {
-                "کل مخروط کوهستان زیر صفر درجه قرار دارد (یخبندان یکپارچه از کوهپایه تا قله)"
-            }
-            else -> {
-                "خط صفر درجه (تراز انجماد): ارتفاع ${PersianDateHelper.formatToPersianDigits(fLevel)} متر (از این ارتفاع به بالا جبهه‌های صخره‌ای مستعد انجماد و برف منجمد هستند)"
-            }
-        }
+    // 5. Dynamic always-visible safety status (never collapses when altitude changes).
+    val heroAlert = remember(
+        activeWind,
+        activeGusts,
+        activeApparent,
+        activeTemp,
+        activeOxygenPct,
+        precipitationOutlook,
+        current?.weatherCode,
+        activeAltitude
+    ) {
+        evaluateHeroConditions(
+            windSpeed = activeWind,
+            windGusts = activeGusts,
+            apparentTemp = activeApparent,
+            airTemp = activeTemp,
+            oxygenPct = activeOxygenPct,
+            precipitationProbability = precipitationOutlook.probability.takeIf {
+                precipitationOutlook.probabilityAvailable
+            },
+            weatherCode = current?.let {
+                WeatherCodeHelper.normalizeWeatherCode(it.weatherCode)
+            } ?: WeatherCodeHelper.UNKNOWN_CODE,
+            altitudeM = activeAltitude
+        )
     }
+    val heroAlertLevel = heroAlert.level
 
     // Generate altitudes in descending order: start from peak/summit altitude down to 1000m
     val altitudeSteps = remember(mountain.altitude) {
@@ -2334,58 +3067,45 @@ fun MountainHeroCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         // 4. Nowcast vs Forecast Badge
-                        if (isNowcastLive) {
-                            Surface(
-                                shape = RoundedCornerShape(100),
-                                color = (if (isDark) Color(0xFF00E676) else Color(0xFF15803D)).copy(alpha = 0.12f),
-                                border = BorderStroke(1.dp, (if (isDark) Color(0xFF00E676) else Color(0xFF15803D)).copy(alpha = 0.35f))
+                        val timeString = weather.current?.time?.split("T")?.getOrNull(1)?.take(5) ?: ""
+                        val pTime = if (timeString.isNotEmpty()) PersianDateHelper.formatToPersianDigits(timeString) else ""
+                        val nowcastBadgeColor = when (observationFreshness) {
+                            HeroObservationFreshness.LIVE ->
+                                if (isDark) Color(0xFF00E676) else Color(0xFF15803D)
+                            HeroObservationFreshness.DELAYED ->
+                                if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
+                            HeroObservationFreshness.UNKNOWN ->
+                                if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+                        }
+                        val nowcastBadgeText = when (observationFreshness) {
+                            HeroObservationFreshness.LIVE -> "مشاهدات زنده"
+                            HeroObservationFreshness.DELAYED ->
+                                if (pTime.isNotEmpty()) "پیش‌بینی ($pTime)" else "پیش‌بینی"
+                            HeroObservationFreshness.UNKNOWN -> "زمان مشاهدات نامشخص"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(100),
+                            color = nowcastBadgeColor.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, nowcastBadgeColor.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(RoundedCornerShape(100))
-                                            .background(if (isDark) Color(0xFF00E676) else Color(0xFF15803D))
-                                    )
-                                    Text(
-                                        text = "مشاهدات زنده",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isDark) Color(0xFF00E676) else Color(0xFF15803D)
-                                    )
-                                }
-                            }
-                        } else {
-                            val timeString = weather.current?.time?.split("T")?.getOrNull(1)?.take(5) ?: ""
-                            val pTime = if (timeString.isNotEmpty()) PersianDateHelper.formatToPersianDigits(timeString) else ""
-                            Surface(
-                                shape = RoundedCornerShape(100),
-                                color = (if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)).copy(alpha = 0.12f),
-                                border = BorderStroke(1.dp, (if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)).copy(alpha = 0.35f))
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(RoundedCornerShape(100))
-                                            .background(if (isDark) Color(0xFFFFB300) else Color(0xFFB45309))
-                                    )
-                                    Text(
-                                        text = if (pTime.isNotEmpty()) "پیش‌بینی ($pTime)" else "پیش‌بینی",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isDark) Color(0xFFFFB300) else Color(0xFFB45309),
-                                        maxLines = 1
-                                    )
-                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(RoundedCornerShape(100))
+                                        .background(nowcastBadgeColor)
+                                )
+                                Text(
+                                    text = nowcastBadgeText,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = nowcastBadgeColor,
+                                    maxLines = 1
+                                )
                             }
                         }
 
@@ -2633,288 +3353,594 @@ fun MountainHeroCard(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // RealFeel Composite Box for Selected Active Altitude
+                // Weather Snapshot Panel — calm, minimal, and scannable at a glance.
+                val tempLevel = RiskAggregation.worstOf(
+                    RiskPolicy.coldAirOrNull(activeTemp),
+                    RiskPolicy.heatAirOrNull(activeTemp)
+                )
+                val tempColor = RiskPalette.tint(tempLevel, isDark)
+                val panelShape = RoundedCornerShape(24.dp)
+                val alertTone = RiskPalette.tone(heroAlert.riskLevel, isDark)
+                val alertColor = alertTone.tint
+                val alertIcon = when (heroAlertLevel) {
+                    HeroAlertLevel.DANGER -> Icons.Default.Warning
+                    HeroAlertLevel.CAUTION -> Icons.Default.Info
+                    HeroAlertLevel.SAFE -> Icons.Default.CheckCircle
+                    null -> Icons.Default.Info
+                }
+                val panelBorderColor = alertTone.border
+                val panelBackground = Brush.verticalGradient(
+                    colors = if (isDark) {
+                        listOf(Color(0xFF111A28), Color(0xFF0A0F18))
+                    } else {
+                        listOf(Color(0xFFFFFFFF), Color(0xFFF6F9FC))
+                    }
+                )
+
+                // Dynamic status copy — the banner itself never leaves the layout.
+                val pAppAlertFormatted = activeApparent?.let {
+                    PersianDateHelper.formatToPersianDigits(
+                        String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(it))
+                    )
+                } ?: "—"
+                val appAlertSign = if (activeApparent != null && activeApparent < -0.05) "−" else ""
+                val pWindAlert = activeWind?.let {
+                    PersianDateHelper.formatToPersianDigits(
+                        String.format(java.util.Locale.US, "%.0f", it)
+                    )
+                } ?: "—"
+                val pGustAlert = activeGusts?.let {
+                    PersianDateHelper.formatToPersianDigits(
+                        String.format(java.util.Locale.US, "%.0f", it)
+                    )
+                } ?: "—"
+                val pOxyAlert = activeOxygenPct?.let {
+                    PersianDateHelper.formatToPersianDigits(it.toInt())
+                } ?: "—"
+                val pPrecipAlert = if (precipitationOutlook.probabilityAvailable) {
+                    PersianDateHelper.formatToPersianDigits(precipitationOutlook.probability)
+                } else {
+                    "—"
+                }
+                val pAltAlert = PersianDateHelper.formatToPersianDigits(activeAltitude)
+                val pAirAlertFormatted = activeTemp?.let {
+                    PersianDateHelper.formatToPersianDigits(
+                        String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(it))
+                    )
+                } ?: "—"
+                val airAlertSign = if (activeTemp != null && activeTemp < -0.05) "−" else ""
+                val genericAlertSummary =
+                    "ارتفاع $pAltAlert متر  •  باد $pWindAlert ک‌م/س  •  دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C"
+
+                // All cause flags come from the central risk evaluation so the copy below can
+                // never drift from the actual hero alert level.
+                val hasWindDanger = heroAlert.wind == RiskLevel.DANGER
+                val hasGustDanger = heroAlert.gusts == RiskLevel.DANGER
+                val hasColdDanger = heroAlert.cold == RiskLevel.DANGER
+                val hasHeatDanger = heroAlert.heat == RiskLevel.DANGER
+                val hasOxygenDanger = heroAlert.oxygen == RiskLevel.DANGER
+                val hasPrecipDanger = heroAlert.precipitation == RiskLevel.DANGER
+                val hasThunderDanger = heroAlert.thunder == RiskLevel.DANGER
+                val dangerCauseCount = listOf(
+                    hasWindDanger, hasGustDanger, hasColdDanger, hasHeatDanger,
+                    hasOxygenDanger, hasPrecipDanger, hasThunderDanger
+                ).count { it }
+
+                val hasWindCaution = heroAlert.windLevel == RiskLevel.CAUTION
+                val hasThermalCaution = heroAlert.thermalLevel == RiskLevel.CAUTION
+                val hasOxygenCaution = heroAlert.oxygen == RiskLevel.CAUTION
+                val hasPrecipCaution = heroAlert.precipitation == RiskLevel.CAUTION
+                val cautionCauseCount = listOf(
+                    hasWindCaution, hasThermalCaution, hasOxygenCaution, hasPrecipCaution
+                ).count { it }
+
+                val heroAlertTitle = when (heroAlertLevel) {
+                    HeroAlertLevel.DANGER -> when {
+                        dangerCauseCount > 1 -> "هشدار شرایط پرخطر"
+                        hasWindDanger || hasGustDanger -> "هشدار باد شدید"
+                        hasColdDanger -> "هشدار سرمای شدید"
+                        hasHeatDanger -> "هشدار گرمای شدید"
+                        hasOxygenDanger -> "هشدار کمبود اکسیژن"
+                        hasThunderDanger -> "هشدار رعدوبرق"
+                        else -> "هشدار بارش شدید"
+                    }
+                    HeroAlertLevel.CAUTION -> when {
+                        cautionCauseCount > 1 -> "شرایط نیازمند احتیاط"
+                        hasWindCaution -> "احتیاط در برابر باد"
+                        hasThermalCaution -> "احتیاط در برابر دما"
+                        hasOxygenCaution -> "احتیاط: کاهش اکسیژن"
+                        else -> "احتیاط: احتمال بارش"
+                    }
+                    HeroAlertLevel.SAFE -> "شرایط جوی مساعد"
+                    null -> "وضعیت جوی نامشخص"
+                }
+
+                val hasColdApparentDanger = RiskPolicy.coldApparentOrNull(activeApparent) == RiskLevel.DANGER
+                val hasHeatApparentDanger = RiskPolicy.heatApparentOrNull(activeApparent) == RiskLevel.DANGER
+                val hasColdApparentCaution = RiskPolicy.coldApparentOrNull(activeApparent) == RiskLevel.CAUTION
+                val hasHeatApparentCaution = RiskPolicy.heatApparentOrNull(activeApparent) == RiskLevel.CAUTION
+
+                val dangerRiskParts = buildList {
+                    if (hasColdDanger) {
+                        if (hasColdApparentDanger) add("دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C")
+                        else add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                    }
+                    if (hasHeatDanger) {
+                        if (hasHeatApparentDanger) add("دمای محسوس \u200E$appAlertSign$pAppAlertFormatted°C")
+                        else add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                    }
+                    if (hasWindDanger) add("باد $pWindAlert ک‌م/س")
+                    if (hasGustDanger) add("تندباد $pGustAlert ک‌م/س")
+                    if (hasOxygenDanger) add("اکسیژن $pOxyAlert٪")
+                    if (hasThunderDanger) add("رعدوبرق")
+                    if (hasPrecipDanger) add("احتمال بارش $pPrecipAlert٪")
+                }
+                val cautionRiskParts = buildList {
+                    if (hasWindCaution) {
+                        if (heroAlert.wind == RiskLevel.CAUTION) add("باد $pWindAlert ک‌م/س")
+                        else add("تندباد $pGustAlert ک‌م/س")
+                    }
+                    if (hasThermalCaution) {
+                        if (heroAlert.heat == RiskLevel.CAUTION && heroAlert.cold == RiskLevel.SAFE) {
+                            if (hasHeatApparentCaution) add("دمای محسوس \u200E$appAlertSign$pAppAlertFormatted°C")
+                            else add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                        } else {
+                            if (hasColdApparentCaution) add("دمای حسی \u200E$appAlertSign$pAppAlertFormatted°C")
+                            else add("دمای هوا \u200E$airAlertSign$pAirAlertFormatted°C")
+                        }
+                    }
+                    if (hasOxygenCaution) add("اکسیژن $pOxyAlert٪")
+                    if (hasPrecipCaution) add("احتمال بارش $pPrecipAlert٪")
+                }
+                val heroAlertDetail = when (heroAlertLevel) {
+                    HeroAlertLevel.SAFE -> genericAlertSummary
+                    HeroAlertLevel.CAUTION, HeroAlertLevel.DANGER -> {
+                        val parts = if (heroAlertLevel == HeroAlertLevel.DANGER) dangerRiskParts else cautionRiskParts
+                        if (parts.isEmpty()) {
+                            genericAlertSummary
+                        } else {
+                            "ارتفاع $pAltAlert متر  •  ${parts.take(2).joinToString("  •  ")}"
+                        }
+                    }
+                    null -> "داده‌های حیاتی ناقص است؛ ارزیابی ایمنی ممکن نیست"
+                }
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(
-                            if (isDark) Color(0xFF0F1420) else Color(0xFFF1F5F9)
-                        )
-                        .border(
-                            1.dp,
-                            if (isHazardousLevel) {
-                                if (isDark) Color(0xFFFF5252).copy(alpha = 0.6f) else Color(0xFFB91C1C).copy(alpha = 0.6f)
-                            } else {
-                                getAccentColor().copy(alpha = 0.25f)
-                            },
-                            RoundedCornerShape(22.dp)
-                        )
-                        .padding(16.dp)
+                        .clip(panelShape)
+                        .background(panelBackground)
+                        .border(1.dp, panelBorderColor, panelShape)
+                        .padding(18.dp)
                 ) {
-                    // 5. Rapid Hazard Alert Banner inside Hero Card if threshold crossed
-                    if (isHazardousLevel) {
-                        val infiniteTransition = rememberInfiniteTransition(label = "rapidHazardPulse")
-                        val alertAlpha by infiniteTransition.animateFloat(
-                            initialValue = 0.45f,
-                            targetValue = 1.0f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 900, easing = LinearEasing),
-                                repeatMode = RepeatMode.Reverse
-                            ),
-                            label = "alertAlpha"
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)).copy(alpha = 0.15f * alertAlpha)
-                                )
-                                .border(
-                                    1.dp,
-                                    (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)).copy(alpha = alertAlpha),
-                                    RoundedCornerShape(12.dp)
-                                )
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Warning,
-                                contentDescription = "Rapid Hazard Alert",
-                                tint = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
-                                modifier = Modifier.size(16.dp)
+                    // Persistent dynamic status banner — same structure and height at every altitude,
+                    // so switching altitude steps never causes a layout jump.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(alertTone.container)
+                            .border(
+                                1.dp,
+                                alertTone.border,
+                                RoundedCornerShape(14.dp)
                             )
-                            val absAppAlert = kotlin.math.abs(activeApparent)
-                            val pAppAlertFormatted = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppAlert))
-                            val appAlertSign = if (activeApparent < -0.05) "−" else if (activeApparent > 0.05) "+" else ""
-                            val pWindAlert = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeWind))
+                            .padding(horizontal = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        Icon(
+                            imageVector = alertIcon,
+                            contentDescription = heroAlertTitle,
+                            tint = alertColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "⚠️ منطقه پرخطر در ${PersianDateHelper.formatToPersianDigits(activeAltitude)} متر (باد: $pWindAlert ک‌م/س | احساسی: \u200E$appAlertSign$pAppAlertFormatted°C)",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isDark) Color(0xFFFF8A80) else Color(0xFFB91C1C),
-                                lineHeight = 15.sp,
+                                text = heroAlertTitle,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Black,
+                                color = alertColor,
                                 maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = heroAlertDetail,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = alertColor.copy(alpha = 0.88f),
+                                lineHeight = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Primary readout: actual air temperature + condition glyph.
+                    val weatherCode = WeatherCodeHelper.normalizeWeatherCode(current?.weatherCode)
+                    val weatherIsDay = current?.isDay?.takeIf { it == 0 || it == 1 } ?: 1
+                    val conditionTint = remember(weatherCode, weatherIsDay, isDark) {
+                        WeatherCodeHelper.getConditionAccentColor(weatherCode, weatherIsDay, isDark)
+                    }
+                    val dominantConditionText = remember(weatherCode, weatherIsDay) {
+                        WeatherCodeHelper.getDescription(weatherCode, weatherIsDay)
                     }
 
-                    // 6. Main Prominent RealFeel Temperature Readout (centered) + 3-column metric tiles
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        // هم‌راستای «دمای شاخص» در کل اپ: دمای واقعی همیشه مقدار
-                        // اصلی بزرگ است (CurrentWeatherSection هم همین است).
-                        // پیش‌تر در شرایط سوزباد/گرما، دمای حسی بزرگ می‌شد و در
-                        // کارت دیگر دمای واقعی — کوهنورد دو دمای متفاوت می‌دید.
-                        // حالا: واقعی = بزرگ + برچسب، دمای حسی/گرما = پیل مکمل.
-                        val mainDisplayTemp = activeTemp
-                        val absMainTemp = kotlin.math.abs(mainDisplayTemp)
-                        val pMainTempFormatted = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absMainTemp))
-                        val mainSign = if (mainDisplayTemp < -0.05) "−" else if (mainDisplayTemp > 0.05) "+" else ""
-
-                        val mainLabel = "دمای واقعی هوا"
-
-                        Text(
-                            text = mainLabel,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.6f)
+                    val mainDisplayTemp = activeTemp
+                    val pMainTempFormatted = mainDisplayTemp?.let {
+                        PersianDateHelper.formatToPersianDigits(
+                            String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(it))
                         )
+                    } ?: "—"
+                    val mainSign = if (mainDisplayTemp != null && mainDisplayTemp < -0.05) "−" else ""
+                    val apparentNow = activeApparent
+                    val tempNow = activeTemp
+                    val feelsDiff = if (apparentNow != null && tempNow != null) {
+                        apparentNow - tempNow
+                    } else {
+                        null
+                    }
 
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Row(
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "\u200E$mainSign$pMainTempFormatted°C",
-                                fontSize = 34.sp,
-                                fontWeight = FontWeight.Black,
-                                color = if (mainDisplayTemp <= 0.0) (if (isDark) Color(0xFF00E5FF) else Color(0xFF00838F)) else (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
+                                text = "دمای واقعی هوا",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = getTextColor(0.52f),
+                                letterSpacing = 0.2.sp
                             )
-
-                            // دمای شاخص مکمل (حسی/سوزباد یا گرما) — همیشه مکملِ دمای
-                            // واقعیِ اصلی، تا با CurrentWeatherSection یکی باشد.
-                            if ((activeTemp - activeApparent).let { kotlin.math.abs(it) } >= 0.5) {
-                                val absFeel = kotlin.math.abs(activeApparent)
-                                val pFeelFormatted = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absFeel))
-                                val feelSign = if (activeApparent < -0.05) "−" else if (activeApparent > 0.05) "+" else ""
-                                val feelLabel = if (activeApparent < activeTemp) "سوزباد" else "حسی"
-                                Surface(
-                                    shape = RoundedCornerShape(9.dp),
-                                    color = getTextColor(0.05f),
-                                    border = BorderStroke(0.6.dp, getTextColor(0.10f))
+                            Spacer(modifier = Modifier.height(2.dp))
+                            CompositionLocalProvider(
+                                LocalLayoutDirection provides LayoutDirection.Ltr
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     Text(
-                                        text = "$feelLabel: \u200E$feelSign$pFeelFormatted°C",
-                                        fontSize = 10.sp,
+                                        text = "\u200E$mainSign$pMainTempFormatted",
+                                        fontSize = 38.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = tempColor
+                                    )
+                                    if (mainDisplayTemp != null) {
+                                        Text(
+                                            text = "°C",
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Black,
+                                            color = tempColor.copy(alpha = 0.85f),
+                                            modifier = Modifier.padding(bottom = 7.dp),
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+
+                            // Feels-like (wind chill / heat) stays visually attached to the actual temperature.
+                            if (apparentNow != null && tempNow != null &&
+                                kotlin.math.abs(apparentNow - tempNow) >= 0.5
+                            ) {
+                                val isColder = apparentNow - tempNow < 0.0
+                                val feelLevel = RiskAggregation.worstOf(
+                                    RiskPolicy.coldApparentOrNull(apparentNow),
+                                    RiskPolicy.heatApparentOrNull(apparentNow)
+                                )
+                                val feelColor = RiskPalette.tint(feelLevel, isDark)
+                                val pFeelFormatted = PersianDateHelper.formatToPersianDigits(
+                                    String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(apparentNow))
+                                )
+                                val feelSign = if (apparentNow < -0.05) "−" else ""
+                                val feelLabel = if (isColder) "سوزباد" else "دمای محسوس"
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isColder) WeatherMetricIcons.WindChill else WeatherMetricIcons.Temperature,
+                                        contentDescription = null,
+                                        tint = feelColor,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "$feelLabel:",
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = getTextColor(0.6f),
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                        maxLines = 1
+                                        color = getTextColor(0.58f)
+                                    )
+                                    Text(
+                                        text = "\u200E$feelSign$pFeelFormatted°C",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = feelColor
                                     )
                                 }
                             } else {
-                                Text(
-                                    text = "(بدون اثر سوزباد)",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Normal,
-                                    color = getTextColor(0.45f),
-                                    modifier = Modifier.padding(bottom = 6.dp)
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = WeatherMetricIcons.Temperature,
+                                        contentDescription = null,
+                                        tint = getTextColor(0.45f),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = if (feelsDiff == null) {
+                                            "دمای محسوس نامشخص"
+                                        } else {
+                                            "بدون تفاوت محسوس با دمای هوا"
+                                        },
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = getTextColor(0.5f)
+                                    )
+                                }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
 
-                        // Three equal-width metric tiles: Wind / Gusts / Oxygen
-                        val pWind = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeWind))
-                        val pGusts = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", activeGusts))
-                        val pOxy = PersianDateHelper.formatToPersianDigits(activeOxygenPct.toInt())
-
-                        val windTileColor = if (activeWind > 35.0) (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)) else getAccentColor()
-                        val gustTileColor = if (activeGusts > 45.0) (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)) else getAccentColor()
-                        val oxyTileColor = when {
-                            activeOxygenPct < 60.0 -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                            activeOxygenPct < 75.0 -> if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
-                            else -> if (isDark) Color(0xFF00E676) else Color(0xFF2E7D32)
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Box(
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(conditionTint.copy(alpha = if (isDark) 0.10f else 0.08f))
+                                .border(
+                                    1.dp,
+                                    conditionTint.copy(alpha = if (isDark) 0.24f else 0.20f),
+                                    RoundedCornerShape(20.dp)
+                                ),
+                            contentAlignment = Alignment.Center
                         ) {
-                            // Wind tile
-                            Surface(
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(14.dp),
-                                color = windTileColor.copy(alpha = if (isDark) 0.08f else 0.06f),
-                                border = BorderStroke(0.8.dp, windTileColor.copy(alpha = 0.35f))
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(modifier = Modifier.height(16.dp), contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.Air,
-                                            contentDescription = "Wind",
-                                            tint = windTileColor,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "باد",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = getTextColor(0.55f),
-                                        maxLines = 1
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = "$pWind ک‌م/س",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = windTileColor,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-
-                            // Gusts tile
-                            Surface(
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(14.dp),
-                                color = gustTileColor.copy(alpha = if (isDark) 0.08f else 0.06f),
-                                border = BorderStroke(0.8.dp, gustTileColor.copy(alpha = 0.35f))
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(modifier = Modifier.height(16.dp), contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.Thunderstorm,
-                                            contentDescription = "Gusts",
-                                            tint = gustTileColor,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "تندباد",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = getTextColor(0.55f),
-                                        maxLines = 1
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = "$pGusts ک‌م/س",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = gustTileColor,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-
-                            // Oxygen tile
-                            Surface(
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(14.dp),
-                                color = oxyTileColor.copy(alpha = if (isDark) 0.08f else 0.06f),
-                                border = BorderStroke(0.8.dp, oxyTileColor.copy(alpha = 0.35f))
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 10.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    Box(modifier = Modifier.height(16.dp), contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = "🫁",
-                                            fontSize = 12.sp
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "اکسیژن",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = getTextColor(0.55f),
-                                        maxLines = 1
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = "$pOxy٪",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = oxyTileColor,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
+                            Icon(
+                                imageVector = WeatherCodeHelper.getIcon(weatherCode, weatherIsDay),
+                                contentDescription = dominantConditionText,
+                                tint = conditionTint,
+                                modifier = Modifier.size(34.dp)
+                            )
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Dominant weather phenomenon for the selected altitude: plain-language
+                    // readout of the current sky condition right under the larger condition glyph.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(conditionTint.copy(alpha = if (isDark) 0.07f else 0.06f))
+                            .border(
+                                1.dp,
+                                conditionTint.copy(alpha = if (isDark) 0.20f else 0.18f),
+                                RoundedCornerShape(13.dp)
+                            )
+                            .padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(100))
+                                .background(conditionTint)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "پدیده جوی غالب",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = getTextColor(0.52f),
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = dominantConditionText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = getTextColor(0.92f),
+                                lineHeight = 15.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // 3-hour precipitation summary for the active altitude.
+                    val heroPrecipAvailable = precipitationOutlook.probabilityAvailable
+                    val heroPrecipPhaseKnown = precipitationOutlook.phaseKnown
+                    val heroPrecipActive = heroPrecipAvailable && precipitationOutlook.probability > 0
+                    val heroPrecipIsSnow = heroPrecipPhaseKnown && precipitationOutlook.isSnow
+                    val heroPrecipColor = when {
+                        heroPrecipActive && heroPrecipPhaseKnown ->
+                            getPrecipitationAccentColor(true, heroPrecipIsSnow)
+                        heroPrecipActive -> RiskPalette.tint(null, isDark)
+                        else -> getTextColor(0.45f)
+                    }
+                    val heroPrecipValueColor = if (heroPrecipActive) {
+                        heroPrecipColor
+                    } else {
+                        getTextColor(0.48f)
+                    }
+                    val heroPrecipIcon = if (heroPrecipPhaseKnown) {
+                        WeatherCodeHelper.getPrecipitationTypeIcon(
+                            weatherCode = precipitationOutlook.weatherCode,
+                            temperatureC = precipitationOutlook.temperatureC,
+                            snowOverride = heroPrecipIsSnow
+                        )
+                    } else {
+                        WeatherMetricIcons.Cloud
+                    }
+                    val heroPrecipDescription = when {
+                        !heroPrecipPhaseKnown -> "وضعیت نوع بارش نامشخص"
+                        heroPrecipIsSnow -> "احتمال بارش برف"
+                        else -> "احتمال بارش باران"
+                    }
+                    val heroPrecipSubtitle = when {
+                        !heroPrecipAvailable -> "داده در دسترس نیست"
+                        precipitationOutlook.probability <= 0 -> "بارش محتمل نیست"
+                        !heroPrecipPhaseKnown -> "نوع بارش نامشخص"
+                        heroPrecipIsSnow && precipitationOutlook.snowAmountCm != null &&
+                            precipitationOutlook.snowAmountCm > 0.05 -> {
+                            val snowAmt = PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.1f", precipitationOutlook.snowAmountCm)
+                            )
+                            "برف تازه: $snowAmt س‌م"
+                        }
+                        heroPrecipIsSnow -> "بارش برف"
+                        else -> "بارش باران"
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(
+                                if (heroPrecipActive) {
+                                    heroPrecipColor.copy(alpha = if (isDark) 0.10f else 0.07f)
+                                } else {
+                                    getTextColor(if (isDark) 0.035f else 0.025f)
+                                }
+                            )
+                            .border(
+                                1.dp,
+                                if (heroPrecipActive) {
+                                    heroPrecipColor.copy(alpha = 0.24f)
+                                } else {
+                                    getTextColor(0.07f)
+                                },
+                                RoundedCornerShape(15.dp)
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(heroPrecipColor.copy(alpha = if (heroPrecipActive) 0.14f else 0.07f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = heroPrecipIcon,
+                                contentDescription = heroPrecipDescription,
+                                tint = heroPrecipColor,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "احتمال بارش ۳ ساعته",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = getTextColor(0.58f),
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = heroPrecipSubtitle,
+                                fontSize = 9.5.sp,
+                                fontWeight = if (heroPrecipActive) FontWeight.Bold else FontWeight.Medium,
+                                color = if (heroPrecipActive) heroPrecipColor else getTextColor(0.5f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = if (heroPrecipAvailable) {
+                                "${PersianDateHelper.formatToPersianDigits(precipitationOutlook.probability)}٪"
+                            } else {
+                                "—"
+                            },
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Black,
+                            color = heroPrecipValueColor,
+                            maxLines = 1
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // Quiet 3-column metric strip: wind / gusts / oxygen.
+                    val pWind = activeWind?.let {
+                        PersianDateHelper.formatToPersianDigits(
+                            String.format(java.util.Locale.US, "%.0f", it)
+                        )
+                    } ?: "—"
+                    val pGusts = activeGusts?.let {
+                        PersianDateHelper.formatToPersianDigits(
+                            String.format(java.util.Locale.US, "%.0f", it)
+                        )
+                    } ?: "—"
+                    val pOxy = activeOxygenPct?.let {
+                        PersianDateHelper.formatToPersianDigits(it.toInt())
+                    } ?: "—"
+                    val windTileColor = RiskPalette.tint(heroAlert.wind, isDark)
+                    val gustTileColor = RiskPalette.tint(heroAlert.gusts, isDark)
+                    val oxyTileColor = RiskPalette.tint(heroAlert.oxygen, isDark)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        HeroMetricItem(
+                            modifier = Modifier.weight(1f),
+                            icon = WeatherMetricIcons.Wind,
+                            label = "باد",
+                            value = pWind,
+                            unit = if (activeWind != null) "ک‌م/س" else null,
+                            color = windTileColor,
+                            mutedColor = getTextColor(0.54f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(36.dp)
+                                .background(getTextColor(0.09f))
+                        )
+                        HeroMetricItem(
+                            modifier = Modifier.weight(1f),
+                            icon = WeatherMetricIcons.Gust,
+                            label = "تندباد",
+                            value = pGusts,
+                            unit = if (activeGusts != null) "ک‌م/س" else null,
+                            color = gustTileColor,
+                            mutedColor = getTextColor(0.54f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(36.dp)
+                                .background(getTextColor(0.09f))
+                        )
+                        HeroMetricItem(
+                            modifier = Modifier.weight(1f),
+                            icon = WeatherMetricIcons.Oxygen,
+                            label = "اکسیژن",
+                            value = if (activeOxygenPct != null) "$pOxy٪" else "—",
+                            color = oxyTileColor,
+                            mutedColor = getTextColor(0.54f)
+                        )
                     }
                 }
 
                 Spacer(modifier = Modifier.height(18.dp))
-                
+
                 // Cyberpunk styled thin divider line
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2949,6 +3975,7 @@ fun MountainHeroCard(
                 val maxGaugeElevation = mountain.altitude.coerceAtLeast(minGaugeElevation + 1)
                 val rangeGauge = (maxGaugeElevation - minGaugeElevation).coerceAtLeast(1)
                 val markerRatio = ((activeAltitude - minGaugeElevation).coerceAtLeast(0) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
+                val freezeColor = if (isDark) Color(0xFF00FFE0) else Color(0xFF0E7490)
 
                 Column(
                     modifier = Modifier
@@ -2960,10 +3987,14 @@ fun MountainHeroCard(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.Explore,
                                 contentDescription = null,
@@ -2974,7 +4005,9 @@ fun MountainHeroCard(
                                 text = "نیم‌رخ ارتفاعی صعود:",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = getTextColor(0.85f)
+                                color = getTextColor(0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         
@@ -2988,60 +4021,88 @@ fun MountainHeroCard(
                                 text = "سنجش جاری: ${PersianDateHelper.formatToPersianDigits(activeAltitude)} متر",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Black,
-                                color = getAccentColor()
+                                color = getAccentColor(),
+                                maxLines = 1
                             )
                         }
                     }
                     
                     Spacer(modifier = Modifier.height(16.dp))
                     
-                    // The Sleek Custom Track Gauge
+                    // The Sleek Custom Track Gauge. The outer box is slightly taller
+                    // than the track so the freeze-level marker can protrude like a
+                    // slider notch and stay legible over the gradient in both themes.
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(12.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isDark) Color(0xFF090D14) else Color(0xFFE2E8F0))
-                            .border(0.5.dp, getTextColor(0.08f), RoundedCornerShape(6.dp))
+                            .height(18.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        // Background gradient for freeze zone (from freezingLevelHeight upwards)
-                        if (freezingLevelHeight < maxGaugeElevation) {
-                            val freezeStartRatio = ((freezingLevelHeight - minGaugeElevation).coerceAtLeast(0.0) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(12.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isDark) Color(0xFF090D14) else Color(0xFFE2E8F0))
+                                .border(0.5.dp, getTextColor(0.08f), RoundedCornerShape(6.dp))
+                        ) {
+                            // Active progress fill up to activeAltitude
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
-                                    .fillMaxWidth(1f - freezeStartRatio.toFloat())
-                                    .align(Alignment.CenterEnd)
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            colors = listOf(
-                                                Color(0xFF00E5FF).copy(alpha = if (isDark) 0.25f else 0.35f),
-                                                Color(0xFF02AABD).copy(alpha = if (isDark) 0.05f else 0.1f)
+                                    .fillMaxWidth(markerRatio.toFloat())
+                                    .align(Alignment.CenterStart)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = listOf(
+                                                    Color(0xFF4A00E0).copy(alpha = 0.6f),
+                                                    getAccentColor().copy(alpha = 0.9f)
+                                                )
                                             )
                                         )
-                                    )
-                            )
-                        }
-                        
-                        // Active progress fill up to activeAltitude
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(markerRatio.toFloat())
-                                .align(Alignment.CenterStart)
-                                .background(
-                                    Brush.horizontalGradient(
-                                        colors = listOf(
-                                            Color(0xFF4A00E0).copy(alpha = 0.6f),
-                                            getAccentColor().copy(alpha = 0.9f)
-                                        )
-                                    )
                                 )
-                        )
-                        
-                        // Freezing level tick line mark on the bar
-                        if (freezingLevelHeight in (minGaugeElevation.toDouble()..maxGaugeElevation.toDouble())) {
-                            val freezeRatio = ((freezingLevelHeight - minGaugeElevation) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
+                                // Thin needle marking the currently selected altitude on the climb
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .width(2.dp)
+                                        .align(Alignment.CenterEnd)
+                                        .background(getTextColor(0.9f))
+                                )
+                            }
+
+                            // Gradient overlay for the freeze zone (from freezingLevelHeight upwards)
+                            freezingLevelHeight?.takeIf { it < maxGaugeElevation }?.let { freezeHeight ->
+                                val freezeStartRatio = ((freezeHeight - minGaugeElevation).coerceAtLeast(0.0) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(1f - freezeStartRatio.toFloat())
+                                        .align(Alignment.CenterEnd)
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = if (isDark) listOf(
+                                                    Color(0xFF00E5FF).copy(alpha = 0.25f),
+                                                    Color(0xFF02AABD).copy(alpha = 0.05f)
+                                                ) else listOf(
+                                                    Color(0xFF38BDF8).copy(alpha = 0.45f),
+                                                    Color(0xFF0EA5E9).copy(alpha = 0.14f)
+                                                )
+                                            )
+                                        )
+                                )
+                            }
+                        }
+
+                        // Freezing level marker: high-contrast notch over the track
+                        freezingLevelHeight?.takeIf {
+                            it in (minGaugeElevation.toDouble()..maxGaugeElevation.toDouble())
+                        }?.let { freezeHeight ->
+                            val freezeRatio = ((freezeHeight - minGaugeElevation) / rangeGauge.toDouble()).coerceIn(0.0, 1.0)
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
@@ -3050,11 +4111,24 @@ fun MountainHeroCard(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxHeight()
-                                        .width(2.5.dp)
-                                        .background(if (isDark) Color(0xFF00FFE0) else Color(0xFF0891B2))
                                         .align(Alignment.CenterEnd)
-                                )
+                                        // Center the 6dp pill exactly on the threshold line.
+                                        .absoluteOffset(x = (-3).dp)
+                                        .width(6.dp)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(if (isDark) Color(0xFF0A0F18) else Color.White)
+                                        .border(1.dp, freezeColor, RoundedCornerShape(3.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(2.dp)
+                                            .height(8.dp)
+                                            .clip(RoundedCornerShape(1.dp))
+                                            .background(freezeColor)
+                                    )
+                                }
                             }
                         }
                     }
@@ -3069,14 +4143,14 @@ fun MountainHeroCard(
                     ) {
                         Text(
                             text = "کوهپایه (${PersianDateHelper.formatToPersianDigits(minGaugeElevation)} متر)",
-                            fontSize = 8.5.sp,
-                            color = getTextColor(0.5f),
+                            fontSize = 9.5.sp,
+                            color = getTextColor(0.55f),
                             fontWeight = FontWeight.Bold
                         )
                         
                         Text(
                             text = "🏔️ قله (${PersianDateHelper.formatToPersianDigits(maxGaugeElevation)} متر)",
-                            fontSize = 8.5.sp,
+                            fontSize = 9.5.sp,
                             color = getTextColor(0.85f),
                             fontWeight = FontWeight.Black
                         )
@@ -3084,28 +4158,81 @@ fun MountainHeroCard(
                     
                     Spacer(modifier = Modifier.height(12.dp))
                     
-                    // Freezing summary text
+                    // Freezing level summary — tinted by route freeze state so the
+                    // mountaineer can read the risk at a glance without decoding an emoji.
+                    val freezeTitle: String
+                    val freezeDescription: String
+                    val freezeTint: Color
+                    if (freezingLevelHeight == null) {
+                        freezeTitle = "تراز انجماد نامشخص"
+                        freezeDescription = "داده دمای معتبر در دسترس نیست؛ وضعیت یخبندان مسیر را میدانی بررسی کنید."
+                        freezeTint = RiskPalette.tint(null, isDark)
+                    } else {
+                        val freezeLevel = freezingLevelHeight
+                        val freezeLevelText = PersianDateHelper.formatToPersianDigits(freezeLevel.toInt())
+                        when {
+                            freezeLevel > maxGaugeElevation.toDouble() -> {
+                                freezeTitle = "تراز انجماد: $freezeLevelText متر (بالاتر از قله)"
+                                freezeDescription = "کل مسیر صعود عاری از یخبندان سطحی است."
+                                freezeTint = RiskPalette.tint(RiskLevel.SAFE, isDark)
+                            }
+                            freezeLevel <= minGaugeElevation.toDouble() -> {
+                                freezeTitle = "تراز انجماد: $freezeLevelText متر (زیر کوهپایه)"
+                                freezeDescription = "یخبندان از کوهپایه تا قله؛ پوشش زمستانی و یخ‌شکن همراه داشته باشید."
+                                freezeTint = freezeColor
+                            }
+                            else -> {
+                                freezeTitle = "تراز انجماد: $freezeLevelText متر"
+                                freezeDescription = "از این ارتفاع به بالا احتمال یخبندان و برف منجمد؛ یخ‌شکن و پوشش زمستانی همراه داشته باشید."
+                                freezeTint = freezeColor
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.Black.copy(alpha = if (isDark) 0.15f else 0.02f))
-                            .padding(8.dp),
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(freezeTint.copy(alpha = if (isDark) 0.08f else 0.06f))
+                            .border(
+                                0.5.dp,
+                                freezeTint.copy(alpha = if (isDark) 0.20f else 0.18f),
+                                RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
-                        Text(
-                            text = "🚨",
-                            fontSize = 11.sp
-                        )
-                        Text(
-                            text = freezingSummary,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.55f),
-                            lineHeight = 14.sp,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(freezeTint.copy(alpha = if (isDark) 0.14f else 0.10f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = WeatherMetricIcons.Frost,
+                                contentDescription = null,
+                                tint = freezeTint,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = freezeTitle,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                color = freezeTint,
+                                lineHeight = 14.sp
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = freezeDescription,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = getTextColor(0.58f),
+                                lineHeight = 14.5.sp
+                            )
+                        }
                     }
                 }
 
@@ -3117,8 +4244,8 @@ fun MountainHeroCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Air,
-                        contentDescription = "Radar Icon",
+                        imageVector = WeatherMetricIcons.Wind,
+                        contentDescription = "رادار باد",
                         tint = getAccentColor(),
                         modifier = Modifier.size(15.dp)
                     )
@@ -3154,73 +4281,22 @@ fun MountainHeroCard(
                         // visible altitude chip. Behaviour is identical to the
                         // original per-composition computation — only the
                         // re-computation cost moves off the scroll path.
-                        // Calculate temperature at this step
-                        val tempAtStep = remember(step, peakTemp, mountain.altitude) {
-                            peakTemp + ((mountain.altitude - step) * 0.0065)
-                        }
-
-                        // ✅ Wind with Power Law (same worst-case floor as the hero readout for consistency)
-                        val estWindAtStep = remember(step, peakWind80m, baseWind10m, mountain.altitude) {
-                            maxOf(
-                                MountaineeringHelper.adjustWindWithAltitude(
-                                    referenceWind = peakWind80m,
-                                    referenceElevation = mountain.altitude.toDouble(),
-                                    targetAltitude = step.toDouble(),
-                                    alpha = null
-                                ),
-                                baseWind10m
-                            )
-                        }
-
-                        val estPressureAtStep = remember(step, tempAtStep, weather.current, mountain.altitude) {
-                            val cur = weather.current
-                            val qnhVal = cur?.pressureMsl ?: 1013.25
-                            if (cur != null) {
-                                MountaineeringHelper.calculateBarometricPressure(
-                                    basePressure = cur.surfacePressure,
-                                    baseTemp = cur.temperature2m,
-                                    baseAltitude = mountain.altitude,
-                                    targetAltitude = step,
-                                    targetTemp = tempAtStep,
-                                    qnh = qnhVal
-                                )
-                            } else {
-                                1013.25 * Math.pow(1.0 - 0.0000225577 * step, 5.25588)
-                            }
-                        }
-
-                        val estHumidityAtStep = remember(step, tempAtStep, estPressureAtStep, weather.current, peakTemp, mountain.altitude) {
-                            val cur = weather.current
-                            val qnhVal = cur?.pressureMsl ?: 1013.25
-                            MountaineeringHelper.adjustHumidityWithAltitude(
-                                baseHumidity = (cur?.relativeHumidity2m ?: 50.0).toDouble(),
-                                baseTemp = peakTemp,
-                                basePressure = cur?.surfacePressure ?: MountaineeringHelper.calculateBarometricPressure(null, peakTemp, mountain.altitude, mountain.altitude, qnh = qnhVal),
-                                targetTemp = tempAtStep,
-                                targetPressure = estPressureAtStep
-                            )
-                        }
-
-                        // Apparent temperature (Windchill / Heat Index adjusted)
-                        val estApparentAtStep = remember(tempAtStep, estWindAtStep, estHumidityAtStep) {
-                            MountaineeringHelper.calculateApparentTemperature(
-                                temp = tempAtStep,
-                                windSpeed = estWindAtStep,
-                                humidity = estHumidityAtStep,
-                                isNight = false
-                            )
-                        }
-
-                        // Subzero frozen status
-                        val isStepFrozen = remember(tempAtStep, step, freezingLevelHeight) {
-                            tempAtStep <= 0.0 || step >= freezingLevelHeight
-                        }
-
-                        // Dynamic local safety assessment of this altitude step
-                        val stepSafety = remember(weather.current, weather.hourly, weather.daily, step, mountain, weather.minutely15) {
-                            val cur = weather.current
-                            if (cur != null) {
-                                val stepCurrent = MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+                        // Single shared altitude-adjusted snapshot drives every chip metric
+                        // and the per-step safety report, so displayed values can never drift
+                        // from the thresholds that color the chip.
+                        val stepCurrent = remember(
+                            weather.current,
+                            weather.hourly,
+                            weather.utcOffsetSeconds,
+                            weather.hourlyUnits,
+                            step,
+                            mountain.altitude,
+                            mountain.name,
+                            mountain.latitude,
+                            mountain.longitude
+                        ) {
+                            weather.current?.let { cur ->
+                                MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
                                     cur = cur,
                                     hourly = weather.hourly,
                                     mountainAltitude = mountain.altitude,
@@ -3228,8 +4304,190 @@ fun MountainHeroCard(
                                     mountainName = mountain.name,
                                     lat = mountain.latitude,
                                     lon = mountain.longitude,
-                                    apiUtcOffsetSeconds = weather.utcOffsetSeconds
+                                    apiUtcOffsetSeconds = weather.utcOffsetSeconds,
+                                    units = weather.hourlyUnits
                                 )
+                            }
+                        }
+
+                        // Calculate temperature at this step
+                        val tempAtStep: Double? = remember(
+                            stepCurrent,
+                            step,
+                            peakTempC,
+                            mountain.altitude,
+                            tempUnit
+                        ) {
+                            stepCurrent?.let {
+                                MountaineeringHelper.normalizeTemperatureOrNull(it.temperature2m, tempUnit)
+                            } ?: peakTempC?.let { peakTemp ->
+                                val temp = peakTemp + ((mountain.altitude - step) * 0.0065)
+                                temp.takeIf { it.isFinite() }
+                            }
+                        }
+
+                        val estWindAtStep: Double? = remember(
+                            stepCurrent,
+                            step,
+                            peakWind80m,
+                            baseWind10m,
+                            mountain.altitude,
+                            windUnit,
+                            wind80Unit
+                        ) {
+                            val adjusted80 = MountaineeringHelper.normalizeWindSpeedOrNull(
+                                stepCurrent?.windSpeed80m,
+                                wind80Unit
+                            )
+                            val adjusted10 = MountaineeringHelper.normalizeWindSpeedOrNull(
+                                stepCurrent?.windSpeed10m,
+                                windUnit
+                            )
+                            when {
+                                adjusted80 != null -> adjusted80
+                                adjusted10 != null ->
+                                    MountaineeringHelper.adjustWindWithAltitude(adjusted10, 10.0, 80.0)
+                                peakWind80m != null -> {
+                                    val calculated = MountaineeringHelper.adjustWindWithAltitude(
+                                        referenceWind = peakWind80m,
+                                        referenceElevation = mountain.altitude.toDouble(),
+                                        targetAltitude = step.toDouble(),
+                                        alpha = null
+                                    )
+                                    baseWind10m?.let { maxOf(calculated, it) } ?: calculated
+                                }
+                                else -> null
+                            }
+                        }
+
+                        val estPressureAtStep: Double? = remember(
+                            stepCurrent,
+                            step,
+                            tempAtStep,
+                            weather.current,
+                            mountain.altitude,
+                            peakTempC
+                        ) {
+                            resolveHeroPressureHpa(
+                                adjustedPressureHpa = stepCurrent?.surfacePressure,
+                                current = weather.current,
+                                mountainAltitudeM = mountain.altitude,
+                                targetAltitudeM = step,
+                                baseTempC = peakTempC,
+                                targetTempC = tempAtStep
+                            )
+                        }
+
+                        val estHumidityAtStep: Double? = remember(
+                            stepCurrent,
+                            step,
+                            tempAtStep,
+                            estPressureAtStep,
+                            weather.current,
+                            peakTempC,
+                            mountain.altitude
+                        ) {
+                            resolveHeroHumidityPct(
+                                adjustedHumidityPct = stepCurrent?.relativeHumidity2m,
+                                current = weather.current,
+                                mountainAltitudeM = mountain.altitude,
+                                targetAltitudeM = step,
+                                baseTempC = peakTempC,
+                                targetTempC = tempAtStep,
+                                targetPressureHpa = estPressureAtStep
+                            )
+                        }
+
+                        // Apparent temperature (Windchill / Heat Index adjusted)
+                        val estApparentAtStep: Double? = remember(
+                            stepCurrent,
+                            tempAtStep,
+                            estWindAtStep,
+                            estHumidityAtStep,
+                            tempUnit
+                        ) {
+                            stepCurrent?.apparentTemperature?.let {
+                                MountaineeringHelper.normalizeTemperatureOrNull(it, tempUnit)
+                            } ?: MountaineeringHelper.calculateApparentTemperatureOrNull(
+                                temp = tempAtStep,
+                                windSpeed = estWindAtStep,
+                                humidityPct = estHumidityAtStep,
+                                isNight = false
+                            )
+                        }
+
+                        // Subzero frozen status
+                        val isStepFrozen = remember(tempAtStep, step, freezingLevelHeight) {
+                            (tempAtStep != null && tempAtStep <= 0.0) ||
+                                (freezingLevelHeight != null && step >= freezingLevelHeight)
+                        }
+
+                        // 3-hour precipitation outlook for this altitude step, using the
+                        // same altitude-adjusted snow/rain phase logic as the other cards.
+                        val stepPrecip = remember(
+                            stepCurrent,
+                            weather.hourly,
+                            weather.utcOffsetSeconds,
+                            step,
+                            mountain.altitude,
+                            mountain.name,
+                            mountain.latitude,
+                            mountain.longitude,
+                            tempAtStep,
+                            snowUnit
+                        ) {
+                            if (stepCurrent == null) {
+                                null
+                            } else {
+                                val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
+                                    apiUtcOffsetSeconds = weather.utcOffsetSeconds,
+                                    name = mountain.name,
+                                    latitude = mountain.latitude,
+                                    longitude = mountain.longitude
+                                )
+                                val currentHourIdx = MountaineeringHelper.findHourlyIndexForCurrent(
+                                    current = stepCurrent,
+                                    hourly = weather.hourly,
+                                    offsetHours = offsetHours
+                                )
+                                resolvePrecipitationOutlook(
+                                    hourly = weather.hourly,
+                                    index = currentHourIdx,
+                                    fallbackWeatherCode = WeatherCodeHelper.normalizeWeatherCode(stepCurrent.weatherCode),
+                                    fallbackTemperatureC = tempAtStep,
+                                    fallbackSnowfallCm = stepCurrent.snowfall,
+                                    temperatureOffsetC = (mountain.altitude - step) * 0.0065,
+                                    hours = 3,
+                                    currentHourWeatherCode = stepCurrent.weatherCode,
+                                    currentHourTemperatureC = tempAtStep,
+                                    snowfallUnit = snowUnit
+                                )
+                            }
+                        }
+
+                        // Dynamic local safety assessment of this altitude step
+                        val stepSafety = remember(
+                            stepCurrent,
+                            weather.hourly,
+                            weather.daily,
+                            step,
+                            mountain,
+                            weather.minutely15,
+                            weather.utcOffsetSeconds,
+                            tempAtStep,
+                            estWindAtStep,
+                            estApparentAtStep,
+                            estPressureAtStep,
+                            stepPrecip
+                        ) {
+                            if (stepCurrent != null &&
+                                tempAtStep != null &&
+                                estWindAtStep != null &&
+                                estApparentAtStep != null &&
+                                estPressureAtStep != null &&
+                                stepPrecip?.probabilityAvailable == true &&
+                                WeatherCodeHelper.normalizeWeatherCode(stepCurrent.weatherCode) in 0..99
+                            ) {
                                 // زنجیرهی آفست استاندارد — قلل DSTدار هم ۱ ساعت خطا نمیگیرند
                                 val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
                                     apiUtcOffsetSeconds = weather.utcOffsetSeconds,
@@ -3257,35 +4515,86 @@ fun MountainHeroCard(
                             }
                         }
 
-                        val stepSafetyColor = remember(stepSafety, isDark) {
-                            when (stepSafety?.status) {
-                                SafetyStatus.RED -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                                SafetyStatus.YELLOW -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                                SafetyStatus.GREEN -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                null -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                            }
-                        }
+                        val stepSafetyTone = RiskPalette.tone(
+                            stepSafety?.status?.let { RiskAggregation.of(it) },
+                            isDark
+                        )
+                        val stepSafetyColor = stepSafetyTone.tint
 
                         val isStepLocked = !isPremium && !isSummit
                         val premiumGoldColor = if (isDark) Color(0xFFFFD700) else Color(0xFF9A6A00)
 
                         val frozenColor = if (isDark) Color(0xFF00E5FF) else Color(0xFF006064)
 
-                        // ✅ Card Border & Background ALWAYS reflect true weather safety color (stepSafetyColor)
+                        val zoneLabel = when {
+                            isSummit -> "قله"
+                            else -> {
+                                val zRatio = step.toDouble() / mountain.altitude
+                                when {
+                                    zRatio <= 0.35 -> "کوهپایه"
+                                    zRatio <= 0.62 -> "دامنه صعود"
+                                    zRatio <= 0.85 -> "یال صعود"
+                                    else -> "شانه قله"
+                                }
+                            }
+                        }
+
                         val stepCardBorder = if (isSelected) {
-                            BorderStroke(2.2.dp, stepSafetyColor)
+                            BorderStroke(1.8.dp, stepSafetyTone.tint)
                         } else {
-                            BorderStroke(1.2.dp, stepSafetyColor.copy(alpha = if (isDark) 0.35f else 0.45f))
+                            BorderStroke(1.dp, stepSafetyTone.border)
                         }
 
                         val stepCardBg = if (isSelected) {
-                            stepSafetyColor.copy(alpha = if (isDark) 0.35f else 0.25f)
+                            if (isDark) Color(0xFF1A2333) else Color(0xFFF1F6FC)
                         } else {
-                            stepSafetyColor.copy(alpha = if (isDark) 0.10f else 0.05f)
+                            if (isDark) Color(0xFF121A28) else Color(0xFFF8FAFC)
                         }
 
                         // Oxygen density using actual barometric pressure
-                        val oxygenPct = (estPressureAtStep / 1013.25) * 100
+                        val oxygenPct: Double? = estPressureAtStep?.let { (it / 1013.25) * 100 }
+
+                        val stepPrecipAvailable = stepPrecip?.probabilityAvailable == true
+                        val stepPrecipProbability = stepPrecip?.probability ?: 0
+                        val stepPrecipActive = stepPrecipAvailable && stepPrecipProbability > 0
+                        val stepPrecipPhaseKnown = stepPrecip?.phaseKnown == true
+                        val stepPrecipIsSnow = stepPrecipPhaseKnown && stepPrecip?.isSnow == true
+                        val stepPrecipColor = when {
+                            !stepPrecipActive -> getTextColor(0.55f)
+                            !stepPrecipPhaseKnown -> RiskPalette.tint(null, isDark)
+                            else -> getPrecipitationAccentColor(active = true, isSnow = stepPrecipIsSnow)
+                        }
+                        val stepPrecipIcon = if (stepPrecipPhaseKnown) {
+                            WeatherCodeHelper.getPrecipitationTypeIcon(
+                                weatherCode = stepPrecip?.weatherCode,
+                                temperatureC = stepPrecip?.temperatureC,
+                                snowOverride = stepPrecipIsSnow
+                            )
+                        } else {
+                            WeatherMetricIcons.Cloud
+                        }
+                        val stepPrecipText = if (stepPrecipAvailable) {
+                            "٪${PersianDateHelper.formatToPersianDigits(stepPrecipProbability)}"
+                        } else {
+                            "—"
+                        }
+
+                        val formattedWindStep = estWindAtStep?.let {
+                            PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.0f", it)
+                            )
+                        } ?: "—"
+                        val windColor = RiskPalette.tint(
+                            RiskPolicy.windSpeedOrNull(estWindAtStep, step),
+                            isDark
+                        )
+                        val oxyColor = RiskPalette.tint(
+                            RiskPolicy.oxygenOrNull(oxygenPct),
+                            isDark
+                        )
+                        val oxygenText = oxygenPct?.let {
+                            "${PersianDateHelper.formatToPersianDigits(it.toInt())}٪"
+                        } ?: "—"
 
                         Card(
                             onClick = {
@@ -3295,139 +4604,188 @@ fun MountainHeroCard(
                                     onAltitudeSelected(step)
                                 }
                             },
-                            modifier = Modifier
-                                .width(135.dp),
-                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.width(146.dp),
+                            shape = RoundedCornerShape(16.dp),
                             border = stepCardBorder,
                             colors = CardDefaults.cardColors(containerColor = stepCardBg)
                         ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 12.dp, horizontal = 10.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center
+                                    .padding(vertical = 11.dp, horizontal = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
+                                // Header: zone label + lock / selected marker
                                 Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
                                         imageVector = if (isSummit) Icons.Default.FilterHdr else Icons.AutoMirrored.Filled.DirectionsRun,
-                                        contentDescription = if (isSummit) "Summit Peak" else "Climbing Stage",
+                                        contentDescription = if (isSummit) "قله" else "پله صعود",
                                         tint = stepSafetyColor,
                                         modifier = Modifier.size(11.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    val zoneLabel = when {
-                                        isSummit -> "قله"
-                                        else -> {
-                                            val zRatio = step.toDouble() / mountain.altitude
-                                            when {
-                                                zRatio <= 0.35 -> "کوهپایه"
-                                                zRatio <= 0.62 -> "دامنه صعود"
-                                                zRatio <= 0.85 -> "یال صعود"
-                                                else -> "شانه قله"
-                                            }
-                                        }
-                                    }
+                                    Spacer(modifier = Modifier.width(4.dp))
                                     Text(
                                         text = zoneLabel,
-                                        fontSize = 11.sp,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = stepSafetyColor,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
                                     )
                                     if (isStepLocked) {
-                                        Spacer(modifier = Modifier.width(3.dp))
                                         Icon(
                                             imageVector = Icons.Default.Lock,
-                                            contentDescription = "Locked Level",
+                                            contentDescription = "قفل شده",
                                             tint = premiumGoldColor,
                                             modifier = Modifier.size(10.dp)
                                         )
+                                    } else if (isSelected) {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = "تراز انتخاب‌شده",
+                                            tint = stepSafetyColor,
+                                            modifier = Modifier.size(11.dp)
+                                        )
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.height(6.dp))
+                                Spacer(modifier = Modifier.height(5.dp))
 
-                                Text(
-                                    text = "${PersianDateHelper.formatToPersianDigits(step)} متر",
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = getTextColor()
-                                )
-
-                                Spacer(modifier = Modifier.height(6.dp))
-
-                                // Real-time precise temperature
-                                val absTempStep = kotlin.math.abs(tempAtStep)
-                                val formattedAbsTempStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absTempStep))
-                                val tempStepSign = if (tempAtStep < -0.05) "−" else if (tempAtStep > 0.05) "+" else ""
-                                val formattedTemp = "\u200E$tempStepSign$formattedAbsTempStep°C"
-                                Text(
-                                    text = formattedTemp,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = if (isStepFrozen) frozenColor else (if (isDark) Color(0xEE00FF87) else Color(0xFF007A3E))
-                                )
-
-                                Spacer(modifier = Modifier.height(2.dp))
-
-                                // Wind chill / Feels-like precise temperature
-                                val absApparentStep = kotlin.math.abs(estApparentAtStep)
-                                val formattedAbsApparentStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absApparentStep))
-                                val apparentStepSign = if (estApparentAtStep < -0.05) "−" else if (estApparentAtStep > 0.05) "+" else ""
-                                val formattedApparent = "\u200E$apparentStepSign$formattedAbsApparentStep°"
-                                Text(
-                                    text = "احساس: $formattedApparent",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = getTextColor(0.55f),
-                                    maxLines = 1
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                
-                                val formattedWindStep = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", estWindAtStep))
-                                val windColor = if (estWindAtStep > 35.0) (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)) else getTextColor(0.55f)
-                                Text(
-                                    text = "باد: $formattedWindStep ک‌م/س",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = windColor,
-                                    maxLines = 1
-                                )
-
-                                Spacer(modifier = Modifier.height(8.dp))
-
-                                // Oxygen Pills - visual representation
-                                val oxyColor = when {
-                                    oxygenPct < 60 -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                                    oxygenPct < 75 -> if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
-                                    else -> if (isDark) Color(0xFF00E676) else Color(0xFF2E7D32)
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(oxyColor.copy(alpha = 0.12f))
-                                        .border(0.6.dp, oxyColor.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                // Elevation: primary identifier
+                                Row(
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.Center
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        Text(
-                                            text = "🫁",
-                                            fontSize = 8.5.sp
-                                        )
-                                        Text(
-                                            text = "${PersianDateHelper.formatToPersianDigits(oxygenPct.toInt())}٪",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Black,
-                                            color = oxyColor
+                                    Text(
+                                        text = PersianDateHelper.formatToPersianDigits(step),
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = getTextColor(),
+                                        maxLines = 1
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "متر",
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = getTextColor(0.55f),
+                                        maxLines = 1
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(3.dp))
+
+                                // Temperature with frost marker
+                                val formattedTemp = tempAtStep?.let { tempValue ->
+                                    val absTempStep = kotlin.math.abs(tempValue)
+                                    val formattedAbsTempStep = PersianDateHelper.formatToPersianDigits(
+                                        String.format(java.util.Locale.US, "%.1f", absTempStep)
+                                    )
+                                    val tempStepSign = if (tempValue < -0.05) "−" else if (tempValue > 0.05) "+" else ""
+                                    "\u200E$tempStepSign$formattedAbsTempStep°C"
+                                } ?: "—"
+                                val stepTempLevel = RiskAggregation.worstOf(
+                                    RiskPolicy.coldAirOrNull(tempAtStep),
+                                    RiskPolicy.heatAirOrNull(tempAtStep)
+                                )
+                                val stepTempColor = RiskPalette.tint(stepTempLevel, isDark)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = formattedTemp,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = stepTempColor,
+                                        maxLines = 1
+                                    )
+                                    if (isStepFrozen) {
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Icon(
+                                            imageVector = WeatherMetricIcons.Frost,
+                                            contentDescription = "زیر صفر",
+                                            tint = frozenColor,
+                                            modifier = Modifier.size(11.dp)
                                         )
                                     }
+                                }
+
+                                Spacer(modifier = Modifier.height(1.dp))
+
+                                // Feels-like temperature (icon + value)
+                                val formattedApparent = estApparentAtStep?.let { apparentValue ->
+                                    val absApparentStep = kotlin.math.abs(apparentValue)
+                                    val formattedAbsApparentStep = PersianDateHelper.formatToPersianDigits(
+                                        String.format(java.util.Locale.US, "%.1f", absApparentStep)
+                                    )
+                                    val apparentStepSign = when {
+                                        apparentValue < -0.05 -> "−"
+                                        apparentValue > 0.05 -> "+"
+                                        else -> ""
+                                    }
+                                    "\u200E$apparentStepSign$formattedAbsApparentStep°"
+                                } ?: "—"
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = WeatherMetricIcons.Temperature,
+                                        contentDescription = "دمای احساسی",
+                                        tint = getTextColor(0.55f),
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Text(
+                                        text = formattedApparent,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = getTextColor(0.68f),
+                                        maxLines = 1
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(7.dp))
+
+                                // Compact metric strip: wind / precipitation / oxygen
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f))
+                                        .border(0.6.dp, getTextColor(0.07f), RoundedCornerShape(9.dp))
+                                        .padding(horizontal = 7.dp, vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    AltitudeMetricItem(
+                                        icon = WeatherMetricIcons.Wind,
+                                        value = formattedWindStep,
+                                        tint = windColor
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(11.dp)
+                                            .background(getTextColor(0.10f))
+                                    )
+                                    AltitudeMetricItem(
+                                        icon = stepPrecipIcon,
+                                        value = stepPrecipText,
+                                        tint = stepPrecipColor
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(11.dp)
+                                            .background(getTextColor(0.10f))
+                                    )
+                                    AltitudeMetricItem(
+                                        prefix = "O₂",
+                                        value = oxygenText,
+                                        tint = oxyColor
+                                    )
                                 }
                             }
                         }
@@ -3589,12 +4947,15 @@ data class UpcomingHourRisk(
     val index: Int,
     val timeString: String,
     val hourText: String,
-    val status: com.example.ui.util.SafetyStatus,
+    val status: com.example.ui.util.SafetyStatus?,
+    val riskLevel: RiskLevel?,
+    val risks: HourlyRiskLevels,
     val report: com.example.ui.util.SafetyReport,
-    val temp: Double,
-    val windSpeed: Double,
-    val weatherCode: Int,
-    val isDay: Int = 1
+    val temp: Double?,
+    val windSpeed: Double?,
+    val weatherCode: Int?,
+    val isDay: Int? = null,
+    val precipProb: Int? = null
 )
 
 data class HazardDetailItem(
@@ -3614,6 +4975,33 @@ data class HourlySafetyAlert(
     val actionRecommendation: String,
     val primaryIcon: androidx.compose.ui.graphics.vector.ImageVector
 )
+
+/**
+ * Alert blocks are either red or yellow; a block is red when the engine flagged
+ * it red or when its displayed hazard index reaches the central danger band.
+ */
+internal fun resolveHourlyAlertLevel(
+    status: com.example.ui.util.SafetyStatus,
+    maxRiskIndex: Int
+): RiskLevel = if (
+    status == com.example.ui.util.SafetyStatus.RED ||
+    RiskPolicy.hazardIndex(maxRiskIndex) == RiskLevel.DANGER
+) {
+    RiskLevel.DANGER
+} else {
+    RiskLevel.CAUTION
+}
+
+/**
+ * Maps the short-term engine label to the shared risk vocabulary. Unknown or
+ * empty labels stay neutral (`null`) instead of being treated as safe.
+ */
+internal fun resolveImmediateRiskLevel(label: String): RiskLevel? = when (label.trim()) {
+    "بسیار بالا", "بالا" -> RiskLevel.DANGER
+    "متوسط" -> RiskLevel.CAUTION
+    "عادی" -> RiskLevel.SAFE
+    else -> null
+}
 
 private fun formatAlertTimeRange(startTimeString: String, endTimeString: String, baseTimeString: String): String {
     val startParts = startTimeString.split("T")
@@ -3702,8 +5090,7 @@ private fun formatAlertTimeRange(startTimeString: String, endTimeString: String,
 
 private fun buildHourlyAlerts(
     upcomingHoursRisks: List<UpcomingHourRisk>,
-    targetStatus: com.example.ui.util.SafetyStatus,
-    targetAltitude: Int = 2000
+    targetStatus: com.example.ui.util.SafetyStatus
 ): List<HourlySafetyAlert> {
     if (upcomingHoursRisks.isEmpty()) return emptyList()
 
@@ -3711,7 +5098,9 @@ private fun buildHourlyAlerts(
     var currentBlock = mutableListOf<UpcomingHourRisk>()
 
     for (hour in upcomingHoursRisks) {
-        if (hour.status == targetStatus) {
+        val hourStatus = hour.status
+        val hourLevel = hour.riskLevel
+        if (hourStatus != null && hourLevel != null && hourStatus == targetStatus) {
             currentBlock.add(hour)
         } else {
             if (currentBlock.isNotEmpty()) {
@@ -3725,18 +5114,13 @@ private fun buildHourlyAlerts(
     }
 
     val baseTimeString = upcomingHoursRisks.firstOrNull()?.timeString ?: ""
-
-    // Dynamic Altitude-Dependent Safety Thresholds
-    val windRedThresh = if (targetAltitude >= 3800) 28.0 else if (targetAltitude >= 2800) 35.0 else 40.0
-    val windYellowThresh = windRedThresh * 0.70
-
-    val coldRedThresh = if (targetAltitude >= 3800) -12.0 else if (targetAltitude >= 2800) -15.0 else -18.0
-    val coldYellowThresh = coldRedThresh + 6.0
-
-    val visRedThresh = if (targetAltitude >= 3500) 1500.0 else if (targetAltitude >= 2500) 1000.0 else 800.0
-    val visYellowThresh = visRedThresh * 2.0
-
-    val avRedThresh = if (targetAltitude >= 2500) 50 else 65
+    // Alerts inherit the exact shared thresholds: red blocks need DANGER,
+    // yellow blocks need CAUTION, including altitude-aware wind levels.
+    val requiredLevel = when (targetStatus) {
+        com.example.ui.util.SafetyStatus.RED -> RiskLevel.DANGER
+        com.example.ui.util.SafetyStatus.YELLOW -> RiskLevel.CAUTION
+        com.example.ui.util.SafetyStatus.GREEN -> RiskLevel.SAFE
+    }
 
     data class RawAlert(
         val status: com.example.ui.util.SafetyStatus,
@@ -3749,64 +5133,97 @@ private fun buildHourlyAlerts(
         val primaryIcon: androidx.compose.ui.graphics.vector.ImageVector
     )
 
-    val rawList = contiguousBlocks.map { block ->
+    val rawList = contiguousBlocks.mapNotNull { block ->
         val firstHour = block.first()
         val lastHour = block.last()
         val timeRangeText = formatAlertTimeRange(firstHour.timeString, lastHour.timeString, baseTimeString)
 
-        val maxRiskIndex = block.maxOfOrNull { it.report.riskScore } ?: 0
+        val engineMaxRiskIndex = block.maxOfOrNull { it.report.riskScore } ?: 0
+        val blockWorstLevel = RiskAggregation.worstOf(block.mapNotNull { it.riskLevel })
+            ?: return@mapNotNull null
+        // Keep the displayed index inside the band of the block's final level so
+        // a central-only danger can never be shown as a low percentage.
+        val maxRiskIndex = maxOf(engineMaxRiskIndex, RiskAggregation.floorScore(blockWorstLevel))
         val maxLightning = block.maxOfOrNull { it.report.lightningRisk } ?: 0
-        val maxCape = block.maxOfOrNull { it.report.capeJKg } ?: 0.0
+        val maxCape = block.mapNotNull { it.report.capeJKg }.maxOrNull()
         val maxWindRisk = block.maxOfOrNull { it.report.windRisk } ?: 0
-        val maxWindSp = block.maxOfOrNull { it.report.windSpeedKmH } ?: 0.0
+        val maxWindSp = block.mapNotNull { hour ->
+            hour.report.windSpeedKmH.takeIf { it.isFinite() && it >= 0.0 }
+        }.maxOrNull()
         val maxWhiteout = block.maxOfOrNull { it.report.whiteoutRisk } ?: 0
-        val minVis = block.minOfOrNull { it.report.visibilityMeters } ?: 10000.0
+        val minVis = block.mapNotNull { hour ->
+            hour.report.visibilityMeters.takeIf { it.isFinite() && it >= 0.0 }
+        }.minOrNull()
         val maxFrostbite = block.maxOfOrNull { it.report.frostbiteRisk } ?: 0
-        val minWindChill = block.minOfOrNull { it.report.windChillC } ?: 0.0
+        val validWindChills = block.mapNotNull { hour ->
+            hour.report.windChillC.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+        }
+        val minWindChill = validWindChills.minOrNull()
         val maxAvalanche = block.maxOfOrNull { it.report.avalancheRisk } ?: 0
 
         val hazardItems = mutableListOf<HazardDetailItem>()
         var primaryIcon: androidx.compose.ui.graphics.vector.ImageVector? = null
+        var hasThunderHazard = false
+        var hasWindHazard = false
+        var hasAvalancheHazard = false
+        var hasVisibilityHazard = false
+        var hasColdHazard = false
 
-        // 1. Lightning / Storm
-        if (maxLightning >= 40 || maxCape >= 250.0) {
-            val capeVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", maxCape))
+        // 1. Lightning / Storm — central CAPE/thunder evidence or elevated lightning index
+        val hasThunderEvidence = block.any {
+            it.risks.thunder?.isAtLeast(requiredLevel) == true ||
+                it.risks.cape?.isAtLeast(requiredLevel) == true
+        }
+        if (hasThunderEvidence || maxLightning >= 40) {
+            hasThunderHazard = true
+            val capeText = maxCape?.let {
+                val capeVal = PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.0f", it)
+                )
+                "ناپایداری $capeVal ژول/کیلوگرم"
+            } ?: "ناپایداری نامشخص"
             hazardItems.add(
                 HazardDetailItem(
-                    icon = androidx.compose.material.icons.Icons.Default.Bolt,
+                    icon = WeatherMetricIcons.Thunderstorm,
                     name = "صاعقه و رعدوبرق",
-                    metricText = "ناپایداری $capeVal ژول/کیلوگرم",
+                    metricText = capeText,
                     riskVal = maxLightning
                 )
             )
-            if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.Bolt
+            if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Thunderstorm
         }
 
-        // 2. Wind
-        val isWindTriggered = if (targetStatus == com.example.ui.util.SafetyStatus.RED) maxWindSp >= windRedThresh || maxWindRisk >= 50 else maxWindSp >= windYellowThresh || maxWindRisk >= 30
+        // 2. Wind — central altitude-aware wind/gust levels or index
+        val isWindTriggered = block.any {
+            it.risks.wind?.isAtLeast(requiredLevel) == true ||
+                it.risks.gust?.isAtLeast(requiredLevel) == true
+        } || RiskPolicy.hazardIndex(maxWindRisk).isAtLeast(requiredLevel)
         if (isWindTriggered) {
-            val windSpVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", maxWindSp))
+            hasWindHazard = true
+            val windMetricText = maxWindSp?.let { speed ->
+                val windSpVal = PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.0f", speed)
+                )
+                "سرعت $windSpVal کیلومتر/ساعت"
+            } ?: "سرعت نامشخص"
             hazardItems.add(
                 HazardDetailItem(
-                    icon = androidx.compose.material.icons.Icons.Default.Air,
+                    icon = WeatherMetricIcons.Wind,
                     name = "طوفان و باد شدید",
-                    metricText = "سرعت $windSpVal کیلومتر/ساعت",
+                    metricText = windMetricText,
                     riskVal = maxWindRisk
                 )
             )
-            if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.Air
+            if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Wind
         }
 
-        // 3. Avalanche
-        val isAvTriggered = if (targetStatus == com.example.ui.util.SafetyStatus.RED) maxAvalanche >= avRedThresh else maxAvalanche >= 30
+        // 3. Avalanche — shared hazard-index bands (30 caution / 60 danger)
+        val isAvTriggered = RiskPolicy.hazardIndex(maxAvalanche).isAtLeast(requiredLevel)
         if (isAvTriggered) {
-            val lvl = when (maxAvalanche) {
-                in 0..20 -> "۱"
-                in 21..40 -> "۲"
-                in 41..60 -> "۳"
-                in 61..80 -> "۴"
-                else -> "۵"
-            }
+            hasAvalancheHazard = true
+            val lvl = PersianDateHelper.formatToPersianDigits(
+                MountaineeringHelper.avalancheDangerLevel(maxAvalanche)
+            )
             hazardItems.add(
                 HazardDetailItem(
                     icon = androidx.compose.material.icons.Icons.Default.Landscape,
@@ -3818,46 +5235,69 @@ private fun buildHourlyAlerts(
             if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.Landscape
         }
 
-        // 4. Whiteout / Visibility
-        val isVisTriggered = if (targetStatus == com.example.ui.util.SafetyStatus.RED) minVis <= visRedThresh || maxWhiteout >= 50 else minVis <= visYellowThresh || maxWhiteout >= 30
+        // 4. Whiteout / Visibility — central visibility thresholds (1 km danger / 4 km caution) or index
+        val visLevel = RiskPolicy.visibility(minVis, null)
+        val isVisTriggered = (visLevel != null && visLevel.isAtLeast(requiredLevel)) ||
+            RiskPolicy.hazardIndex(maxWhiteout).isAtLeast(requiredLevel)
         if (isVisTriggered) {
-            val visKm = minVis / 1000.0
-            val visVal = if (minVis >= 1000.0) {
-                PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", visKm)) + " کیلومتر"
-            } else {
-                PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", minVis)) + " متر"
+            hasVisibilityHazard = true
+            val visVal = when {
+                minVis == null -> "نامشخص"
+                minVis >= 1000.0 -> PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.1f", minVis / 1000.0)
+                ) + " کیلومتر"
+                else -> PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.0f", minVis)
+                ) + " متر"
             }
             hazardItems.add(
                 HazardDetailItem(
-                    icon = androidx.compose.material.icons.Icons.Default.VisibilityOff,
+                    icon = WeatherMetricIcons.Fog,
                     name = "وایت‌اوت و مه",
-                    metricText = "دید $visVal",
+                    metricText = if (minVis == null) "دید نامشخص" else "دید $visVal",
                     riskVal = maxWhiteout
                 )
             )
-            if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.VisibilityOff
+            if (primaryIcon == null) primaryIcon = WeatherMetricIcons.Fog
         }
 
-        // 5. Frostbite / Severe Cold
-        val isColdTriggered = if (targetStatus == com.example.ui.util.SafetyStatus.RED) minWindChill <= coldRedThresh || maxFrostbite >= 50 else minWindChill <= coldYellowThresh || maxFrostbite >= 30
+        // 5. Frostbite / Severe Cold — shared apparent-temperature bands or index
+        val chillLevel = validWindChills.map { RiskPolicy.coldApparent(it) }
+            .maxByOrNull { it.severity }
+        val isColdTriggered = chillLevel?.isAtLeast(requiredLevel) == true ||
+            RiskPolicy.hazardIndex(maxFrostbite).isAtLeast(requiredLevel)
         if (isColdTriggered) {
-            val absChill = kotlin.math.abs(minWindChill)
-            val chillVal = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", absChill))
-            val chillSign = if (minWindChill < 0) "−" else ""
+            hasColdHazard = true
+            val chillMetricText = minWindChill?.let { chill ->
+                val absChill = kotlin.math.abs(chill)
+                val chillVal = PersianDateHelper.formatToPersianDigits(
+                    String.format(java.util.Locale.US, "%.0f", absChill)
+                )
+                val chillSign = if (chill < 0) "−" else ""
+                "سوزباد $chillSign$chillVal درجه"
+            } ?: "سوزباد نامشخص"
             hazardItems.add(
                 HazardDetailItem(
-                    icon = androidx.compose.material.icons.Icons.Default.AcUnit,
+                    icon = WeatherMetricIcons.WindChill,
                     name = "سوزباد و افت دما",
-                    metricText = "سوزباد $chillSign$chillVal درجه",
+                    metricText = chillMetricText,
                     riskVal = maxFrostbite
                 )
             )
-            if (primaryIcon == null) primaryIcon = androidx.compose.material.icons.Icons.Default.AcUnit
+            if (primaryIcon == null) primaryIcon = WeatherMetricIcons.WindChill
         }
 
         // Fallbacks
         if (hazardItems.isEmpty()) {
-            val fallbackName = if (targetStatus == com.example.ui.util.SafetyStatus.RED) "طوفان و ناپایداری حاد جوی" else "تغییرات دما و باد"
+            val worstHour = block.maxByOrNull { it.riskLevel?.severity ?: -1 }
+            val centralLabels = worstHour?.let { hour ->
+                hour.riskLevel?.let { level -> hourlyRiskLabelsAt(hour.risks, level) }
+            }.orEmpty()
+            val fallbackName = when {
+                centralLabels.isNotEmpty() -> centralLabels
+                targetStatus == com.example.ui.util.SafetyStatus.RED -> "طوفان و ناپایداری حاد جوی"
+                else -> "تغییرات دما و باد"
+            }
             val fallbackIcon = if (targetStatus == com.example.ui.util.SafetyStatus.RED) androidx.compose.material.icons.Icons.Default.GppBad else androidx.compose.material.icons.Icons.Default.Warning
             val pRiskVal = PersianDateHelper.formatToPersianDigits(maxRiskIndex)
             hazardItems.add(
@@ -3884,21 +5324,22 @@ private fun buildHourlyAlerts(
                 "مخاطرات چندگانه ($pCount عامل)"
             }
         }
-        val isMultiHazardSynergy = hazardItems.size >= 2 || (maxRiskIndex >= 60 && hazardItems.any { it.name.contains("باد") } && hazardItems.any { it.name.contains("سوزباد") || it.name.contains("وایت‌اوت") })
+        val isMultiHazardSynergy = hazardItems.size >= 2 ||
+            (maxRiskIndex >= 60 && hasWindHazard && (hasColdHazard || hasVisibilityHazard))
 
         val actionRecommendation = if (targetStatus == com.example.ui.util.SafetyStatus.RED) {
             when {
                 isMultiHazardSynergy -> "صعود را فوراً متوقف کرده و به سرعت به پناهگاه یا ترازهای پایین‌تر فرار کنید."
-                hazardItems.any { it.name.contains("صاعقه") } -> "صعود را اکیداً متوقف کرده و به سرعت به پناهگاه یا ترازهای پایین‌تر فرار کنید."
-                hazardItems.any { it.name.contains("بهمن") } -> "از شیب‌های بالای ۳۰ درجه و دیواره‌های برف‌گیر کاملاً فاصله بگیرید."
-                hazardItems.any { it.name.contains("طوفان") || it.name.contains("باد") } -> "صعود را متوقف کنید؛ از خط‌الرأس‌های بادگیر خارج شده و فرار کنید."
+                hasThunderHazard -> "صعود را اکیداً متوقف کرده و به سرعت به پناهگاه یا ترازهای پایین‌تر فرار کنید."
+                hasAvalancheHazard -> "از شیب‌های بالای ۳۰ درجه و دیواره‌های برف‌گیر کاملاً فاصله بگیرید."
+                hasWindHazard -> "صعود را متوقف کنید؛ از خط‌الرأس‌های بادگیر خارج شده و فرار کنید."
                 else -> "شرایط جوی بسیار خطرناک است. صعود را متوقف کرده و در مکان امن مستقر شوید."
             }
         } else {
             when {
                 isMultiHazardSynergy -> "پوشش چندلایه گورتکس و لایه‌های گرمایشی کامل داشته باشید و زمان صعود را کوتاه کنید."
-                hazardItems.any { it.name.contains("مه") || it.name.contains("وایت‌اوت") } -> "تجهیزات کامل مسیریابی (GPS) و چراغ پیشانی همراه داشته باشید و با احتیاط حرکت کنید."
-                hazardItems.any { it.name.contains("سوزباد") || it.name.contains("افت دما") } -> "پوشش چندلایه گورتکس، دستکش پر و لایه‌های گرمایشی کامل همراه داشته باشید."
+                hasVisibilityHazard -> "تجهیزات کامل مسیریابی (GPS) و چراغ پیشانی همراه داشته باشید و با احتیاط حرکت کنید."
+                hasColdHazard -> "پوشش چندلایه گورتکس، دستکش پر و لایه‌های گرمایشی کامل همراه داشته باشید."
                 else -> "با احتیاط کامل صعود کنید؛ شرایط را مداوم پایش کرده و تجهیزات کامل همراه داشته باشید."
             }
         }
@@ -3970,7 +5411,8 @@ fun ClimbingSafetyCard(
             mountainName = mountain.name,
             lat = mountain.latitude,
             lon = mountain.longitude,
-            apiUtcOffsetSeconds = apiUtcOffsetSeconds
+            apiUtcOffsetSeconds = apiUtcOffsetSeconds,
+            units = units
         )
 
         MountaineeringHelper.evaluateSafety(
@@ -3990,7 +5432,7 @@ fun ClimbingSafetyCard(
         )
     }
 
-    val upcomingHoursRisks = remember(current, hourly, daily, altitude, mountain, minutely15, units, timeTick) {
+    val upcomingHoursRisks = remember(current, hourly, daily, altitude, mountain, minutely15, units, timeTick, apiUtcOffsetSeconds) {
         if (hourly == null) emptyList<UpcomingHourRisk>() else {
             val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
                 apiUtcOffsetSeconds = apiUtcOffsetSeconds,
@@ -3999,109 +5441,170 @@ fun ClimbingSafetyCard(
                 longitude = mountain.longitude
             )
             val currentHourIdx = MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
-            val startIdx = currentHourIdx.coerceAtLeast(0)
+            if (currentHourIdx < 0) {
+                emptyList()
+            } else {
+            val startIdx = currentHourIdx
             val endIdx = (startIdx + 24).coerceAtMost(hourly.time.size)
-            val diff = mountain.altitude - altitude
-            
-            (startIdx until endIdx).map { i ->
-                
-                val isCurrentHour = (i == currentHourIdx)
-                val rawTempVal = hourly.temperature2m.getOrNull(i) ?: 0.0
-                val adjTemp = if (isCurrentHour) current.temperature2m + (diff * 0.0065) else rawTempVal + (diff * 0.0065)
-                val rawWindSp = hourly.windSpeed80m?.getOrNull(i) ?: hourly.windSpeed10m?.getOrNull(i) ?: 0.0
-                val adjWindSp = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = if (isCurrentHour) current.windSpeed80m ?: current.windSpeed10m ?: 0.0 else rawWindSp,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
-                )
-                
-                val rawGusts = if (isCurrentHour) current.windGusts10m ?: 0.0 else hourly.windGusts10m?.getOrNull(i) ?: (rawWindSp * MountaineeringHelper.calculateDynamicGustFactor(hourly.cape?.getOrNull(i)))
-                val adjGusts = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = rawGusts,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
-                )
-                
-                val basePress = if (isCurrentHour) current.surfacePressure else hourly.surfacePressure?.getOrNull(i)
-                val baseTempP = if (isCurrentHour) current.temperature2m else rawTempVal
-                val qnhVal = if (isCurrentHour) current.pressureMsl ?: 1013.25 else hourly.pressureMsl?.getOrNull(i) ?: 1013.25
-                val adjPressure = MountaineeringHelper.calculateBarometricPressure(basePress, baseTempP, mountain.altitude, altitude, targetTemp = adjTemp, qnh = qnhVal)
-                val humidityVal = if (isCurrentHour) current.relativeHumidity2m?.toInt() ?: 60 else hourly.relativeHumidity2m?.getOrNull(i)?.toInt() ?: 60
-                val dewPointVal = if (isCurrentHour) current.dewPoint2m ?: com.example.ui.util.MountaineeringHelper.calculateDewPoint(adjTemp, humidityVal.toDouble()) else com.example.ui.util.MountaineeringHelper.calculateDewPoint(adjTemp, humidityVal.toDouble())
-                val isNightHour = if (isCurrentHour) current.isDay == 0 else hourly.isDay?.getOrNull(i) == 0
-                val adjApparent = if (isCurrentHour) current.apparentTemperature ?: MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour) else MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour)
-                var finalWeatherCode = if (isCurrentHour) current.weatherCode else hourly.weatherCode.getOrNull(i) ?: 0
-                if (!isCurrentHour) {
-                    if (adjTemp <= 0.0) {
-                        finalWeatherCode = when (finalWeatherCode) {
-                            61, 80 -> 71
-                            63, 81 -> 73
-                            65, 82 -> 75
-                            else -> finalWeatherCode
-                        }
-                    } else if (adjTemp > 2.0) {
-                        finalWeatherCode = when (finalWeatherCode) {
-                            71, 85 -> 61
-                            73, 86 -> 63
-                            75 -> 65
-                            else -> finalWeatherCode
-                        }
-                    }
-                }
-                
-                val timeString = hourly.time.getOrNull(i) ?: ""
-                val hourText = try {
-                    val parts = timeString.split("T")
-                    if (parts.size > 1) {
-                        parts[1].substring(0, 5)
-                    } else {
-                        timeString
-                    }
-                } catch (e: Exception) {
-                    ""
-                }
-                val formattedHourText = PersianDateHelper.formatToPersianDigits(hourText)
 
-                val simulatedCurrent = if (isCurrentHour) MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
-                    cur = current,
+            val tempUnit = units?.temperature2m ?: "°C"
+            val windUnit = units?.windSpeed10m ?: "km/h"
+            val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+            val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+            val precipUnit = units?.precipitation ?: "mm"
+            val snowUnit = units?.snowfall ?: "cm"
+            val sourceElev = mountain.altitude.toDouble()
+            val targetElev = altitude.toDouble()
+
+            // Current hour uses the live observed current weather, adjusted with
+            // the exact same relative-layer/lapse contract as the main card.
+            val adjMainCurrent = MountaineeringHelper.createAdjustedCurrentWeatherForAltitude(
+                cur = current,
+                hourly = hourly,
+                mountainAltitude = mountain.altitude,
+                targetAltitude = altitude,
+                mountainName = mountain.name,
+                lat = mountain.latitude,
+                lon = mountain.longitude,
+                apiUtcOffsetSeconds = apiUtcOffsetSeconds,
+                units = units
+            )
+
+            fun adjustedHourlyAsCurrent(hourIdx: Int): com.example.data.remote.CurrentWeather =
+                MountaineeringHelper.createAdjustedHourlyCurrentForAltitude(
                     hourly = hourly,
+                    hourIdx = hourIdx,
+                    fallbackTime = current.time,
                     mountainAltitude = mountain.altitude,
                     targetAltitude = altitude,
                     mountainName = mountain.name,
                     lat = mountain.latitude,
                     lon = mountain.longitude,
-                    apiUtcOffsetSeconds = apiUtcOffsetSeconds
-                ) else com.example.data.remote.CurrentWeather(
-                    time = timeString,
-                    temperature2m = adjTemp,
-                    relativeHumidity2m = humidityVal.toDouble(),
-                    apparentTemperature = adjApparent,
-                    precipitation = hourly.precipitation?.getOrNull(i) ?: 0.0,
-                    snowfall = if (adjTemp <= 0.5) maxOf(hourly.snowfall?.getOrNull(i) ?: 0.0, (hourly.precipitation?.getOrNull(i) ?: 0.0) * 0.8) else hourly.snowfall?.getOrNull(i) ?: 0.0,
-                    weatherCode = finalWeatherCode,
-                    windSpeed10m = adjWindSp,
-                    windDirection10m = hourly.windDirection10m?.getOrNull(i) ?: 0.0,
-                    windSpeed80m = adjWindSp,
-                    windDirection80m = hourly.windDirection80m?.getOrNull(i) ?: 0.0,
-                    surfacePressure = adjPressure,
-                    pressureMsl = hourly.pressureMsl?.getOrNull(i) ?: 1013.25,
-                    freezingLevelHeight = hourly.freezingLevelHeight?.getOrNull(i),
-                    windGusts10m = adjGusts,
-                    visibility = hourly.visibility?.getOrNull(i),
-                    cloudCover = hourly.cloudCover?.getOrNull(i)?.toDouble(),
-                    cloudCoverLow = hourly.cloudCoverLow?.getOrNull(i),
-                    cloudCoverMid = hourly.cloudCoverMid?.getOrNull(i),
-                    cloudCoverHigh = hourly.cloudCoverHigh?.getOrNull(i),
-                    soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(i),
-                    isDay = hourly.isDay?.getOrNull(i) ?: 1,
-                    dewPoint2m = dewPointVal,
-                    cape = hourly.cape?.getOrNull(i)
+                    apiUtcOffsetSeconds = apiUtcOffsetSeconds,
+                    units = units
                 )
-                
+
+            (startIdx until endIdx).map { i ->
+                val isCurrentHour = (i == currentHourIdx)
+                val simulatedCurrent = if (isCurrentHour) adjMainCurrent else adjustedHourlyAsCurrent(i)
+
+                // simulatedCurrent stays in the API response's source units so
+                // evaluateSafety can normalize it once; every hourly-risk/UI
+                // field below is explicitly normalized to metric once here and
+                // missing/corrupt observations remain null instead of defaults.
+                val adjTemp = MountaineeringHelper.normalizeTemperatureOrNull(
+                    simulatedCurrent.temperature2m,
+                    tempUnit
+                )
+                val adjWind10 = MountaineeringHelper.normalizeWindSpeedOrNull(
+                    simulatedCurrent.windSpeed10m,
+                    windUnit
+                )
+                val rawWind80 = simulatedCurrent.windSpeed80m
+                // The altitude-adjusted current already derived a valid 80m wind
+                // when the source layer was absent and preserved corrupt-present
+                // observations as null; never re-fabricate a corrupt remains here.
+                val adjWind80 = rawWind80?.let {
+                    MountaineeringHelper.normalizeWindSpeedOrNull(it, wind80Unit)
+                }
+                val capeVal = when {
+                    simulatedCurrent.cape != null ->
+                        MountaineeringHelper.sanitizeCapeOrNull(simulatedCurrent.cape)
+                    else -> MountaineeringHelper.sanitizeCapeOrNull(hourly.cape?.getOrNull(i))
+                }
+                val rawGust = simulatedCurrent.windGusts10m
+                val adjGusts = rawGust?.let {
+                    MountaineeringHelper.normalizeWindSpeedOrNull(it, gustUnit)
+                }
+                val adjPressure = MountaineeringHelper.validPressureHpa(simulatedCurrent.surfacePressure)
+                val humidityVal = MountaineeringHelper.sanitizeHumidityOrNull(
+                    simulatedCurrent.relativeHumidity2m
+                )
+                val isNightHour = simulatedCurrent.isDay == 0
+                val adjApparent = when {
+                    simulatedCurrent.apparentTemperature != null ->
+                        MountaineeringHelper.normalizeTemperatureOrNull(
+                            simulatedCurrent.apparentTemperature,
+                            tempUnit
+                        )
+                    else -> MountaineeringHelper.calculateApparentTemperatureOrNull(
+                        temp = adjTemp,
+                        windSpeed = adjWind10,
+                        humidityPct = humidityVal,
+                        isNight = isNightHour
+                    )
+                }
+                val finalWeatherCode = simulatedCurrent.weatherCode.takeIf { it in 0..99 }
+                    ?: hourly.weatherCode?.getOrNull(i)?.takeIf { it in 0..99 }
+                val resolvedVisibility = MountaineeringHelper.resolveVisibilityMeters(
+                    primary = simulatedCurrent.visibility,
+                    fallback = if (isCurrentHour) hourly.visibility?.getOrNull(i) else null
+                )
+                val precipMm = MountaineeringHelper.normalizePrecipitationOrNull(
+                    simulatedCurrent.precipitation,
+                    precipUnit
+                )
+                val precipProb = MountaineeringHelper.sanitizeProbabilityPercentOrNull(
+                    hourly.precipitationProbability?.getOrNull(i)
+                )
+                val snowfallRate = MountaineeringHelper.normalizeSnowfallCmOrNull(
+                    simulatedCurrent.snowfall,
+                    snowUnit
+                )
+                val snowDepthCm = MountaineeringHelper.normalizeSnowDepthCmOrNull(
+                    simulatedCurrent.snowDepth ?: hourly.snowDepth?.getOrNull(i),
+                    units?.snowDepth ?: "m"
+                )
+                val phaseTempC = when {
+                    adjTemp == null -> null
+                    humidityVal != null -> MountaineeringHelper.wetBulbTemp(adjTemp, humidityVal)
+                    else -> adjTemp
+                }
+                val hasSnowCover = (snowDepthCm != null && snowDepthCm > 0.0) ||
+                    (snowfallRate != null && snowfallRate > 0.0) ||
+                    (precipMm != null && precipMm > 0.0 && phaseTempC != null && phaseTempC <= 0.5)
+
+                val timeString = hourly.time.getOrNull(i) ?: ""
+                val hourText = parseGoldenHourMinute(timeString)
+                val formattedHourText = hourText
+                    ?.let { PersianDateHelper.formatToPersianDigits(it) }
+                    ?: "نامشخص"
+
+                val rawHourlyUv = MountaineeringHelper.calculateResolvedUvIndexOrNull(
+                    current = simulatedCurrent.copy(time = timeString),
+                    hourly = hourly,
+                    altitude = altitude,
+                    mountainAltitude = mountain.altitude,
+                    snowCover = hasSnowCover,
+                    snowfallRate = snowfallRate,
+                    hourlyIndex = i,
+                    daily = daily,
+                    offsetHours = offsetHours
+                )
+                val hourlyRisks = evaluateHourlyRisks(
+                    tempC = adjTemp,
+                    apparentC = adjApparent,
+                    windSpeedKmh = adjWind80,
+                    windGustKmh = adjGusts,
+                    altitudeM = altitude,
+                    humidityPct = humidityVal,
+                    precipitationMm = precipMm,
+                    precipProbabilityPct = precipProb,
+                    snowfallCm = snowfallRate,
+                    visibilityMeters = resolvedVisibility,
+                    cloudCoverPct = simulatedCurrent.cloudCover,
+                    freezingLevelM = MountaineeringHelper.validFreezingLevelMeters(
+                        hourly.freezingLevelHeight?.getOrNull(i)
+                    ),
+                    uvIndex = rawHourlyUv,
+                    isNight = isNightHour,
+                    capeJKg = capeVal,
+                    weatherCode = finalWeatherCode,
+                    pressureHpa = adjPressure
+                )
+
                 val hourlyReport = MountaineeringHelper.evaluateSafety(
-                    current = simulatedCurrent,
+                    current = simulatedCurrent.copy(visibility = resolvedVisibility),
                     hourly = hourly,
                     daily = daily,
                     altitudeOverride = altitude,
@@ -4109,45 +5612,121 @@ fun ClimbingSafetyCard(
                     slopeAngle = mountain.slopeAngle,
                     aspect = mountain.aspect,
                     offsetHours = offsetHours,
-                    minutely15 = minutely15,
+                    // The 15-minute nowcast portal is defined only for the live
+                    // current slot; future-hour reports use the same hourly
+                    // fallback contract as HourlyForecastSection.
+                    minutely15 = if (isCurrentHour) minutely15 else null,
+                    useMinutely15 = isCurrentHour,
                     summitElevation = mountain.altitude.toDouble(),
                     baseElevation = (mountain.altitude - 1500.0).coerceAtLeast(1000.0),
                     units = units,
                     latitude = mountain.latitude,
                     longitude = mountain.longitude
                 )
+                val engineLevel = RiskAggregation.of(hourlyReport.status)
+                val centralLevel = hourlyRisks.overall
+                val combinedLevel: RiskLevel? = when {
+                    centralLevel == null && engineLevel == RiskLevel.SAFE -> null
+                    else -> RiskAggregation.combine(hourlyReport.status, listOf(centralLevel))
+                }
                 UpcomingHourRisk(
                     index = i,
                     timeString = timeString,
                     hourText = formattedHourText,
-                    status = hourlyReport.status,
+                    status = combinedLevel?.let { safetyStatusOf(it) },
+                    riskLevel = combinedLevel,
+                    risks = hourlyRisks,
                     report = hourlyReport,
                     temp = adjTemp,
-                    windSpeed = adjWindSp,
+                    windSpeed = adjWind80,
                     weatherCode = finalWeatherCode,
-                    isDay = hourly.isDay?.getOrNull(i) ?: 1
+                    isDay = simulatedCurrent.isDay,
+                    precipProb = precipProb
                 )
+            }
             }
         }
     }
 
     var selectedHourTimeString by rememberSaveable(mountain.id, altitude) { mutableStateOf("") }
 
-    val report = remember(mainReport, upcomingHoursRisks, selectedHourTimeString) {
-        val firstTimeString = upcomingHoursRisks.firstOrNull()?.timeString ?: ""
-        if (selectedHourTimeString.isEmpty() || selectedHourTimeString == firstTimeString) {
-            upcomingHoursRisks.firstOrNull()?.report ?: mainReport
-        } else {
-            upcomingHoursRisks.find { it.timeString == selectedHourTimeString }?.report ?: mainReport
+    // The card color follows the same worst-of-hour evaluation used by the
+    // hourly forecast cards, so both surfaces can never disagree.
+    val selectedHourRisk = remember(upcomingHoursRisks, selectedHourTimeString) {
+        if (upcomingHoursRisks.isEmpty()) null
+        else upcomingHoursRisks.find { it.timeString == selectedHourTimeString }
+            ?: upcomingHoursRisks.firstOrNull()
+    }
+
+    val report = selectedHourRisk?.report ?: mainReport
+
+    val isCurrentSelected = selectedHourRisk == null ||
+        selectedHourRisk.index == upcomingHoursRisks.firstOrNull()?.index
+    val effectiveRiskLevel: RiskLevel? = if (selectedHourRisk != null) {
+        selectedHourRisk.riskLevel
+    } else {
+        RiskAggregation.of(report.status)
+    }
+    val engineRiskLevel = RiskAggregation.of(report.status)
+    val centralWorse = selectedHourRisk?.riskLevel != null && effectiveRiskLevel != null &&
+        effectiveRiskLevel.severity > engineRiskLevel.severity
+    val centralReason = if (centralWorse && effectiveRiskLevel != null) {
+        selectedHourRisk?.risks?.let { hourlyRiskLabelsAt(it, effectiveRiskLevel) }.orEmpty()
+    } else ""
+    val displayDescription = if (centralReason.isNotEmpty()) {
+        val levelLabel = effectiveRiskLevel?.let { hourlyRiskLabel(it) } ?: "نامشخص"
+        "تحلیل مرکزی: $centralReason در سطح $levelLabel قرار دارد.\n${report.description}"
+    } else {
+        report.description
+    }
+    val displayTitle = when {
+        centralWorse && effectiveRiskLevel != null -> when (effectiveRiskLevel) {
+            RiskLevel.DANGER -> "شرایط صعود غیرایمن (بحرانی)"
+            RiskLevel.CAUTION -> "صعود نیازمند تدابیر ایمنی ویژه"
+            RiskLevel.SAFE -> report.title
         }
+        selectedHourRisk != null && effectiveRiskLevel == null -> "وضعیت صعود نامشخص (داده ناقص)"
+        else -> report.title
+    }
+    val displayRiskScore = maxOf(
+        report.riskScore,
+        effectiveRiskLevel?.let { RiskAggregation.floorScore(it) } ?: 0
+    )
+    val displayRiskCategory = when {
+        centralWorse && effectiveRiskLevel != null -> when (effectiveRiskLevel) {
+            RiskLevel.DANGER -> "ریسک بسیار بالا / ممنوعیت شدید"
+            RiskLevel.CAUTION -> "ریسک کم به متوسط / نیازمند مراقبت"
+            RiskLevel.SAFE -> report.riskCategory
+        }
+        selectedHourRisk != null && effectiveRiskLevel == null -> "وضعیت نامشخص / داده ناقص"
+        else -> report.riskCategory
     }
 
-    val isCurrentSelected = remember(selectedHourTimeString, upcomingHoursRisks) {
-        selectedHourTimeString.isEmpty() || selectedHourTimeString == upcomingHoursRisks.firstOrNull()?.timeString
-    }
-
-    val upcomingRedHoursExist = remember(upcomingHoursRisks) {
-        upcomingHoursRisks.any { it.status == com.example.ui.util.SafetyStatus.RED }
+    // Minutely precipitation phase & intensity, aligned with the condition core.
+    val minutelyPrecipIntensity = report.minutelyPrecipitationIntensity
+    val minutelyPrecipActive = minutelyPrecipIntensity != "نامشخص" &&
+        !minutelyPrecipIntensity.startsWith("بدون بارش")
+    val activeMinutelyIdx = MountaineeringHelper.findActiveMinutelyIndex(minutely15, current.time)
+    val minutelyPhaseCode = minutely15?.weatherCode?.getOrNull(activeMinutelyIdx)
+        ?.takeIf { it in 0..99 }
+        ?: selectedHourRisk?.weatherCode
+    val minutelyPhaseTemp = minutely15?.temperature2m?.getOrNull(activeMinutelyIdx)?.let {
+        MountaineeringHelper.normalizeTemperatureOrNull(it, units?.temperature2m ?: "°C")
+    } ?: selectedHourRisk?.temp
+    val minutelyIsSnowPhase = WeatherCodeHelper.isSnowOrIcePrecipitation(minutelyPhaseCode, minutelyPhaseTemp)
+    val minutelyIsMixPhase = minutelyPhaseCode != null && minutelyPhaseCode in setOf(56, 57, 66, 67)
+    val minutelyIsHailPhase = minutelyPhaseCode != null && minutelyPhaseCode in setOf(96, 99)
+    val minutelyIsThunderPhase = minutelyPhaseCode == 95
+    val minutelyPrecipIcon = when {
+        !minutelyPrecipActive -> WeatherMetricIcons.Cloud
+        minutelyIsThunderPhase -> WeatherMetricIcons.Thunderstorm
+        minutelyPrecipIntensity.contains("یخ") || minutelyIsMixPhase -> WeatherMetricIcons.Mix
+        minutelyPrecipIntensity.contains("تگرگ") || minutelyIsHailPhase -> WeatherMetricIcons.Hail
+        minutelyPrecipIntensity.contains("برف") || minutelyIsSnowPhase ->
+            if (minutelyPrecipIntensity.startsWith("شدید")) WeatherMetricIcons.HeavySnow else WeatherMetricIcons.Snow
+        minutelyPrecipIntensity.startsWith("شدید") -> WeatherMetricIcons.HeavyRain
+        minutelyPrecipIntensity.startsWith("ضعیف") -> WeatherMetricIcons.LightRain
+        else -> WeatherMetricIcons.Rain
     }
 
     val visibleHoursRisks = remember(upcomingHoursRisks, isPremium) {
@@ -4158,17 +5737,17 @@ fun ClimbingSafetyCard(
     }
 
     val redAlertItems = remember(visibleHoursRisks, altitude) {
-        buildHourlyAlerts(visibleHoursRisks, com.example.ui.util.SafetyStatus.RED, altitude)
+        buildHourlyAlerts(visibleHoursRisks, com.example.ui.util.SafetyStatus.RED)
     }
     val yellowAlertItems = remember(visibleHoursRisks, altitude) {
-        buildHourlyAlerts(visibleHoursRisks, com.example.ui.util.SafetyStatus.YELLOW, altitude)
+        buildHourlyAlerts(visibleHoursRisks, com.example.ui.util.SafetyStatus.YELLOW)
     }
 
     val lockedRedAlertItems = remember(lockedHoursRisks, altitude) {
-        buildHourlyAlerts(lockedHoursRisks, com.example.ui.util.SafetyStatus.RED, altitude)
+        buildHourlyAlerts(lockedHoursRisks, com.example.ui.util.SafetyStatus.RED)
     }
     val lockedYellowAlertItems = remember(lockedHoursRisks, altitude) {
-        buildHourlyAlerts(lockedHoursRisks, com.example.ui.util.SafetyStatus.YELLOW, altitude)
+        buildHourlyAlerts(lockedHoursRisks, com.example.ui.util.SafetyStatus.YELLOW)
     }
     val totalLockedAlertCount = remember(lockedRedAlertItems, lockedYellowAlertItems) {
         lockedRedAlertItems.sumOf { it.timeRanges.size } + lockedYellowAlertItems.sumOf { it.timeRanges.size }
@@ -4178,32 +5757,20 @@ fun ClimbingSafetyCard(
     val scSubTextColor = if (isDark) Color.White.copy(alpha = 0.5f) else Color(0xFF576A80)
     val scDividerColor = if (isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.08f)
     val scCyanAccent = if (isDark) Color(0xFF00FFE0) else Color(0xFF0F766E)
+    val scPremiumGold = if (isDark) Color(0xFFFFD700) else Color(0xFF9A6A00)
 
-    val glowColor = when (report.status) {
-        SafetyStatus.GREEN -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-        SafetyStatus.YELLOW -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-        SafetyStatus.RED -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-    }
-    
-    val bgGradient = when (report.status) {
-        SafetyStatus.GREEN -> {
-            if (isDark) Brush.verticalGradient(listOf(Color(0xFF0E1A14), Color(0xFF070B0A)))
-            else Brush.verticalGradient(listOf(Color(0xFFF0FDF4), Color(0xFFDCFCE7)))
-        }
-        SafetyStatus.YELLOW -> {
-            if (isDark) Brush.verticalGradient(listOf(Color(0xFF1F160C), Color(0xFF0C0907)))
-            else Brush.verticalGradient(listOf(Color(0xFFFFFBEB), Color(0xFFFEF3C7)))
-        }
-        SafetyStatus.RED -> {
-            if (isDark) Brush.verticalGradient(listOf(Color(0xFF240E11), Color(0xFF0D0607)))
-            else Brush.verticalGradient(listOf(Color(0xFFFEF2F2), Color(0xFFFEE2E2)))
-        }
-    }
+    val glowTone = RiskPalette.tone(effectiveRiskLevel, isDark)
+    val glowColor = glowTone.tint
 
-    val icon = when (report.status) {
-        SafetyStatus.GREEN -> Icons.Default.CheckCircle
-        SafetyStatus.YELLOW -> Icons.Default.Warning
-        SafetyStatus.RED -> Icons.Default.GppBad
+    val bgGradient = Brush.verticalGradient(
+        RiskPalette.surfaceGradient(effectiveRiskLevel, isDark)
+    )
+
+    val icon = when (effectiveRiskLevel) {
+        RiskLevel.SAFE -> Icons.Default.CheckCircle
+        RiskLevel.CAUTION -> Icons.Default.Warning
+        RiskLevel.DANGER -> Icons.Default.GppBad
+        null -> Icons.Default.Info
     }
 
     androidx.compose.runtime.CompositionLocalProvider(
@@ -4259,7 +5826,7 @@ fun ClimbingSafetyCard(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = report.title,
+                            text = displayTitle,
                             fontSize = 14.5.sp,
                             fontWeight = FontWeight.Black,
                             color = glowColor
@@ -4277,10 +5844,11 @@ fun ClimbingSafetyCard(
                     modifier = Modifier.padding(horizontal = 2.dp)
                 ) {
                     Text(
-                        text = when (report.status) {
-                            SafetyStatus.GREEN -> "وضعیت صعود: آزاد (سبز)"
-                            SafetyStatus.YELLOW -> "وضعیت صعود: با احتیاط و هشدار (زرد)"
-                            SafetyStatus.RED -> "وضعیت صعود: ممنوع و خطرناک (قرمز)"
+                        text = when (effectiveRiskLevel) {
+                            RiskLevel.SAFE -> "وضعیت صعود: آزاد (سبز)"
+                            RiskLevel.CAUTION -> "وضعیت صعود: با احتیاط و هشدار (زرد)"
+                            RiskLevel.DANGER -> "وضعیت صعود: ممنوع و خطرناک (قرمز)"
+                            null -> "وضعیت صعود: نامشخص (داده ناقص)"
                         },
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Black,
@@ -4308,14 +5876,12 @@ fun ClimbingSafetyCard(
                         itemsIndexed(upcomingHoursRisks) { index, hourRisk ->
                             val isLocked = !isPremium && index >= 6
                             val isFirst = upcomingHoursRisks.firstOrNull()?.timeString == hourRisk.timeString
-                            val isSelected = selectedHourTimeString == hourRisk.timeString || (selectedHourTimeString.isEmpty() && isFirst)
+                            val isSelected = selectedHourRisk?.timeString == hourRisk.timeString
                             
-                            val itemColor = when {
-                                isLocked -> if (isDark) Color(0xFF475569) else Color(0xFF94A3B8)
-                                hourRisk.status == com.example.ui.util.SafetyStatus.GREEN -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                hourRisk.status == com.example.ui.util.SafetyStatus.YELLOW -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                                else -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                            }
+                            val itemColor = RiskPalette.tint(
+                                if (isLocked) null else hourRisk.riskLevel,
+                                isDark
+                            )
                             
                             val bgAlpha = if (isSelected) {
                                 if (isDark) 0.24f else 0.18f
@@ -4325,10 +5891,22 @@ fun ClimbingSafetyCard(
                             val borderStrokeWidth = if (isSelected) 2.dp else 1.dp
                             val borderAlpha = if (isSelected) 0.85f else 0.25f
                             
+                            val isSnowPrecip = hourRisk.weatherCode?.let { WeatherCodeHelper.isSnowOrIcePrecipitation(it, hourRisk.temp) } == true
+                            val precipIcon = if (hourRisk.weatherCode == null || hourRisk.weatherCode !in 0..99) {
+                                WeatherMetricIcons.Cloud
+                            } else {
+                                WeatherCodeHelper.getPrecipitationTypeIcon(hourRisk.weatherCode, hourRisk.temp)
+                            }
+                            val precipTint = when {
+                                isLocked -> scSubTextColor.copy(alpha = 0.65f)
+                                (hourRisk.precipProb ?: 0) > 0 -> getPrecipitationAccentColor(active = true, isSnow = isSnowPrecip)
+                                else -> scSubTextColor.copy(alpha = 0.65f)
+                            }
+
                             Column(
                                 modifier = Modifier
                                     .width(72.dp)
-                                    .height(118.dp)
+                                    .height(138.dp)
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(itemColor.copy(alpha = bgAlpha))
                                     .border(
@@ -4357,35 +5935,71 @@ fun ClimbingSafetyCard(
                                 
                                 // Weather Icon
                                 Icon(
-                                    imageVector = WeatherCodeHelper.getIcon(hourRisk.weatherCode, hourRisk.isDay),
+                                    imageVector = WeatherCodeHelper.getIcon(
+                                        hourRisk.weatherCode ?: WeatherCodeHelper.UNKNOWN_CODE,
+                                        hourRisk.isDay
+                                    ),
                                     contentDescription = null,
                                     tint = if (isSelected) itemColor else scSubTextColor,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 
                                 // Temperature (1 Decimal Precision)
-                                val hTempAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(hourRisk.temp)))
-                                val hTempSign = if (hourRisk.temp < 0) "-" else ""
+                                val tempValue = hourRisk.temp
+                                val tempText = if (tempValue != null && tempValue.isFinite()) {
+                                    val hTempAbs = PersianDateHelper.formatToPersianDigits(
+                                        String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(tempValue))
+                                    )
+                                    val hTempSign = if (tempValue < 0) "-" else ""
+                                    "\u200E$hTempSign$hTempAbs°"
+                                } else {
+                                    "نامشخص"
+                                }
                                 Text(
-                                    text = "\u200E$hTempSign$hTempAbs°",
+                                    text = tempText,
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Black,
                                     color = scTextColor
                                 )
-                                
+
+                                // Precipitation probability with rain/snow type icon
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = precipIcon,
+                                        contentDescription = if (isSnowPrecip) "احتمال برف" else "احتمال بارش",
+                                        tint = precipTint,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    Text(
+                                        text = hourRisk.precipProb?.let { "٪${PersianDateHelper.formatToPersianDigits(it)}" } ?: "—",
+                                        fontSize = 8.5.sp,
+                                        fontWeight = if ((hourRisk.precipProb ?: 0) > 0 && !isLocked) FontWeight.Black else FontWeight.Medium,
+                                        color = precipTint
+                                    )
+                                }
+
                                 // Wind
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Air,
+                                        imageVector = WeatherMetricIcons.Wind,
                                         contentDescription = null,
                                         tint = scSubTextColor.copy(alpha = 0.7f),
                                         modifier = Modifier.size(10.dp)
                                     )
                                     Text(
-                                        text = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", hourRisk.windSpeed)),
+                                        text = hourRisk.windSpeed
+                                            ?.takeIf { it.isFinite() && it >= 0.0 }
+                                            ?.let { speed ->
+                                                PersianDateHelper.formatToPersianDigits(
+                                                    String.format(java.util.Locale.US, "%.0f", speed)
+                                                )
+                                            } ?: "نامشخص",
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = scSubTextColor
@@ -4398,7 +6012,7 @@ fun ClimbingSafetyCard(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (isLocked) {
-                                        val lockColor = if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)
+                                        val lockColor = scPremiumGold
                                         Box(
                                             modifier = Modifier
                                                 .size(22.dp)
@@ -4430,18 +6044,18 @@ fun ClimbingSafetyCard(
                     Spacer(modifier = Modifier.height(6.dp))
                     
                     val bottomGuideText = when {
-                        !isPremium -> "✨ پایش ۶ ساعت آینده رایگان است. جهت دسترسی به پایش ۲۴ ساعته کامل، پایش زنده ۱۵ دقیقه‌ای و ۶ شاخص تخصصی ریسک، اشتراک پرو را فعال کنید."
-                        isCurrentSelected -> "💡 برای پایش رادار و محاسبات هوشمندِ ریسک در هر ساعت، روی خانه آن ساعت کلیک کنید."
+                        !isPremium -> "پایش ۶ ساعت آینده رایگان است. جهت دسترسی به پایش ۲۴ ساعته کامل، پایش زنده ۱۵ دقیقه‌ای و ۶ شاخص تخصصی ریسک، اشتراک پرو را فعال کنید."
+                        isCurrentSelected -> "برای پایش رادار و محاسبات هوشمندِ ریسک در هر ساعت، روی خانه آن ساعت کلیک کنید."
                         else -> {
                             val selHour = upcomingHoursRisks.find { it.timeString == selectedHourTimeString }
-                            "🔗 در حال نمایش داده‌های پردازش‌شده برای ساعت ${selHour?.hourText ?: ""}. جهت بازگشت به زمان فعلی، دوباره روی آن کلیک کنید."
+                            "در حال نمایش داده‌های پردازش‌شده برای ساعت ${selHour?.hourText ?: ""}. جهت بازگشت به زمان فعلی، دوباره روی آن کلیک کنید."
                         }
                     }
                     Text(
                         text = bottomGuideText,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (!isPremium) (if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)) else scSubTextColor,
+                        color = if (!isPremium) scPremiumGold else scSubTextColor,
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                     )
                 }
@@ -4464,7 +6078,7 @@ fun ClimbingSafetyCard(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(
-                                imageVector = Icons.Default.Speed,
+                                imageVector = WeatherMetricIcons.Pressure,
                                 contentDescription = null,
                                 tint = scSubTextColor,
                                 modifier = Modifier.size(13.dp)
@@ -4477,7 +6091,7 @@ fun ClimbingSafetyCard(
                             )
                         }
                         Text(
-                            text = "ضریب ${PersianDateHelper.formatToPersianDigits(report.riskScore)} از ۱۰۰",
+                            text = "ضریب ${PersianDateHelper.formatToPersianDigits(displayRiskScore)} از ۱۰۰",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Black,
                             color = glowColor
@@ -4492,26 +6106,30 @@ fun ClimbingSafetyCard(
                             .padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        val activeSegments = when (report.status) {
-                            com.example.ui.util.SafetyStatus.GREEN -> {
-                                val score = report.riskScore.coerceIn(0, 29)
+                        val activeSegments = when (effectiveRiskLevel) {
+                            RiskLevel.SAFE -> {
+                                val score = displayRiskScore.coerceIn(0, 29)
                                 (1 + (score.toFloat() / 29f * 2f)).toInt().coerceIn(1, 3)
                             }
-                            com.example.ui.util.SafetyStatus.YELLOW -> {
-                                val score = (report.riskScore - 30).coerceIn(0, 29)
+                            RiskLevel.CAUTION -> {
+                                val score = (displayRiskScore - 30).coerceIn(0, 29)
                                 (4 + (score.toFloat() / 29f * 2f)).toInt().coerceIn(4, 6)
                             }
-                            com.example.ui.util.SafetyStatus.RED -> {
-                                val score = (report.riskScore - 60).coerceIn(0, 40)
+                            RiskLevel.DANGER -> {
+                                val score = (displayRiskScore - 60).coerceIn(0, 40)
                                 (7 + (score.toFloat() / 40f * 3f)).toInt().coerceIn(7, 10)
                             }
+                            null -> 0
                         }
+                        val safeSegmentColor = RiskPalette.tint(RiskLevel.SAFE, isDark)
+                        val cautionSegmentColor = RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                        val dangerSegmentColor = RiskPalette.tint(RiskLevel.DANGER, isDark)
                         for (i in 0 until 10) {
                             val isActive = i < activeSegments
                             val baseColor = when {
-                                i < 3 -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                i < 6 -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                                else -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
+                                i < 3 -> safeSegmentColor
+                                i < 6 -> cautionSegmentColor
+                                else -> dangerSegmentColor
                             }
                             val segmentColor = if (isActive) baseColor else baseColor.copy(alpha = if (isDark) 0.12f else 0.18f)
                             val segmentBg = if (isActive) segmentColor else Color.Transparent
@@ -4541,7 +6159,7 @@ fun ClimbingSafetyCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = report.riskCategory,
+                            text = displayRiskCategory,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Black,
                             color = glowColor
@@ -4561,36 +6179,49 @@ fun ClimbingSafetyCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "📊 سهم اجزای تشکیل‌دهنده شاخص ریسک (Factor Breakdown):",
+                            text = "سهم اجزای تشکیل‌دهنده شاخص ریسک (Factor Breakdown):",
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = scSubTextColor
                         )
 
-                        val visKm = report.visibilityMeters / 1000.0
-                        val visStr = if (report.visibilityMeters >= 1000.0) {
-                            "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", visKm)) + "km"
-                        } else {
-                            "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", report.visibilityMeters)) + "م"
+                        val visStr = when {
+                            !report.visibilityMeters.isFinite() || report.visibilityMeters < 0.0 -> "نامشخص"
+                            report.visibilityMeters >= 1000.0 -> "\u200E" + PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.1f", report.visibilityMeters / 1000.0)
+                            ) + " کیلومتر"
+                            else -> "\u200E" + PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.0f", report.visibilityMeters)
+                            ) + " متر"
                         }
-                        val windStr = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", report.windSpeedKmH)) + " ک.م/س"
-                        val chillStr = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", report.windChillC)) + "°C"
-                        val avalancheLvl = when (report.avalancheRisk) {
-                            in 0..20 -> "۱"
-                            in 21..40 -> "۲"
-                            in 41..60 -> "۳"
-                            in 61..80 -> "۴"
-                            else -> "۵"
+                        val windStr = if (report.windSpeedKmH.isFinite() && report.windSpeedKmH >= 0.0) {
+                            "\u200E" + PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.0f", report.windSpeedKmH)
+                            ) + " ک.م/س"
+                        } else "نامشخص"
+                        val chillStr = if (report.windChillC.isFinite()) {
+                            "\u200E" + PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.0f", report.windChillC)
+                            ) + "°C"
+                        } else "نامشخص"
+                        val avalancheLvl = PersianDateHelper.formatToPersianDigits(
+                            MountaineeringHelper.avalancheDangerLevel(report.avalancheRisk)
+                        )
+                        val uvStr = when {
+                            report.isNight -> "شب (بدون تابش)"
+                            report.uvIndexValue == null -> "نامشخص"
+                            else -> "\u200E" + PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.1f", report.uvIndexValue)
+                            )
                         }
-                        val uvStr = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", report.uvIndexValue))
 
                         val hazardFactors = listOf(
-                            Triple("⚡ رعدوبرق", report.lightningRisk, PersianDateHelper.formatToPersianDigits("${report.lightningRisk}٪")),
-                            Triple("💨 باد و تندباد", report.windRisk, PersianDateHelper.formatToPersianDigits("$windStr (${report.windRisk}٪)")),
-                            Triple("❄️ وایت‌اوت و دید", report.whiteoutRisk, PersianDateHelper.formatToPersianDigits("$visStr (${report.whiteoutRisk}٪)")),
-                            Triple("🥶 سرمازدگی", report.frostbiteRisk, PersianDateHelper.formatToPersianDigits("$chillStr (${report.frostbiteRisk}٪)")),
-                            Triple("🏔️ مخاطره بهمن", report.avalancheRisk, PersianDateHelper.formatToPersianDigits("سطح $avalancheLvl (${report.avalancheRisk}٪)")),
-                            Triple("☀️ فرابنفش", report.uvRisk, PersianDateHelper.formatToPersianDigits("UV $uvStr (${report.uvRisk}٪)"))
+                            HazardDetailItem(WeatherMetricIcons.Thunderstorm, "رعدوبرق", PersianDateHelper.formatToPersianDigits("${report.lightningRisk}٪"), report.lightningRisk),
+                            HazardDetailItem(WeatherMetricIcons.Wind, "باد و تندباد", PersianDateHelper.formatToPersianDigits("$windStr (${report.windRisk}٪)"), report.windRisk),
+                            HazardDetailItem(WeatherMetricIcons.Fog, "وایت‌اوت و دید", PersianDateHelper.formatToPersianDigits("$visStr (${report.whiteoutRisk}٪)"), report.whiteoutRisk),
+                            HazardDetailItem(WeatherMetricIcons.WindChill, "سرمازدگی", PersianDateHelper.formatToPersianDigits("$chillStr (${report.frostbiteRisk}٪)"), report.frostbiteRisk),
+                            HazardDetailItem(Icons.Default.Landscape, "مخاطره بهمن", PersianDateHelper.formatToPersianDigits("سطح $avalancheLvl (${report.avalancheRisk}٪)"), report.avalancheRisk),
+                            HazardDetailItem(WeatherMetricIcons.Sun, "فرابنفش", if (report.isNight) "شب (بدون تابش)" else PersianDateHelper.formatToPersianDigits("UV $uvStr (${report.uvRisk}٪)"), report.uvRisk)
                         )
 
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -4599,12 +6230,9 @@ fun ClimbingSafetyCard(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    rowPair.forEach { (name, riskVal, displayVal) ->
-                                        val factorColor = when {
-                                            riskVal >= 60 -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                                            riskVal >= 30 -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                                            else -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                        }
+                                    rowPair.forEach { factor ->
+                                        val factorLevel = RiskPolicy.hazardIndex(factor.riskVal)
+                                        val factorColor = RiskPalette.tint(factorLevel, isDark)
                                         Column(
                                             modifier = Modifier.weight(1f)
                                         ) {
@@ -4613,14 +6241,25 @@ fun ClimbingSafetyCard(
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = factor.icon,
+                                                        contentDescription = null,
+                                                        tint = factorColor,
+                                                        modifier = Modifier.size(10.dp)
+                                                    )
+                                                    Text(
+                                                        text = factor.name,
+                                                        fontSize = 8.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = scTextColor
+                                                    )
+                                                }
                                                 Text(
-                                                    text = name,
-                                                    fontSize = 8.5.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = scTextColor
-                                                )
-                                                Text(
-                                                    text = displayVal,
+                                                    text = factor.metricText,
                                                     fontSize = 8.5.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = factorColor
@@ -4636,7 +6275,7 @@ fun ClimbingSafetyCard(
                                             ) {
                                                 Box(
                                                     modifier = Modifier
-                                                        .fillMaxWidth(fraction = (riskVal / 100f).coerceIn(0f, 1f))
+                                                        .fillMaxWidth(fraction = (factor.riskVal / 100f).coerceIn(0f, 1f))
                                                         .height(4.dp)
                                                         .clip(RoundedCornerShape(2.dp))
                                                         .background(factorColor)
@@ -4656,7 +6295,7 @@ fun ClimbingSafetyCard(
                 Spacer(modifier = Modifier.height(14.dp))
                 
                 Text(
-                    text = report.description,
+                    text = displayDescription,
                     fontSize = 12.5.sp,
                     lineHeight = 21.sp,
                     color = scTextColor,
@@ -4683,10 +6322,11 @@ fun ClimbingSafetyCard(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = when (report.status) {
-                                com.example.ui.util.SafetyStatus.GREEN -> "وضعیت کلی صعود: شرایط کاملاً ایمن و مناسب"
-                                com.example.ui.util.SafetyStatus.YELLOW -> "وضعیت کلی صعود: نیازمند احتیاط کامل و تجهیزات فنی"
-                                com.example.ui.util.SafetyStatus.RED -> "وضعیت کلی صعود: شرایط بحرانی صعود اکیداً ممنوع!"
+                            text = when (effectiveRiskLevel) {
+                                RiskLevel.SAFE -> "وضعیت کلی صعود: شرایط کاملاً ایمن و مناسب"
+                                RiskLevel.CAUTION -> "وضعیت کلی صعود: نیازمند احتیاط کامل و تجهیزات فنی"
+                                RiskLevel.DANGER -> "وضعیت کلی صعود: شرایط بحرانی صعود اکیداً ممنوع!"
+                                null -> "وضعیت کلی صعود: نامشخص (داده ناقص)"
                             },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Black,
@@ -4720,7 +6360,7 @@ fun ClimbingSafetyCard(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Bolt,
+                                        imageVector = WeatherMetricIcons.Nowcast,
                                         contentDescription = null,
                                         tint = scCyanAccent,
                                         modifier = Modifier.size(14.dp)
@@ -4735,7 +6375,7 @@ fun ClimbingSafetyCard(
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "💡 پایش فوق‌کوتاه‌مدت ۱۵ دقیقه‌ای رادار زنده مخصوص شرایط کنونی شماست. برای پایش مجدد زنده، روی کارت زمان فعلی (الان) کلیک کنید تا این پورتال فعال گردد.",
+                                text = "پایش فوق‌کوتاه‌مدت ۱۵ دقیقه‌ای رادار زنده مخصوص شرایط کنونی شماست. برای پایش مجدد زنده، روی کارت زمان فعلی (الان) کلیک کنید تا این پورتال فعال گردد.",
                                 fontSize = 10.sp,
                                 lineHeight = 15.sp,
                                 fontWeight = FontWeight.Bold,
@@ -4756,7 +6396,7 @@ fun ClimbingSafetyCard(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Bolt,
+                                        imageVector = WeatherMetricIcons.Nowcast,
                                         contentDescription = null,
                                         tint = scCyanAccent,
                                         modifier = Modifier.size(14.dp)
@@ -4778,7 +6418,7 @@ fun ClimbingSafetyCard(
                                         modifier = Modifier
                                             .size(6.dp)
                                             .clip(RoundedCornerShape(100))
-                                            .background(Color(0xFF00FFE0))
+                                            .background(scCyanAccent)
                                     )
                                     Text(
                                         text = "پایش زنده فعال",
@@ -4819,9 +6459,9 @@ fun ClimbingSafetyCard(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Bolt,
+                                            imageVector = WeatherMetricIcons.Thunderstorm,
                                             contentDescription = null,
-                                            tint = if (report.minutelyLightningTrend.contains("افزایش")) Color(0xFFFF5252) else scCyanAccent,
+                                            tint = if (report.minutelyLightningTrend.contains("افزایش")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scCyanAccent,
                                             modifier = Modifier.size(12.dp)
                                         )
                                         Text(
@@ -4840,7 +6480,7 @@ fun ClimbingSafetyCard(
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        color = if (report.minutelyLightningTrend.contains("افزایش")) Color(0xFFFF5252) else scTextColor
+                                        color = if (report.minutelyLightningTrend.contains("افزایش")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scTextColor
                                     )
                                 }
                             }
@@ -4866,9 +6506,9 @@ fun ClimbingSafetyCard(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Cloud,
+                                            imageVector = minutelyPrecipIcon,
                                             contentDescription = null,
-                                            tint = if (report.minutelyPrecipitationIntensity != "بدون بارش") Color(0xFF00FFE0) else scSubTextColor,
+                                            tint = if (minutelyPrecipActive) scCyanAccent else scSubTextColor,
                                             modifier = Modifier.size(12.dp)
                                         )
                                         Text(
@@ -4887,7 +6527,7 @@ fun ClimbingSafetyCard(
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        color = if (report.minutelyPrecipitationIntensity != "بدون بارش") Color(0xFF00FFE0) else scTextColor
+                                        color = if (minutelyPrecipActive) scCyanAccent else scTextColor
                                     )
                                 }
                             }
@@ -4913,9 +6553,9 @@ fun ClimbingSafetyCard(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Air,
+                                            imageVector = WeatherMetricIcons.Gust,
                                             contentDescription = null,
-                                            tint = if (report.minutelyInstantaneousPeakWind.contains("🚨") || report.minutelyInstantaneousPeakWind.contains("تندباد")) Color(0xFFFF5252) else scSubTextColor,
+                                            tint = if (report.minutelyInstantaneousPeakWind.contains("تندباد")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scSubTextColor,
                                             modifier = Modifier.size(12.dp)
                                         )
                                         Text(
@@ -4934,7 +6574,7 @@ fun ClimbingSafetyCard(
                                         textAlign = TextAlign.Center,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
-                                        color = if (report.minutelyInstantaneousPeakWind.contains("🚨") || report.minutelyInstantaneousPeakWind.contains("تندباد")) Color(0xFFFF5252) else scTextColor
+                                        color = if (report.minutelyInstantaneousPeakWind.contains("تندباد")) RiskPalette.tint(RiskLevel.DANGER, isDark) else scTextColor
                                     )
                                 }
                             }
@@ -4947,8 +6587,8 @@ fun ClimbingSafetyCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(if (isDark) Color(0xFF00FFE0).copy(alpha = 0.04f) else Color(0xFF0284C7).copy(alpha = 0.05f))
-                                .border(1.dp, if (isDark) Color(0xFF00FFE0).copy(alpha = 0.2f) else Color(0xFF0284C7).copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+                                .background(scCyanAccent.copy(alpha = if (isDark) 0.04f else 0.05f))
+                                .border(1.dp, scCyanAccent.copy(alpha = if (isDark) 0.2f else 0.25f), RoundedCornerShape(14.dp))
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -4964,7 +6604,7 @@ fun ClimbingSafetyCard(
                                         Icon(
                                             imageVector = Icons.Default.Verified,
                                             contentDescription = null,
-                                            tint = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7),
+                                            tint = scCyanAccent,
                                             modifier = Modifier.size(15.dp)
                                         )
                                         Text(
@@ -4976,8 +6616,8 @@ fun ClimbingSafetyCard(
                                     }
                                     Surface(
                                         shape = RoundedCornerShape(20.dp),
-                                        color = if (isDark) Color(0xFF00FFE0).copy(alpha = 0.15f) else Color(0xFF0284C7).copy(alpha = 0.15f),
-                                        border = BorderStroke(1.dp, if (isDark) Color(0xFF00FFE0).copy(alpha = 0.4f) else Color(0xFF0284C7).copy(alpha = 0.4f))
+                                        color = scCyanAccent.copy(alpha = 0.15f),
+                                        border = BorderStroke(1.dp, scCyanAccent.copy(alpha = 0.4f))
                                     ) {
                                         Text(
                                             // برچسب کیفیت بر اساس درصد واقعی — نه هاردکد «عالی»
@@ -4989,7 +6629,7 @@ fun ClimbingSafetyCard(
                                                 },
                                             fontSize = 9.5.sp,
                                             fontWeight = FontWeight.ExtraBold,
-                                            color = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7),
+                                            color = scCyanAccent,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
                                     }
@@ -5001,7 +6641,7 @@ fun ClimbingSafetyCard(
                                         .fillMaxWidth()
                                         .height(4.dp)
                                         .clip(RoundedCornerShape(2.dp)),
-                                    color = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7),
+                                    color = scCyanAccent,
                                     trackColor = if (isDark) Color.White.copy(alpha = 0.1f) else Color.Black.copy(alpha = 0.08f)
                                 )
 
@@ -5011,7 +6651,7 @@ fun ClimbingSafetyCard(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "📡 ${report.minutelyConfidenceLabel}",
+                                        text = report.minutelyConfidenceLabel,
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = scSubTextColor
@@ -5020,7 +6660,7 @@ fun ClimbingSafetyCard(
                                         text = "الگوریتم: ${report.minutelyInterpolationMethod}",
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (isDark) Color(0xFF00FFE0).copy(alpha = 0.8f) else Color(0xFF0284C7)
+                                        color = scCyanAccent.copy(alpha = if (isDark) 0.8f else 1f)
                                     )
                                 }
                             }
@@ -5028,13 +6668,14 @@ fun ClimbingSafetyCard(
 
                         // Explicit Interpolation Alert Badge for Non-Radar (e.g. Iran) regions
                         if (!MountaineeringHelper.isMinutely15NativeHighResolution(mountain.latitude, mountain.longitude)) {
+                            val infoTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
                             Spacer(modifier = Modifier.height(8.dp))
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isDark) Color(0xFF451A03).copy(alpha = 0.35f) else Color(0xFFFEF3C7))
-                                    .border(1.dp, if (isDark) Color(0xFFF59E0B).copy(alpha = 0.4f) else Color(0xFFD97706).copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                    .background(infoTone.container)
+                                    .border(1.dp, infoTone.border, RoundedCornerShape(10.dp))
                                     .padding(horizontal = 10.dp, vertical = 7.dp)
                             ) {
                                 Row(
@@ -5044,14 +6685,14 @@ fun ClimbingSafetyCard(
                                     Icon(
                                         imageVector = Icons.Default.Info,
                                         contentDescription = "Interpolation Info",
-                                        tint = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309),
+                                        tint = infoTone.tint,
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(
                                         text = "داده‌های ۱۵ دقیقه‌ای این منطقه به دلیل عدم پوشش راداری مستقیم، با الگوریتم درون‌یابی Monotone Spline از مدل ساعتی Open-Meteo تولید شده‌اند.",
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (isDark) Color(0xFFFDE68A) else Color(0xFF92400E),
+                                        color = infoTone.tint,
                                         lineHeight = 13.sp
                                     )
                                 }
@@ -5091,19 +6732,15 @@ fun ClimbingSafetyCard(
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
-                                val rColor = when (report.immediateRiskLevel) {
-                                    "بسیار بالا" -> Color(0xFFFF5252)
-                                    "بالا" -> Color(0xFFFFA726)
-                                    "متوسط" -> Color(0xFFFFD54F)
-                                    else -> Color(0xFF00FF87)
-                                }
+                                val immediateLevel = resolveImmediateRiskLevel(report.immediateRiskLevel)
+                                val rColor = RiskPalette.tint(immediateLevel, isDark)
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = rColor.copy(alpha = 0.12f),
                                     border = BorderStroke(1.dp, rColor.copy(alpha = 0.35f))
                                 ) {
                                     Text(
-                                        text = report.immediateRiskLevel,
+                                        text = report.immediateRiskLevel.ifBlank { "نامشخص" },
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Black,
                                         color = rColor,
@@ -5115,22 +6752,26 @@ fun ClimbingSafetyCard(
 
                         // Dynamic immediate life-saving recommendation alert box
                         Spacer(modifier = Modifier.height(10.dp))
-                        val minutelyRiskInfo = when (report.immediateRiskLevel) {
+                        val minutelyRiskInfo = when (report.immediateRiskLevel.trim()) {
                             "بسیار بالا" -> Pair(
-                                "🚨 هشدار جانی رعدوبرق و افت ناگهانی دما در ۱۵ دقیقه آینده! صعود را فوراً متوقف کرده و به سرعت به سمت جان‌پناه یا ترازهای ارتفاعی پایین‌تر فرار کنید.",
-                                Color(0xFFFF5252)
+                                "هشدار جانی رعدوبرق و افت ناگهانی دما در ۱۵ دقیقه آینده! صعود را فوراً متوقف کرده و به سرعت به سمت جان‌پناه یا ترازهای ارتفاعی پایین‌تر فرار کنید.",
+                                RiskPalette.tint(RiskLevel.DANGER, isDark)
                             )
                             "بالا" -> Pair(
-                                "⚠️ شرایط جوی به شدت ناپایدار است! احتمال رعدوبرق و رگبار شدید در ۱۵ دقیقه آینده بسیار بالا است. صعود را موقتاً تعلیق کرده و در پناهگاهی ایمن مستقر شوید.",
-                                Color(0xFFFFA726)
+                                "شرایط جوی به شدت ناپایدار است! احتمال رعدوبرق و رگبار شدید در ۱۵ دقیقه آینده بسیار بالا است. صعود را موقتاً تعلیق کرده و در پناهگاهی ایمن مستقر شوید.",
+                                RiskPalette.tint(RiskLevel.DANGER, isDark)
                             )
                             "متوسط" -> Pair(
-                                "⚡ ناپایداری‌های خفیف جوی گزارش شده است. هوشیار باشید، پوشش ضدآب خود را بپوشید و بر تحرکات ابرهای بالا دست نظارت دقیق داشته باشید.",
-                                Color(0xFFFFD54F)
+                                "ناپایداری‌های خفیف جوی گزارش شده است. هوشیار باشید، پوشش ضدآب خود را بپوشید و بر تحرکات ابرهای بالا دست نظارت دقیق داشته باشید.",
+                                RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                            )
+                            "عادی" -> Pair(
+                                "شرایط جوی صعود برای ۱۵ دقیقه آینده کاملاً پایدار، مساعد و ایمن ارزیابی شده است. صعود خوشی داشته باشید!",
+                                RiskPalette.tint(RiskLevel.SAFE, isDark)
                             )
                             else -> Pair(
-                                "✅ شرایط جوی صعود برای ۱۵ دقیقه آینده کاملاً پایدار، مساعد و ایمن ارزیابی شده است. صعود خوشی داشته باشید!",
-                                Color(0xFF00FF87)
+                                "داده‌های کوتاه‌مدت ۱۵ دقیقه‌ای در دسترس نیست؛ سطح ریسک لحظه‌ای نامشخص است. پیش از ادامه، شرایط میدانی و هشدارهای جوی را بررسی کنید.",
+                                RiskPalette.tint(null, isDark)
                             )
                         }
                         
@@ -5156,7 +6797,7 @@ fun ClimbingSafetyCard(
                             Text(
                                 text = warning,
                                 fontSize = 8.5.sp,
-                                color = if (isDark) Color(0xFFFFA726).copy(alpha = 0.8f) else Color(0xFFD97706),
+                                color = RiskPalette.tint(RiskLevel.CAUTION, isDark).copy(alpha = 0.9f),
                                 fontWeight = FontWeight.Medium,
                                 lineHeight = 12.sp
                             )
@@ -5186,7 +6827,7 @@ fun ClimbingSafetyCard(
                             Icon(
                                 imageVector = Icons.Default.NotificationImportant,
                                 contentDescription = "Alerts Summary",
-                                tint = if (redAlertItems.isNotEmpty()) (if (isDark) Color(0xFFFF5252) else Color(0xFFDC2626)) else (if (isDark) Color(0xFFFFB74D) else Color(0xFFD97706)),
+                                tint = if (redAlertItems.isNotEmpty()) RiskPalette.tint(RiskLevel.DANGER, isDark) else RiskPalette.tint(RiskLevel.CAUTION, isDark),
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
@@ -5197,49 +6838,46 @@ fun ClimbingSafetyCard(
                             )
                         }
                         if (redAlertItems.isEmpty() && yellowAlertItems.isEmpty()) {
+                            val safeTone = RiskPalette.tone(RiskLevel.SAFE, isDark)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isDark) Color(0xFF00FF87).copy(alpha = 0.1f) else Color(0xFF15803D).copy(alpha = 0.08f))
-                                    .border(1.dp, if (isDark) Color(0xFF00FF87).copy(alpha = 0.3f) else Color(0xFF15803D).copy(alpha = 0.3f), RoundedCornerShape(12.dp))
+                                    .background(safeTone.container)
+                                    .border(1.dp, safeTone.border, RoundedCornerShape(12.dp))
                                     .padding(12.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.CheckCircle,
                                     contentDescription = "Safe",
-                                    tint = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D),
+                                    tint = safeTone.tint,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Text(
                                     text = "در این بازه زمانی، مخاطره خاصی برای صعود پیش‌بینی نشده و شرایط جوی نسبتاً پایدار است.",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D),
+                                    color = safeTone.tint,
                                     lineHeight = 16.sp
                                 )
                             }
                         } else {
                             (redAlertItems + yellowAlertItems).forEach { alert ->
                                 val maxR = alert.maxRiskIndex
-                                val alertTextColor = when {
-                                    maxR >= 75 -> if (isDark) Color(0xFFFF3366) else Color(0xFF991B1B)
-                                    maxR >= 60 -> if (isDark) Color(0xFFFF5252) else Color(0xFFDC2626)
-                                    maxR >= 45 -> if (isDark) Color(0xFFFF9800) else Color(0xFFD97706)
-                                    else -> if (isDark) Color(0xFFFFB74D) else Color(0xFFCA8A04)
-                                }
+                                val alertLevel = resolveHourlyAlertLevel(alert.status, maxR)
+                                val alertTextColor = RiskPalette.tint(alertLevel, isDark)
 
                                 val badgeBg = alertTextColor.copy(alpha = if (isDark) 0.12f else 0.08f)
                                 val badgeBorder = alertTextColor.copy(alpha = if (isDark) 0.45f else 0.35f)
 
                                 val pRiskStr = PersianDateHelper.formatToPersianDigits("${alert.maxRiskIndex}") + "٪"
                                 val badgeLabel = when {
-                                    maxR >= 75 -> "🚨 خطر حاد ($pRiskStr)"
-                                    maxR >= 60 -> "🚨 خطر جانی ($pRiskStr)"
-                                    maxR >= 45 -> "⚠️ احتیاط بالا ($pRiskStr)"
-                                    else -> "⚠️ احتیاط ($pRiskStr)"
+                                    maxR >= 75 -> "خطر حاد ($pRiskStr)"
+                                    maxR >= 60 -> "خطر جانی ($pRiskStr)"
+                                    maxR >= 45 -> "احتیاط بالا ($pRiskStr)"
+                                    else -> "احتیاط ($pRiskStr)"
                                 }
 
                                 Box(
@@ -5365,27 +7003,30 @@ fun ClimbingSafetyCard(
 
                                         // Multi-Hazard Synergy Banner
                                         if (alert.isMultiHazardSynergy) {
+                                            val synergyTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(8.dp))
-                                                    .background(if (isDark) Color(0xFF451A03).copy(alpha = 0.45f) else Color(0xFFFEF3C7))
-                                                    .border(0.8.dp, if (isDark) Color(0xFFF59E0B).copy(alpha = 0.5f) else Color(0xFFD97706).copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                                    .background(synergyTone.container)
+                                                    .border(0.8.dp, synergyTone.border, RoundedCornerShape(8.dp))
                                                     .padding(horizontal = 8.dp, vertical = 6.dp)
                                             ) {
                                                 Row(
                                                     verticalAlignment = Alignment.Top,
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
-                                                    Text(
-                                                        text = "🌀",
-                                                        fontSize = 12.sp
+                                                    Icon(
+                                                        imageVector = Icons.Default.Info,
+                                                        contentDescription = null,
+                                                        tint = synergyTone.tint,
+                                                        modifier = Modifier.size(12.dp)
                                                     )
                                                     Text(
                                                         text = "اثر هم‌افزایی مخاطرات: ترکیب هم‌زمان چند عامل خطر (باد، سرما، رطوبت/دید) خطر هیپوترمی و سقوط را مضاعف می‌کند.",
                                                         fontSize = 9.5.sp,
                                                         fontWeight = FontWeight.Bold,
-                                                        color = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309),
+                                                        color = synergyTone.tint,
                                                         lineHeight = 14.5.sp,
                                                         modifier = Modifier.weight(1f)
                                                     )
@@ -5405,9 +7046,11 @@ fun ClimbingSafetyCard(
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 modifier = Modifier.padding(8.dp)
                                             ) {
-                                                Text(
-                                                    text = "💡",
-                                                    fontSize = 11.sp
+                                                Icon(
+                                                    imageVector = Icons.Default.Info,
+                                                    contentDescription = null,
+                                                    tint = alertTextColor,
+                                                    modifier = Modifier.size(12.dp)
                                                 )
                                                 Text(
                                                     text = alert.actionRecommendation,
@@ -5425,7 +7068,7 @@ fun ClimbingSafetyCard(
                         }
                     
                     if (!isPremium && totalLockedAlertCount > 0) {
-                        val goldColor = if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)
+                        val goldColor = scPremiumGold
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -5448,13 +7091,13 @@ fun ClimbingSafetyCard(
                                 Column(modifier = Modifier.weight(1f)) {
                                     val pCount = PersianDateHelper.formatToPersianDigits(totalLockedAlertCount)
                                     Text(
-                                        text = "🚀 $pCount بازه مخاطره‌آمیز دیگر در ساعات ۷ تا ۲۴ آینده شناسایی شد!",
+                                        text = "$pCount بازه مخاطره‌آمیز دیگر در ساعات ۷ تا ۲۴ آینده شناسایی شد!",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Black,
                                         color = goldColor
                                     )
                                     Text(
-                                        text = "برای بازکردن رادار کامل ۲۴ ساعته مخاطرات و پروتکل‌های بقا کلیک کنید ⚡",
+                                        text = "برای بازکردن رادار کامل ۲۴ ساعته مخاطرات و پروتکل‌های بقا کلیک کنید.",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = scTextColor,
@@ -5485,7 +7128,7 @@ fun ClimbingSafetyCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "🛡️ وضعیت پیشرفته بقا و استراتژی طوفان:",
+                            text = "وضعیت پیشرفته بقا و استراتژی طوفان:",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             color = scCyanAccent
@@ -5500,12 +7143,12 @@ fun ClimbingSafetyCard(
                             val wbVal = report.wetBulb
                             val (wbLabel, wbColor) = when {
                                 wbVal == null -> "نامشخص" to scTextColor.copy(alpha = 0.5f)
-                                // دمای مرطوب زیر صفر = یخزدگی/ورگلاس — هشدار (کهربایی)، نه رنگ خنثی
-                                wbVal < 0.0 -> "خطر انجماد" to (if (isDark) Color(0xFFFFB300) else Color(0xFFB45309))
-                                wbVal <= 15.0 -> "ایده‌آل صعود" to (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
-                                wbVal <= 22.0 -> "مطبوع" to (if (isDark) Color(0xFFAEEA00) else Color(0xFF4D7C0F))
-                                wbVal <= 28.0 -> "استرس گرمایی" to (if (isDark) Color(0xFFFFA726) else Color(0xFFC2410C))
-                                else -> "خطر گرمازدگی" to (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C))
+                                // دمای مرطوب زیر صفر = یخزدگی/ورگلاس — هشدار، نه رنگ خنثی
+                                wbVal < 0.0 -> "خطر انجماد" to RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                wbVal <= 15.0 -> "ایده‌آل صعود" to RiskPalette.tint(RiskLevel.SAFE, isDark)
+                                wbVal <= 22.0 -> "مطبوع" to RiskPalette.tint(RiskLevel.SAFE, isDark)
+                                wbVal <= 28.0 -> "استرس گرمایی" to RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                else -> "خطر گرمازدگی" to RiskPalette.tint(RiskLevel.DANGER, isDark)
                             }
                             Box(
                                 modifier = Modifier
@@ -5516,7 +7159,27 @@ fun ClimbingSafetyCard(
                                     .padding(6.dp)
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                                    Text("🌡️ دمای مرطوب", fontSize = 8.sp, color = scTextColor.copy(alpha = 0.75f), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = WeatherMetricIcons.Temperature,
+                                            contentDescription = null,
+                                            tint = scTextColor.copy(alpha = 0.75f),
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = "دمای مرطوب",
+                                            fontSize = 8.sp,
+                                            color = scTextColor.copy(alpha = 0.75f),
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     val wbText = if (report.wetBulb != null) {
                                         val wbAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(report.wetBulb)))
@@ -5545,10 +7208,10 @@ fun ClimbingSafetyCard(
                             val hVal = report.humidex
                             val (hLabel, hColor) = when {
                                 hVal == null -> "نامشخص" to scTextColor.copy(alpha = 0.5f)
-                                hVal < 0.0 -> "سرد / هیپوترمی" to (if (isDark) Color(0xFF80D8FF) else Color(0xFF0284C7))
-                                hVal <= 25.0 -> "مطبوع و ایمن" to (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
-                                hVal <= 35.0 -> "گرمای خفیف" to (if (isDark) Color(0xFFFFA726) else Color(0xFFC2410C))
-                                else -> "خطر گرمازدگی" to (if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C))
+                                hVal < 0.0 -> "سرد / هیپوترمی" to RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                hVal <= 25.0 -> "مطبوع و ایمن" to RiskPalette.tint(RiskLevel.SAFE, isDark)
+                                hVal <= 35.0 -> "گرمای خفیف" to RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                                else -> "خطر گرمازدگی" to RiskPalette.tint(RiskLevel.DANGER, isDark)
                             }
                             Box(
                                 modifier = Modifier
@@ -5559,7 +7222,27 @@ fun ClimbingSafetyCard(
                                     .padding(6.dp)
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                                    Text("🥵 شاخص گرما", fontSize = 8.sp, color = scTextColor.copy(alpha = 0.75f), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = WeatherMetricIcons.Temperature,
+                                            contentDescription = null,
+                                            tint = scTextColor.copy(alpha = 0.75f),
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = "شاخص گرما",
+                                            fontSize = 8.sp,
+                                            color = scTextColor.copy(alpha = 0.75f),
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     val hText = if (report.humidex != null) {
                                         val hAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(report.humidex)))
@@ -5587,11 +7270,11 @@ fun ClimbingSafetyCard(
                             // زمان سرمازدگی
                             val fbMins = report.frostbiteTimeMinutes
                             val (fbText, fbSubText, fbColor) = when {
-                                fbMins == null -> Triple("ایمن / نامحدود", "پوشش نرمال", if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
-                                fbMins <= 5 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "🚨 انجماد آنی", if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C))
-                                fbMins <= 15 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "⚠️ انجماد سریع", if (isDark) Color(0xFFFF7043) else Color(0xFFC2410C))
-                                fbMins <= 30 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "⚠️ خطر انجماد", if (isDark) Color(0xFFFFA726) else Color(0xFFD97706))
-                                else -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "هشدار سوزباد", if (isDark) Color(0xFFFFD54F) else Color(0xFFA16207))
+                                fbMins == null -> Triple("ایمن / نامحدود", "پوشش نرمال", RiskPalette.tint(RiskLevel.SAFE, isDark))
+                                fbMins <= 5 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "انجماد آنی", RiskPalette.tint(RiskLevel.DANGER, isDark))
+                                fbMins <= 15 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "انجماد سریع", RiskPalette.tint(RiskLevel.DANGER, isDark))
+                                fbMins <= 30 -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "خطر انجماد", RiskPalette.tint(RiskLevel.CAUTION, isDark))
+                                else -> Triple("${PersianDateHelper.formatToPersianDigits(fbMins)} دقیقه", "هشدار سوزباد", RiskPalette.tint(RiskLevel.CAUTION, isDark))
                             }
                             Box(
                                 modifier = Modifier
@@ -5602,7 +7285,27 @@ fun ClimbingSafetyCard(
                                     .padding(6.dp)
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                                    Text("❄️ زمان سرمازدگی", fontSize = 8.sp, color = scTextColor.copy(alpha = 0.75f), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = WeatherMetricIcons.WindChill,
+                                            contentDescription = null,
+                                            tint = scTextColor.copy(alpha = 0.75f),
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = "زمان سرمازدگی",
+                                            fontSize = 8.sp,
+                                            color = scTextColor.copy(alpha = 0.75f),
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = fbText,
@@ -5626,17 +7329,18 @@ fun ClimbingSafetyCard(
 
                         // کادر استراتژی فرار از طوفان و پروتکل‌های تاکتیکی نجات جان
                         val escapeColor = when (report.escapeAction) {
-                            "DESCEND_IMMEDIATELY" -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                            "HOLD_POSITION" -> if (isDark) Color(0xFFFFA726) else Color(0xFFC2410C)
-                            "CAUTION" -> if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309)
-                            else -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
+                            "DESCEND_IMMEDIATELY", "HOLD_POSITION" -> RiskPalette.tint(RiskLevel.DANGER, isDark)
+                            "CAUTION" -> RiskPalette.tint(RiskLevel.CAUTION, isDark)
+                            "CONTINUE" -> RiskPalette.tint(RiskLevel.SAFE, isDark)
+                            else -> RiskPalette.tint(null, isDark)
                         }
 
                         val actionTagText = when (report.escapeAction) {
-                            "DESCEND_IMMEDIATELY" -> "🚨 فرود فوری و بی‌درنگ"
-                            "HOLD_POSITION" -> "⚠️ توقف و پناه‌گیری در موقعیت"
-                            "CAUTION" -> "⚠️ صعود مشروط با احتیاط"
-                            else -> "✅ شرایط صعود مساعد و پایدار"
+                            "DESCEND_IMMEDIATELY" -> "فرود فوری و بی‌درنگ"
+                            "HOLD_POSITION" -> "توقف و پناه‌گیری در موقعیت"
+                            "CAUTION" -> "صعود مشروط با احتیاط"
+                            "CONTINUE" -> "شرایط صعود مساعد و پایدار"
+                            else -> "وضعیت اقدام تاکتیکی نامشخص"
                         }
 
                         Column(
@@ -5662,7 +7366,8 @@ fun ClimbingSafetyCard(
                                         imageVector = when (report.escapeAction) {
                                             "CONTINUE" -> Icons.Default.CheckCircle
                                             "CAUTION" -> Icons.Default.Warning
-                                            else -> Icons.Default.Dangerous
+                                            "DESCEND_IMMEDIATELY", "HOLD_POSITION" -> Icons.Default.Dangerous
+                                            else -> Icons.Default.Info
                                         },
                                         contentDescription = "Escape Action Icon",
                                         tint = escapeColor,
@@ -5691,7 +7396,8 @@ fun ClimbingSafetyCard(
                                             "DESCEND_IMMEDIATELY" -> "تراز فرود"
                                             "HOLD_POSITION" -> "تراز پناه‌گیری"
                                             "CAUTION" -> "تراز احتیاط"
-                                            else -> "تراز صعود"
+                                            "CONTINUE" -> "تراز صعود"
+                                            else -> "تراز نامشخص"
                                         }
                                         Text(
                                             text = "$badgeLabel: ${PersianDateHelper.formatToPersianDigits(report.escapeTargetElevation.toInt())}م",
@@ -5725,7 +7431,7 @@ fun ClimbingSafetyCard(
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
                                             Text(
-                                                text = "⏱️ پنجره فرار",
+                                                text = "پنجره فرار",
                                                 fontSize = 8.sp,
                                                 color = scTextColor.copy(alpha = 0.75f),
                                                 fontWeight = FontWeight.Bold,
@@ -5758,7 +7464,7 @@ fun ClimbingSafetyCard(
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
                                             Text(
-                                                text = "🏃 سرعت فرود",
+                                                text = "سرعت فرود",
                                                 fontSize = 8.sp,
                                                 color = scTextColor.copy(alpha = 0.75f),
                                                 fontWeight = FontWeight.Bold,
@@ -5767,7 +7473,7 @@ fun ClimbingSafetyCard(
                                             )
                                             Spacer(modifier = Modifier.height(2.dp))
                                             Text(
-                                                text = "${PersianDateHelper.formatToPersianDigits(report.escapeRequiredDescentRateMh)} m/h",
+                                                text = "${PersianDateHelper.formatToPersianDigits(report.escapeRequiredDescentRateMh)} متر/ساعت",
                                                 fontSize = 9.5.sp,
                                                 fontWeight = FontWeight.Black,
                                                 color = escapeColor,
@@ -5791,7 +7497,7 @@ fun ClimbingSafetyCard(
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
                                             Text(
-                                                text = "🛡️ پناه‌گاه پشت باد",
+                                                text = "پناه‌گاه پشت باد",
                                                 fontSize = 8.sp,
                                                 color = scTextColor.copy(alpha = 0.75f),
                                                 fontWeight = FontWeight.Bold,
@@ -5827,7 +7533,7 @@ fun ClimbingSafetyCard(
                             if (report.escapeTacticalSteps.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "📌 دستورالعمل‌های حیاتی تاکتیکی (${report.escapeScenarioTitle}):",
+                                    text = "دستورالعمل‌های حیاتی تاکتیکی (${report.escapeScenarioTitle}):",
                                     fontSize = 9.sp,
                                     fontWeight = FontWeight.Black,
                                     color = escapeColor,
@@ -5864,12 +7570,9 @@ fun ClimbingSafetyCard(
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     // Render Active Environmental Hazards (If any detected for Pro Users)
                     if (isPremium && report.environmentalHazards.isNotEmpty()) {
-                        val hasActualHazards = report.environmentalHazards.any { !it.startsWith("✅") }
-                        val sectionAccentColor = if (hasActualHazards) {
-                            if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                        } else {
-                            if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                        }
+                        val sectionLevel = RiskAggregation.worstOf(report.environmentalHazardLevels)
+                            ?: RiskLevel.SAFE
+                        val sectionAccentColor = RiskPalette.tint(sectionLevel, isDark)
 
                         Spacer(modifier = Modifier.height(18.dp))
                         HorizontalDivider(color = scDividerColor, thickness = 1.dp)
@@ -5899,30 +7602,37 @@ fun ClimbingSafetyCard(
                                 )
                             }
 
-                            // 🎯 نشانگر ضریب اطمینان مدلسازی محیطی
+                            // 🎯 نشانگر ضریب اطمینان مدلسازی محیطی (هم‌راستا با منبع داده)
+                            val confidencePct = report.environmentalConfidencePercent
+                            val confidenceLevel = when {
+                                confidencePct >= 80 -> RiskLevel.SAFE
+                                confidencePct >= 60 -> RiskLevel.CAUTION
+                                else -> RiskLevel.DANGER
+                            }
+                            val confidenceTone = RiskPalette.tone(confidenceLevel, isDark)
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (isDark) Color(0xFF00E676).copy(alpha = 0.12f) else Color(0xFF15803D).copy(alpha = 0.12f))
+                                    .background(confidenceTone.container)
                                     .border(
                                         1.dp,
-                                        if (isDark) Color(0xFF00E676).copy(alpha = 0.25f) else Color(0xFF15803D).copy(alpha = 0.25f),
+                                        confidenceTone.border,
                                         RoundedCornerShape(6.dp)
                                     )
                                     .padding(horizontal = 6.dp, vertical = 2.5.dp)
                             ) {
                                 Text(
-                                    text = "🎯 اطمینان مدل: ${PersianDateHelper.formatToPersianDigits(report.environmentalConfidencePercent)}٪",
+                                    text = "اطمینان داده: ${PersianDateHelper.formatToPersianDigits(confidencePct)}٪",
                                     fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDark) Color(0xFF00E676) else Color(0xFF15803D),
+                                    color = confidenceTone.tint,
                                     textAlign = TextAlign.Right
                                 )
                             }
                         }
 
                         Text(
-                            text = "مدلسازی دینامیک جو بر بستر Open-Meteo و ترازسنجی چندگانه هواشناسی کوهستان",
+                            text = report.environmentalConfidenceLabel,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Normal,
                             color = scSubTextColor,
@@ -5936,29 +7646,14 @@ fun ClimbingSafetyCard(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            report.environmentalHazards.forEach { hazard ->
-                                val isPositive = hazard.startsWith("✅")
-                                val isCritical = hazard.startsWith("🚨") || hazard.startsWith("⚡")
-                                val isWarning = hazard.startsWith("⚠️") || hazard.startsWith("🧊") || hazard.startsWith("🥶") || hazard.startsWith("🌧") || hazard.startsWith("❄") || hazard.startsWith("🏔") || hazard.startsWith("🌡")
-
-                                val boxBg = when {
-                                    isPositive -> if (isDark) Color(0xFF00FF87).copy(alpha = 0.05f) else Color(0xFF15803D).copy(alpha = 0.06f)
-                                    isCritical -> if (isDark) Color(0xFFFF5252).copy(alpha = 0.08f) else Color(0xFFDC2626).copy(alpha = 0.07f)
-                                    isWarning -> if (isDark) Color(0xFFFFB74D).copy(alpha = 0.08f) else Color(0xFFD97706).copy(alpha = 0.07f)
-                                    else -> if (isDark) Color(0xFFFF5252).copy(alpha = 0.04f) else Color.White.copy(alpha = 0.5f)
-                                }
-                                val boxBorder = when {
-                                    isPositive -> if (isDark) Color(0xFF00FF87).copy(alpha = 0.2f) else Color(0xFF15803D).copy(alpha = 0.25f)
-                                    isCritical -> if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFDC2626).copy(alpha = 0.3f)
-                                    isWarning -> if (isDark) Color(0xFFFFB74D).copy(alpha = 0.25f) else Color(0xFFD97706).copy(alpha = 0.3f)
-                                    else -> if (isDark) Color(0xFFFF5252).copy(alpha = 0.12f) else Color(0xFFFF5252).copy(alpha = 0.25f)
-                                }
-                                val itemTint = when {
-                                    isPositive -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                                    isCritical -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                                    isWarning -> if (isDark) Color(0xFFFFB74D) else Color(0xFFD97706)
-                                    else -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                                }
+                            report.environmentalHazards.forEachIndexed { index, hazard ->
+                                val hazardLevel = report.environmentalHazardLevels.getOrNull(index)
+                                    ?: RiskLevel.CAUTION
+                                val isPositive = hazardLevel == RiskLevel.SAFE
+                                val hazardTone = RiskPalette.tone(hazardLevel, isDark)
+                                val boxBg = hazardTone.container
+                                val boxBorder = hazardTone.border
+                                val itemTint = hazardTone.tint
 
                                 Row(
                                     modifier = Modifier
@@ -6029,7 +7724,7 @@ fun ClimbingSafetyCard(
                                     .padding(horizontal = 6.dp, vertical = 2.5.dp)
                             ) {
                                 Text(
-                                    text = "⚖️ کالیبره ICAO/QNH",
+                                    text = "کالیبره ICAO/QNH",
                                     fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = glowColor,
@@ -6111,20 +7806,18 @@ fun ClimbingSafetyCard(
                                 .border(1.dp, scCyanAccent.copy(alpha = if (isDark) 0.15f else 0.28f), RoundedCornerShape(16.dp))
                                 .padding(14.dp)
                         ) {
-                            report.climbingRecommendations.forEach { recommendation ->
-                                val isCriticalEscape = recommendation.startsWith("🚨") || recommendation.startsWith("🛑") || recommendation.startsWith("⚡") || recommendation.contains("اقدام فرار")
-                                val isCautionAction = recommendation.startsWith("⚠️") || recommendation.startsWith("🧊") || recommendation.startsWith("🥶") || recommendation.startsWith("🌧") || recommendation.startsWith("❄") || recommendation.contains("احتیاط تاکتیکی")
+                            report.climbingRecommendations.forEachIndexed { index, recommendation ->
+                                val recLevel = report.climbingRecommendationLevels.getOrNull(index)
+                                    ?: RiskLevel.SAFE
+                                val isCriticalEscape = recLevel == RiskLevel.DANGER
+                                val isCautionAction = recLevel == RiskLevel.CAUTION
 
-                                val itemIcon = when {
-                                    isCriticalEscape -> Icons.Default.Warning
-                                    isCautionAction -> Icons.Default.Warning
-                                    else -> Icons.Default.CheckCircle
+                                val itemIcon = if (recLevel == RiskLevel.SAFE) {
+                                    Icons.Default.CheckCircle
+                                } else {
+                                    Icons.Default.Warning
                                 }
-                                val itemTint = when {
-                                    isCriticalEscape -> if (isDark) Color(0xFFFF5252) else Color(0xFFC53030)
-                                    isCautionAction -> if (isDark) Color(0xFFFFB300) else Color(0xFFD97706)
-                                    else -> scCyanAccent
-                                }
+                                val itemTint = RiskPalette.tint(recLevel, isDark)
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -6159,7 +7852,7 @@ fun ClimbingSafetyCard(
                     HorizontalDivider(color = scDividerColor, thickness = 1.dp)
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    val goldColor = if (isDark) Color(0xFFFFD700) else Color(0xFF9A6A00)
+                    val goldColor = scPremiumGold
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -6182,21 +7875,21 @@ fun ClimbingSafetyCard(
                                 modifier = Modifier.size(22.dp)
                             )
                             Text(
-                                text = "⚡ از ۶ ساعت تا ۲۴ ساعت — کوهستانِ کامل در برابر چشمان شما",
+                                text = "از ۶ ساعت تا ۲۴ ساعت — کوهستانِ کامل در برابر چشمان شما",
                                 fontWeight = FontWeight.Black,
                                 fontSize = 12.5.sp,
                                 color = getTextColor(),
                                 textAlign = TextAlign.Center
                             )
                             Text(
-                                text = "با اشتراک پرو، رادار ۲۴ ساعته ریسک صعود کاملاً روشن می‌شود: پایش زنده ۱۵ دقیقه‌ای، ۶ شاخص تخصصی (⚡ رعدوبرق، 💨 باد و تندباد، ❄️ وایت‌اوت، 🥶 سرمازدگی، 🏔️ بهمن و ☀️ فرابنفش)، استراتژی طوفان و پروتکل فرار، و توصیه‌های دقیق بقا برای هر ساعت صعود شما.",
+                                text = "با اشتراک پرو، رادار ۲۴ ساعته ریسک صعود کاملاً روشن می‌شود: پایش زنده ۱۵ دقیقه‌ای، ۶ شاخص تخصصی (رعدوبرق، باد و تندباد، وایت‌اوت، سرمازدگی، بهمن و فرابنفش)، استراتژی طوفان و پروتکل فرار، و توصیه‌های دقیق بقا برای هر ساعت صعود شما.",
                                 fontSize = 10.5.sp,
                                 color = getTextColor(0.7f),
                                 textAlign = TextAlign.Center,
                                 lineHeight = 16.sp
                             )
                             Text(
-                                text = "🚀 ارتقا به پرو — کل روز را ببینید، نه فقط ۶ ساعت",
+                                text = "ارتقا به پرو — کل روز را ببینید، نه فقط ۶ ساعت",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Black,
                                 color = goldColor,
@@ -6243,46 +7936,453 @@ fun ClimbingSafetyCard(
 }
 }
 
+data class AtmosphereRiskLevels(
+    val wind: RiskLevel?,
+    val oxygen: RiskLevel?,
+    val chill: RiskLevel?,
+    val freezing: RiskLevel?,
+    val uv: RiskLevel?,
+    val humidity: RiskLevel?,
+    val gust: RiskLevel?,
+    val visibility: RiskLevel?,
+    val spread: RiskLevel?,
+    val cape: RiskLevel?,
+    val snowfall: RiskLevel?
+)
+
+/**
+ * Evaluates every [CurrentWeatherSection] gauge through the central [RiskPolicy]
+ * so its tag and color can never drift from shared thresholds.
+ * Any metric whose observation is missing stays `null` (neutral/unknown) rather
+ * than being fabricated into a safe reading.
+ */
+internal fun resolveAtmosphereHumidityRisk(
+    humidityPct: Double?,
+    visibilityMeters: Double?,
+    cloudCoverPct: Double?
+): RiskLevel? {
+    val validHumidity = humidityPct?.takeIf { it.isFinite() && it >= 0.0 && it <= 100.0 }
+    if (validHumidity != null) {
+        return RiskPolicy.humidity(
+            relativeHumidityPct = validHumidity,
+            visibilityMeters = visibilityMeters,
+            cloudCoverPct = cloudCoverPct
+        )
+    }
+    // Missing/corrupt humidity stays neutral unless visibility alone proves a whiteout.
+    return RiskPolicy.humidity(
+        relativeHumidityPct = null,
+        visibilityMeters = visibilityMeters,
+        cloudCoverPct = cloudCoverPct
+    ).takeIf { it == RiskLevel.DANGER }
+}
+
+internal fun evaluateAtmosphereRisks(
+    windSpeedKmh: Double?,
+    windGustKmh: Double?,
+    windChillC: Double?,
+    oxygenPct: Int?,
+    freezingLevelM: Int?,
+    altitudeM: Int,
+    uvIndex: Double?,
+    isNight: Boolean?,
+    humidityPct: Double?,
+    visibilityMeters: Double?,
+    cloudCoverPct: Double?,
+    spreadC: Double?,
+    airTempC: Double?,
+    capeJKg: Double?,
+    snowfallCm: Double?
+): AtmosphereRiskLevels = AtmosphereRiskLevels(
+    wind = RiskPolicy.windSpeedOrNull(windSpeedKmh, altitudeM),
+    oxygen = RiskPolicy.oxygenOrNull(oxygenPct?.toDouble()),
+    chill = RiskPolicy.coldApparentOrNull(windChillC),
+    freezing = RiskPolicy.freezingLevel(freezingLevelM?.toDouble(), altitudeM),
+    uv = RiskPolicy.uvOrNull(uvIndex, isNight = isNight == true),
+    humidity = resolveAtmosphereHumidityRisk(humidityPct, visibilityMeters, cloudCoverPct),
+    gust = RiskPolicy.windGustOrNull(windGustKmh, altitudeM),
+    visibility = RiskPolicy.visibility(visibilityMeters, cloudCoverPct),
+    spread = RiskPolicy.dewPointSpreadOrNull(spreadC, airTempC),
+    cape = RiskPolicy.capeOrNull(capeJKg),
+    snowfall = RiskPolicy.snowfallOrNull(snowfallCm, RiskPolicy.Period.HOURLY)
+)
+
+/**
+ * Worst-condition risk for one point of the 12-hour pressure/storm chart.
+ * Pressure drop is a 3-hour trend; wind is evaluated at the climb altitude.
+ * Unknown inputs are ignored; returns `null` only when every input is unknown.
+ */
+internal fun evaluateStormPointRisk(
+    stormProbabilityPct: Int?,
+    pressureDrop3hHpa: Double?,
+    gustsKmh: Double?,
+    capeJKg: Double?,
+    weatherCode: Int?,
+    altitudeM: Int
+): RiskLevel? = RiskAggregation.worstOf(
+    MountaineeringHelper.sanitizeProbabilityPercentOrNull(stormProbabilityPct)
+        ?.let { RiskPolicy.hazardIndex(it) },
+    pressureDrop3hHpa?.takeIf { it.isFinite() && it >= -100.0 && it <= 100.0 }
+        ?.let { RiskPolicy.pressureTrend3h(it) },
+    RiskPolicy.windGustOrNull(gustsKmh, altitudeM),
+    RiskPolicy.capeOrNull(capeJKg),
+    RiskPolicy.thunderOrNull(weatherCode)
+)
+
 data class AtmosphereStats(
-    val windSpeed80m: Double,
-    val windDirection80m: Double,
-    val humidity: Double,
-    val surfacePressure: Double,
-    val windChill: Double,
-    val freezingLevel: Int,
-    val uvIndex: Double,
+    val windSpeed80m: Double?,
+    val windDirection80m: Double?,
+    val humidity: Double?,
+    val surfacePressure: Double?,
+    val freezingLevel: Int?,
+    val uvIndex: Double?,
     val windCategory: String,
-    val oxygenRatio: Int,
+    val oxygenRatio: Int?,
     val hypoxiaWarning: String,
-    val chillStatus: String,
-    val pathIsFrozen: Boolean,
-    val frozenWarning: String,
     val uvStatus: String,
     val uvHint: String,
-    val uvColorHex: String,
-    val cloudCeilingInFog: Boolean,
     val humidityWarning: String,
-    val visibility: Double,
-    val visibilityWarning: String,
-    val windGusts: Double,
-    val windGustsWarning: String,
-    val cloudCover: Double,
+    val visibility: Double?,
+    val cloudCover: Double?,
     val cloudCoverWarning: String,
-    val isDayText: String,
-    val isDayColorHex: String,
-    val dewPoint: Double,
+    val isDay: Boolean?,
+    val dewPoint: Double?,
     val dewPointWarning: String,
-    val dewPointColorHex: String,
-    val cape: Double,
-    val capeWarning: String,
-    val capeColorHex: String,
-    val snowfall: Double,
+    val cape: Double?,
+    val snowfall: Double?,
     val snowfallWarning: String,
-    val snowfallColorHex: String,
-    val spread: Double,
+    val spread: Double?,
     val spreadWarning: String,
-    val spreadColorHex: String
+    val risks: AtmosphereRiskLevels
 )
+
+internal fun buildAtmosphereStats(
+    current: CurrentWeather,
+    hourly: HourlyData?,
+    daily: com.example.data.remote.DailyData?,
+    altitude: Int,
+    mountain: MountainEntity,
+    units: com.example.data.remote.WeatherUnits? = null,
+    apiUtcOffsetSeconds: Int? = null
+): AtmosphereStats {
+    val tempUnit = units?.temperature2m ?: "°C"
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val wind80Unit = units?.windSpeed80m ?: windUnit
+    val gustUnit = units?.windGusts10m ?: windUnit
+    val precipUnit = units?.precipitation ?: "mm"
+    val snowUnit = units?.snowfall ?: "cm"
+    val snowDepthUnit = units?.snowDepth ?: "m"
+
+    val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
+        apiUtcOffsetSeconds = apiUtcOffsetSeconds,
+        name = mountain.name,
+        latitude = mountain.latitude,
+        longitude = mountain.longitude
+    )
+    val hourlyIndex = MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
+
+    val tempC = MountaineeringHelper.normalizeTemperatureOrNull(current.temperature2m, tempUnit)
+    val wind10Kmh = MountaineeringHelper.normalizeWindSpeedOrNull(current.windSpeed10m, windUnit)
+    val wind80Kmh = when {
+        current.windSpeed80m != null ->
+            MountaineeringHelper.normalizeWindSpeedOrNull(current.windSpeed80m, wind80Unit)
+        wind10Kmh != null ->
+            MountaineeringHelper.adjustWindWithAltitude(wind10Kmh, 10.0, 80.0)
+                .takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+        else -> null
+    }
+    val windDirection80m = if (current.windDirection80m != null) {
+        // A present-but-corrupt explicit direction stays unknown; only an
+        // absent 80m direction may fall back to the 10m observation.
+        current.windDirection80m.takeIf { it.isFinite() }
+    } else {
+        current.windDirection10m?.takeIf { it.isFinite() }
+    }
+
+    val humidity = MountaineeringHelper.sanitizeHumidityOrNull(current.relativeHumidity2m)
+    val rawIsDay = if (current.isDay != null) {
+        current.isDay.takeIf { it == 0 || it == 1 }
+    } else {
+        hourly?.isDay?.getOrNull(hourlyIndex)
+    }
+    val isDay: Boolean? = when (rawIsDay) {
+        1 -> true
+        0 -> false
+        else -> null
+    }
+    val isNight = isDay?.let { !it }
+    val windChill = if (tempC != null && wind10Kmh != null) {
+        MountaineeringHelper.calculateWindChill(
+            temp = tempC,
+            windSpeed = wind10Kmh,
+            isNight = isNight == true
+        )
+    } else null
+
+    // Leave pressure/oxygen unknown when neither the current observation nor the
+    // active hourly slot carries pressure; never fabricate an ISA default.
+    val hourlyTempRaw = hourly?.temperature2m?.getOrNull(hourlyIndex)
+    val hourlyTempC = MountaineeringHelper.normalizeTemperatureOrNull(hourlyTempRaw, tempUnit)
+    val mountainTempC = if (hourlyTempRaw != null) {
+        hourlyTempC
+    } else {
+        tempC?.minus((mountain.altitude - altitude) * 0.0065)
+    }
+    fun validPressure(value: Double?): Double? = MountaineeringHelper.validPressureHpa(value)
+    val validCurrentPressure = validPressure(current.surfacePressure)
+    val validCurrentQnh = validPressure(current.pressureMsl)
+    val hourlySurfacePressure = validPressure(hourly?.surfacePressure?.getOrNull(hourlyIndex))
+    val hourlyQnh = validPressure(hourly?.pressureMsl?.getOrNull(hourlyIndex))
+    val fallbackPressure = when {
+        validCurrentPressure != null -> validCurrentPressure
+        validCurrentQnh != null -> MountaineeringHelper.calculateBarometricPressure(
+            basePressure = null,
+            baseTemp = tempC ?: 0.0, // QNH branch is ISA-only and does not use baseTemp.
+            baseAltitude = altitude.toDouble(),
+            targetAltitude = altitude.toDouble(),
+            targetTemp = tempC,
+            qnh = validCurrentQnh
+        )
+        hourlySurfacePressure != null && mountainTempC != null ->
+            MountaineeringHelper.calculateBarometricPressure(
+                basePressure = hourlySurfacePressure,
+                baseTemp = mountainTempC,
+                baseAltitude = mountain.altitude.toDouble(),
+                targetAltitude = altitude.toDouble(),
+                targetTemp = tempC,
+                qnh = hourlyQnh ?: 1013.25
+            )
+        hourlyQnh != null -> MountaineeringHelper.calculateBarometricPressure(
+            basePressure = null,
+            baseTemp = mountainTempC ?: 0.0, // QNH branch is ISA-only and does not use baseTemp.
+            baseAltitude = mountain.altitude.toDouble(),
+            targetAltitude = altitude.toDouble(),
+            targetTemp = tempC,
+            qnh = hourlyQnh
+        )
+        else -> null
+    }
+    val surfacePressure = fallbackPressure
+    val oxRatio = surfacePressure?.let { ((it / 1013.25) * 100.0).toInt() }
+    val oxygenLevel = oxRatio?.let { RiskPolicy.oxygen(it.toDouble()) }
+    val hypoxiaWarn = when (oxygenLevel) {
+        RiskLevel.DANGER -> "خطر HAPE/HACE"
+        RiskLevel.CAUTION -> "ریسک هیپوکسی"
+        RiskLevel.SAFE -> "اکسیژن اتمسفر پایدار"
+        null -> "نامشخص"
+    }
+
+    val freezingLevel = if (current.freezingLevelHeight != null) {
+        MountaineeringHelper.validFreezingLevelMeters(current.freezingLevelHeight)?.toInt()
+    } else {
+        MountaineeringHelper.validFreezingLevelMeters(hourly?.freezingLevelHeight?.getOrNull(hourlyIndex))
+            ?.toInt()
+    }
+
+    val rawSnowfall = if (current.snowfall != null) {
+        current.snowfall.takeIf { it.isFinite() }
+    } else {
+        hourly?.snowfall?.getOrNull(hourlyIndex)?.takeIf { it.isFinite() }
+    }
+    val snowfall = rawSnowfall?.let {
+        MountaineeringHelper.normalizeSnowfallCmOrNull(it, snowUnit)
+    }
+    val rawPrecip = if (current.precipitation != null) {
+        current.precipitation.takeIf { it.isFinite() }
+    } else {
+        hourly?.precipitation?.getOrNull(hourlyIndex)?.takeIf { it.isFinite() }
+    }
+    val precipMm = rawPrecip?.let {
+        MountaineeringHelper.normalizePrecipitationOrNull(it, precipUnit)
+    }
+    val rawSnowDepth = if (current.snowDepth != null) {
+        current.snowDepth.takeIf { it.isFinite() }
+    } else {
+        hourly?.snowDepth?.getOrNull(hourlyIndex)?.takeIf { it.isFinite() }
+    }
+    val snowDepthCm = rawSnowDepth?.let {
+        MountaineeringHelper.normalizeSnowDepthCmOrNull(it, snowDepthUnit)
+    }
+    val wetBulbAtLevel = if (tempC != null && humidity != null) {
+        MountaineeringHelper.wetBulbTemp(tempC, humidity)
+    } else null
+    val isSnowCoverPresent = (snowfall ?: 0.0) > 0.0 ||
+        (snowDepthCm ?: 0.0) > 0.0 ||
+        ((precipMm ?: 0.0) > 0.0 && wetBulbAtLevel != null && wetBulbAtLevel <= 0.5)
+
+    // Unknown UV stays nullable instead of fabricating 0.0 / SAFE when neither
+    // daily UV nor hourly radiation (nor a known night) is available.
+    val uvIndex = MountaineeringHelper.calculateResolvedUvIndexOrNull(
+        current = current,
+        hourly = hourly,
+        daily = daily,
+        altitude = altitude,
+        mountainAltitude = mountain.altitude,
+        snowCover = isSnowCoverPresent,
+        snowfallRate = snowfall,
+        hourlyIndex = hourlyIndex,
+        offsetHours = offsetHours
+    )
+    val uvLevel = RiskPolicy.uvOrNull(uvIndex, isNight = isNight == true)
+    val uvStat = when {
+        uvIndex == null -> "نامشخص"
+        uvLevel == RiskLevel.DANGER -> "بسیار زیاد (خطر پوست)"
+        uvLevel == RiskLevel.CAUTION -> "متوسط تا زیاد (عینک)"
+        isNight == true -> "بدون پرتو (شب)"
+        uvIndex <= 0.0 -> "بدون تابش مؤثر"
+        else -> "کم و ایمن"
+    }
+    val uvHint = when {
+        uvIndex == null -> "داده تابش فرابنفش در دسترس نیست"
+        isNight == true -> "بدون تابش خورشیدی در شب"
+        uvIndex <= 0.0 -> "بدون تابش خورشیدی مؤثر"
+        isSnowCoverPresent -> "تشدید با بازتاب برف و ارتفاع"
+        else -> "تعدیل‌شده برای ارتفاع تراز"
+    }
+
+    val visibility = if (current.visibility != null) {
+        MountaineeringHelper.resolveVisibilityMeters(current.visibility)
+    } else {
+        MountaineeringHelper.resolveVisibilityMeters(
+            primary = null,
+            fallback = hourly?.visibility?.getOrNull(hourlyIndex)
+        )
+    }
+    val cloudCover = if (current.cloudCover != null) {
+        MountaineeringHelper.sanitizeCloudCover(current.cloudCover)
+    } else {
+        MountaineeringHelper.sanitizeCloudCover(hourly?.cloudCover?.getOrNull(hourlyIndex)?.toDouble())
+    }
+    val visibilityLevel = RiskPolicy.visibility(visibility, cloudCover)
+    // Humidity risk stays unknown when the humidity observation itself is
+    // missing, except when visibility already proves a whiteout danger.
+    val humidityLevel = resolveAtmosphereHumidityRisk(humidity, visibility, cloudCover)
+    val humWarn = when (humidityLevel) {
+        RiskLevel.DANGER -> "کور شدن دید (وایت‌اوت)"
+        RiskLevel.CAUTION -> "رطوبت بالا و اشباع ابر"
+        RiskLevel.SAFE -> "جو نیمه‌اشباع و سبک"
+        null -> "نامشخص"
+    }
+
+    val cape = if (current.cape != null) {
+        MountaineeringHelper.sanitizeCapeOrNull(current.cape)
+    } else {
+        MountaineeringHelper.sanitizeCapeOrNull(hourly?.cape?.getOrNull(hourlyIndex))
+    }
+
+    val windGusts = when {
+        current.windGusts10m != null ->
+            MountaineeringHelper.normalizeWindSpeedOrNull(current.windGusts10m, gustUnit)
+        wind10Kmh != null && wind10Kmh > 0.0 ->
+            (wind10Kmh * MountaineeringHelper.calculateDynamicGustFactor(cape))
+                .takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+        else -> null
+    }
+
+    val cloudWarn = when {
+        visibility == null && cloudCover == null -> "نامشخص"
+        visibilityLevel == RiskLevel.DANGER -> "دید بحرانی (وایت‌اوت)"
+        cloudCover == null -> "پوشش ابر نامشخص"
+        cloudCover > 85.0 -> "آسمان تمام ابری"
+        cloudCover > 65.0 -> if (visibilityLevel == RiskLevel.CAUTION && visibility != null && visibility <= 4000.0) {
+            "ابر متراکم و دید محدود"
+        } else {
+            "ابرگرفتگی متراکم"
+        }
+        cloudCover > 40.0 -> if (visibilityLevel == RiskLevel.CAUTION && visibility != null && visibility <= 4000.0) {
+            "نیمه ابری و دید محدود"
+        } else {
+            "نیمه ابری تا ابری"
+        }
+        visibilityLevel == RiskLevel.CAUTION -> "دید محدود (مه سبک)"
+        else -> "آسمان کاملاً صاف"
+    }
+
+    val explicitDewPointC = current.dewPoint2m
+        ?.let { MountaineeringHelper.normalizeTemperatureOrNull(it, tempUnit) }
+    val dewPoint = if (current.dewPoint2m != null) {
+        // A present-but-corrupt dew point stays unknown instead of being
+        // replaced by a derived value.
+        explicitDewPointC
+    } else if (tempC != null && humidity != null) {
+        MountaineeringHelper.calculateDewPoint(tempC, humidity)
+    } else null
+    val spread = if (tempC != null && dewPoint != null) tempC - dewPoint else null
+    val spreadLevel = RiskPolicy.dewPointSpreadOrNull(spread, tempC)
+    val dewPointWarn = when (spreadLevel) {
+        RiskLevel.DANGER -> if (spread != null && spread < 1.0) "خطر مه اشباع شدید" else "خطر حاد شبنم یخ‌بند"
+        RiskLevel.CAUTION -> "نزدیک اشباع (احتمال مه)"
+        RiskLevel.SAFE -> "جو مطلوب و بدون تراکم"
+        null -> "نامشخص"
+    }
+
+    val snowfallLevel = RiskPolicy.snowfallOrNull(snowfall, RiskPolicy.Period.HOURLY)
+    val snowfallWarn = when (snowfallLevel) {
+        RiskLevel.DANGER -> "بحران بهمن و کولاک"
+        RiskLevel.CAUTION -> "انباشت سنگین برف تازه"
+        RiskLevel.SAFE -> if (snowfall != null && snowfall > 0.0) "بارش خفیف بدون خطر تجمعی" else "بدون بارش برف تازه"
+        null -> "نامشخص"
+    }
+
+    val spreadWarn = when (spreadLevel) {
+        RiskLevel.DANGER -> if (spread != null && spread < 1.0) "مه و اشباع کامل سطحی" else "خطر شبنم یخ‌بند"
+        RiskLevel.CAUTION -> "مه‌گیر / تراکم سریع"
+        RiskLevel.SAFE -> if (spread != null && spread < 10.0) "رطوبت معتدل و پایدار" else "هوای خشک و دید باز"
+        null -> "نامشخص"
+    }
+
+    val windCategory = when (RiskPolicy.windSpeedOrNull(wind80Kmh, altitude)) {
+        RiskLevel.DANGER -> "تندباد بحرانی"
+        RiskLevel.CAUTION -> "تندباد شدید"
+        RiskLevel.SAFE -> "باد معتدل و ایمن"
+        null -> "نامشخص"
+    }
+
+    val atmosphereRisks = evaluateAtmosphereRisks(
+        windSpeedKmh = wind80Kmh,
+        windGustKmh = windGusts,
+        windChillC = windChill,
+        oxygenPct = oxRatio,
+        freezingLevelM = freezingLevel,
+        altitudeM = altitude,
+        uvIndex = uvIndex,
+        isNight = isNight,
+        humidityPct = humidity,
+        visibilityMeters = visibility,
+        cloudCoverPct = cloudCover,
+        spreadC = spread,
+        airTempC = tempC,
+        capeJKg = cape,
+        snowfallCm = snowfall
+    )
+
+    return AtmosphereStats(
+        windSpeed80m = wind80Kmh,
+        windDirection80m = windDirection80m,
+        humidity = humidity,
+        surfacePressure = surfacePressure,
+        freezingLevel = freezingLevel,
+        windCategory = windCategory,
+        oxygenRatio = oxRatio,
+        hypoxiaWarning = hypoxiaWarn,
+        uvStatus = uvStat,
+        uvHint = uvHint,
+        uvIndex = uvIndex,
+        humidityWarning = humWarn,
+        visibility = visibility,
+        cloudCover = cloudCover,
+        cloudCoverWarning = cloudWarn,
+        isDay = isDay,
+        dewPoint = dewPoint,
+        dewPointWarning = dewPointWarn,
+        cape = cape,
+        snowfall = snowfall,
+        snowfallWarning = snowfallWarn,
+        spread = spread,
+        spreadWarning = spreadWarn,
+        risks = atmosphereRisks
+    )
+}
 
 @Composable
 fun CurrentWeatherSection(
@@ -6291,241 +8391,121 @@ fun CurrentWeatherSection(
     daily: com.example.data.remote.DailyData? = null,
     altitude: Int,
     mountain: MountainEntity,
+    units: com.example.data.remote.WeatherUnits? = null,
     apiUtcOffsetSeconds: Int? = null
 ) {
-    val stats = remember(current, hourly, daily, altitude, mountain, apiUtcOffsetSeconds) {
-        val windSpeed80mVal = current.windSpeed80m ?: current.windSpeed10m
-        val windDirection80mVal = current.windDirection80m ?: current.windDirection10m
-        val humidityVal = current.relativeHumidity2m ?: 60.0
-        // فشار سطحی: اگر API مقدار نداد، با ISA (QNH استاندارد) برای تراز صعود تخمین
-        // زده میشود — نه عدد جعلی ثابت؛ سنجشگر اکسیژن هرگز بهینهی کاذب نشان نمیدهد.
-        val surfacePressureVal = current.surfacePressure
-            ?: MountaineeringHelper.calculateBarometricPressure(
-                basePressure = null,
-                baseTemp = current.temperature2m,
-                baseAltitude = mountain.altitude.toDouble(),
-                targetAltitude = altitude.toDouble(),
-                qnh = 1013.25
-            )
-        
-        val isNightCurrent = current.isDay == 0
-        val windChillVal = MountaineeringHelper.calculateWindChill(current.temperature2m, windSpeed80mVal, isNight = isNightCurrent)
-        val freezingLevelVal = current.freezingLevelHeight?.toInt() ?: MountaineeringHelper.estimateFreezingLevel(current.temperature2m, altitude)
-        
-        val isSnowCoverPresent = (current.snowfall ?: 0.0) > 0.0 || 
-            (current.snowDepth ?: 0.0) > 0.0 || 
-            ((current.precipitation ?: 0.0) > 0.0 && current.temperature2m <= 0.5)
-        // همراستا با زنجیرهی آفست استاندارد اپ (resolvePeakOffset) — جدول فقط fallback
-        val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
-            apiUtcOffsetSeconds = apiUtcOffsetSeconds,
-            name = mountain.name,
-            latitude = mountain.latitude,
-            longitude = mountain.longitude
-        )
-        val uvIndexVal = MountaineeringHelper.calculateResolvedUvIndex(
+    val stats = remember(current, hourly, daily, altitude, mountain, units, apiUtcOffsetSeconds) {
+        buildAtmosphereStats(
             current = current,
             hourly = hourly,
             daily = daily,
             altitude = altitude,
-            mountainAltitude = mountain.altitude,
-            snowCover = isSnowCoverPresent,
-            snowfallRate = current.snowfall,
-            offsetHours = offsetHours
-        )
-        
-        val windCat = when {
-            windSpeed80mVal > 65.0 -> "تندباد بحرانی و خطر سقوط"
-            windSpeed80mVal > 45.0 -> "خطر تخلیه تعادل فیزیکی"
-            windSpeed80mVal > 25.0 -> "تندباد شدید خط‌الراس"
-            else -> "جریان باد معتدل و ایمن"
-        }
-        
-        val oxRatio = ((surfacePressureVal / 1013.25) * 100).toInt()
-        val hypoxiaWarn = when {
-            oxRatio < 60 -> "خطر HAPE/HACE (بحرانی)"
-            oxRatio < 68 -> "ریسک هیپوکسی حاد"
-            oxRatio < 76 -> "کاهش چشمگیر بار اکسیژن"
-            else -> "اکسیژن اتمسفر پایدار"
-        }
-        
-        val chillStat = when {
-            windChillVal < -27.0 -> "خطر انجماد سریع بافت‌ها"
-            windChillVal < -15.0 -> "سرمازدگی مفرط (Frostbite)"
-            windChillVal < -5.0 -> "سوزباد شدید فرساینده"
-            windChillVal < 0.0 -> "احساس سرمای نفوذکننده"
-            else -> "تطابق حرارتی ایمن"
-        }
-        
-        val frozen = freezingLevelVal < altitude
-        val frozenWarn = if (frozen) "معابر صعود یخ‌زده (کرامپون)" else "تراز انجماد بالاتر از صعود"
-        
-        val uvStat = when {
-            isNightCurrent || uvIndexVal <= 0.0 -> "بدون پرتو (شب)"
-            uvIndexVal >= 11.0 -> "فرابحرانی (خطر پوست و چشم)"
-            uvIndexVal >= 8.0 -> "بسیار زیاد (برف‌کوری شدید)"
-            uvIndexVal >= 6.0 -> "زیاد (عینک Cat 3/4 و کلاه)"
-            uvIndexVal >= 3.0 -> "متوسط (عینک آفتابی کوه)"
-            else -> "کم و ایمن (Low)"
-        }
-        val uvHintText = when {
-            isNightCurrent || uvIndexVal <= 0.0 -> "بدون تابش خورشیدی در شب"
-            isSnowCoverPresent -> "تشدید با بازتاب برف و ارتفاع"
-            else -> "تعدیل‌شده برای ارتفاع تراز"
-        }
-        val uvColHex = when {
-            isNightCurrent || uvIndexVal <= 0.0 -> "#00FF87"
-            uvIndexVal >= 11.0 -> "#FF5252"
-            uvIndexVal >= 8.0 -> "#FF7043"
-            uvIndexVal >= 6.0 -> "#FFD54F"
-            uvIndexVal >= 3.0 -> "#81D4FA"
-            else -> "#00FF87"
-        }
-        
-        val visibilityVal = current.visibility ?: -1.0
-        val cloudCoverVal = current.cloudCover ?: -1.0
-        val fog = (visibilityVal in 0.0..1000.0) || (humidityVal > 95.0 && cloudCoverVal > 80.0)
-        val humWarn = when {
-            fog -> "کور شدن دید (وایت‌اوت)"
-            humidityVal > 85.0 -> "رطوبت بالا و اشباع ابر"
-            else -> "جو نیمه‌اشباع و سبک"
-        }
-        
-        val visWarn = when {
-            visibilityVal < 0.0 -> "داده در دسترس نیست"
-            visibilityVal < 1000.0 -> "دید بحرانی (خطر گم‌شدگی)"
-            visibilityVal < 4000.0 -> "دید متوسط (مه سبک)"
-            else -> "دید باز و ایده‌آل"
-        }
-
-        val windGustsVal = current.windGusts10m ?: (current.windSpeed10m * MountaineeringHelper.calculateDynamicGustFactor(current.cape))
-        val gustWarn = when {
-            windGustsVal > 65.0 -> "تندباد سهمگین لحظه‌ای"
-            windGustsVal > 50.0 -> "تندباد شدید ناگهانی"
-            windGustsVal > 30.0 -> "ریسک باد لحظه‌ای"
-            else -> "باد لحظه‌ای ایمن"
-        }
-
-        val cloudWarn = when {
-            visibilityVal in 0.0..1000.0 -> "دید بحرانی (وایت‌اوت)"
-            cloudCoverVal < 0.0 -> "داده در دسترس نیست"
-            cloudCoverVal > 85.0 -> "آسمان تمام ابری"
-            cloudCoverVal > 40.0 -> "نیمه ابری تا ابری"
-            else -> "آسمان کاملاً صاف"
-        }
-
-        val isDayVal = current.isDay ?: 1
-        val isDayTxt = if (isDayVal == 1) "روز ☀️" else "شب 🌙"
-        val isDayCol = if (isDayVal == 1) "#FFD54F" else "#90A4AE"
-
-        // Dew Point calculations adjusted dynamically based on active status temperature
-        val dewPointVal = current.dewPoint2m ?: MountaineeringHelper.calculateDewPoint(current.temperature2m, humidityVal)
-        val tempDiff = current.temperature2m - dewPointVal
-        val dewPointWarn = when {
-            tempDiff < 2.0 && current.temperature2m <= 0.0 -> "خطر حاد شبنم یخ‌بند"
-            tempDiff < 2.0 -> "خطر مه اشباع شدید"
-            else -> "جو مطلوب بدون کندانسه"
-        }
-        val dewPointCol = when {
-            tempDiff < 2.0 && current.temperature2m <= 0.0 -> "#FF5252"
-            tempDiff < 2.0 -> "#FFD54F"
-            else -> "#00FFE0"
-        }
-
-        // CAPE Convective Air Instability & Lightning potential calculations
-        val hourlyIndex = MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
-        val capeVal = current.cape ?: hourly?.cape?.getOrNull(hourlyIndex) ?: 0.0
-        val capeWarn = when {
-            capeVal > 1000.0 -> "خطر حاد صاعقه خط‌الراس"
-            capeVal > 400.0 -> "ناپایداری شدید الکتریکی"
-            capeVal > 100.0 -> "پتانسیل رعدوبرق موضعی"
-            else -> "جو کاملاً ایمن و پایدار"
-        }
-        val capeCol = when {
-            capeVal > 1000.0 -> "#FF5252"
-            capeVal > 400.0 -> "#FF7043"
-            capeVal > 100.0 -> "#FFD54F"
-            else -> "#00FF87"
-        }
-
-        // Snowfall stats and accumulation tracking
-        val snowfallVal = current.snowfall ?: 0.0
-        val snowfallWarn = when {
-            snowfallVal > 3.0 -> "بحران بهمن و کولاک"
-            snowfallVal > 1.0 -> "انباشت سنگین برف تازه"
-            snowfallVal > 0.0 -> "بارش تجمعی خفیف"
-            else -> "بدون دگرگونی برف سطحی"
-        }
-        val snowfallCol = when {
-            snowfallVal > 3.0 -> "#FF5252"
-            snowfallVal > 1.0 -> "#FF7043"
-            snowfallVal > 0.0 -> "#FFD54F"
-            else -> "#00FF87"
-        }
-
-        // Spread representing difference between environmental temperature and dew point
-        val spreadVal = current.temperature2m - dewPointVal
-        val spreadWarn = when {
-            spreadVal < 1.0 -> "مه و اشباع کامل سطحی"
-            spreadVal < 3.0 -> "مه‌گیر و پتانسیل تراکم سریع"
-            spreadVal < 10.0 -> "رطوبت معتدل غیرترشونده"
-            else -> "هوای خشک و دید باز"
-        }
-        val spreadCol = when {
-            spreadVal < 1.0 -> "#FF5252"
-            spreadVal < 3.0 -> "#FFD54F"
-            spreadVal < 10.0 -> "#00FFE0"
-            else -> "#00FF87"
-        }
-
-        AtmosphereStats(
-            windSpeed80m = windSpeed80mVal,
-            windDirection80m = windDirection80mVal,
-            humidity = humidityVal,
-            surfacePressure = surfacePressureVal,
-            windChill = windChillVal,
-            freezingLevel = freezingLevelVal,
-            windCategory = windCat,
-            oxygenRatio = oxRatio,
-            hypoxiaWarning = hypoxiaWarn,
-            chillStatus = chillStat,
-            pathIsFrozen = frozen,
-            frozenWarning = frozenWarn,
-            uvStatus = uvStat,
-            uvHint = uvHintText,
-            uvColorHex = uvColHex,
-            uvIndex = uvIndexVal,
-            cloudCeilingInFog = fog,
-            humidityWarning = humWarn,
-            visibility = visibilityVal,
-            visibilityWarning = visWarn,
-            windGusts = windGustsVal,
-            windGustsWarning = gustWarn,
-            cloudCover = cloudCoverVal,
-            cloudCoverWarning = cloudWarn,
-            isDayText = isDayTxt,
-            isDayColorHex = isDayCol,
-            dewPoint = dewPointVal,
-            dewPointWarning = dewPointWarn,
-            dewPointColorHex = dewPointCol,
-            cape = capeVal,
-            capeWarning = capeWarn,
-            capeColorHex = capeCol,
-            snowfall = snowfallVal,
-            snowfallWarning = snowfallWarn,
-            snowfallColorHex = snowfallCol,
-            spread = spreadVal,
-            spreadWarning = spreadWarn,
-            spreadColorHex = spreadCol
+            mountain = mountain,
+            units = units,
+            apiUtcOffsetSeconds = apiUtcOffsetSeconds
         )
     }
 
     val isDark = MaterialTheme.colorScheme.background.isDark
+    val accent = getAccentColor()
+    val visibilityValueText = remember(stats.visibility) {
+        val visibilityMeters = stats.visibility
+        when {
+            visibilityMeters == null -> "نامشخص"
+            visibilityMeters >= 1000.0 -> {
+                val km = visibilityMeters / 1000.0
+                val pattern = if (km % 1.0 == 0.0) "%.0f" else "%.1f"
+                "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, pattern, km))} کیلومتر"
+            }
+            else -> "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", visibilityMeters))} متر"
+        }
+    }
+    val visibilityStatusText = when {
+        stats.visibility == null -> if (stats.risks.visibility == RiskLevel.CAUTION) "ابر متراکم" else "نامشخص"
+        stats.risks.visibility == RiskLevel.DANGER -> "بحرانی"
+        stats.visibility <= 4000.0 -> "محدود"
+        stats.risks.visibility == RiskLevel.CAUTION -> "ابر متراکم"
+        else -> "باز"
+    }
+    val freezingStatusText = when (stats.risks.freezing) {
+        RiskLevel.DANGER -> "خطر یخ"
+        RiskLevel.CAUTION -> "نزدیک انجماد"
+        RiskLevel.SAFE -> "ایمن"
+        null -> "نامشخص"
+    }
+    val capeStatusText = when (stats.risks.cape) {
+        RiskLevel.DANGER -> "خطر صاعقه"
+        RiskLevel.CAUTION -> "ناپایدار"
+        RiskLevel.SAFE -> "پایدار"
+        null -> "نامشخص"
+    }
+    val cloudValueText = if (stats.cloudCover == null) {
+        "نامشخص"
+    } else {
+        "${PersianDateHelper.formatToPersianDigits(stats.cloudCover.toInt())}٪"
+    }
+    val humidityValueText = stats.humidity?.let {
+        "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", it))}٪"
+    } ?: "نامشخص"
+    val dewPointValueText = stats.dewPoint?.let { dewPoint ->
+        val dewPointAbs = PersianDateHelper.formatToPersianDigits(
+            String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(dewPoint))
+        )
+        val dewPointSign = if (dewPoint < 0) "−" else ""
+        "\u200E$dewPointSign$dewPointAbs°C"
+    } ?: "نامشخص"
+    val spreadValueText = stats.spread?.let {
+        "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))}°C"
+    } ?: "نامشخص"
+    val snowfallValueText = stats.snowfall?.let { snowfall ->
+        when {
+            snowfall <= 0.0 -> "۰ سانتی‌متر"
+            snowfall >= 0.1 -> {
+                val snowfallPattern = if (snowfall >= 1.0 && snowfall % 1.0 == 0.0) "%.0f" else "%.1f"
+                "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, snowfallPattern, snowfall))} سانتی‌متر"
+            }
+            // Keep trace accumulations visibly non-zero instead of rounding to "۰.۰".
+            snowfall >= 0.01 -> {
+                val traceText = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.2f", snowfall))
+                "$traceText سانتی‌متر"
+            }
+            else -> {
+                val traceText = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.3f", snowfall))
+                "$traceText سانتی‌متر"
+            }
+        }
+    } ?: "نامشخص"
+    val uvFormatted = stats.uvIndex?.let { uvIndex ->
+        if (uvIndex <= 0.0) {
+            "۰.۰ UVI"
+        } else {
+            "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", uvIndex))} UVI"
+        }
+    } ?: "نامشخص"
+    val windValueText = stats.windSpeed80m?.let {
+        "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", it))} ک.م/س"
+    } ?: "نامشخص"
+    val windDirectionText = MountaineeringHelper.getWindDirectionPersian(stats.windDirection80m)
+    val windSpeedHintText = "سرعت باد: $windValueText"
+    val pressureValueText = stats.surfacePressure?.let {
+        "${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", it))} hPa"
+    } ?: "نامشخص"
+    val oxygenHintText = stats.oxygenRatio?.let {
+        "اکسیژن معادل: ${PersianDateHelper.formatToPersianDigits(it)}٪"
+    } ?: "اکسیژن معادل: نامشخص"
+    val freezingValueText = stats.freezingLevel?.let {
+        "${PersianDateHelper.formatToPersianDigits(it)} متر"
+    } ?: "نامشخص"
+    val capeValueText = stats.cape?.let {
+        "${PersianDateHelper.formatToPersianDigits(it.toInt())} J/kg"
+    } ?: "نامشخص"
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("current_weather_card"),
         shape = RoundedCornerShape(24.dp),
-        border = getCardBorderStroke(getAccentColor()),
+        border = getCardBorderStroke(accent),
         colors = CardDefaults.cardColors(
             containerColor = getCardBgColor(Color(0xFF10141D))
         )
@@ -6533,527 +8513,360 @@ fun CurrentWeatherSection(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(22.dp)
+                .padding(18.dp)
         ) {
-            // Live Status Header with Pulsing Dot and Day/Night badge
+            // Header: specialized atmospheric monitoring + day/night context
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(RoundedCornerShape(100))
-                            .background(getGreenAccentColor())
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "پایش آنلاین اتمسفر فوقانی قله",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = getAccentColor(),
-                        letterSpacing = 0.5.sp
-                    )
-                }
-                
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val isDayBadgeColor = remember(stats.isDayColorHex, isDark) {
-                        val rawColor = try {
-                            Color(android.graphics.Color.parseColor(stats.isDayColorHex))
-                        } catch (e: Exception) {
-                            if (stats.isDayText.contains("روز")) Color(0xFFFFD54F) else Color(0xFF90A4AE)
-                        }
-                        if (isDark) {
-                            rawColor
-                        } else {
-                            if (stats.isDayText.contains("روز")) Color(0xFFB45309) else Color(0xFF374151)
-                        }
-                    }
-                    
-                    Surface(
-                        shape = RoundedCornerShape(100),
-                        color = isDayBadgeColor.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, isDayBadgeColor.copy(alpha = 0.35f))
-                    ) {
-                        Text(
-                            text = stats.isDayText,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = isDayBadgeColor,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
-                    }
-                    
-                    val activeElevPersian = remember(altitude) { com.example.ui.util.PersianDateHelper.formatToPersianDigits(altitude) }
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (isDark) Color(0xFF1B2232) else Color(0xFFE3F2FD),
-                        border = BorderStroke(1.dp, if (isDark) Color(0xFF3F51B5).copy(alpha = 0.35f) else Color(0xFF90CAF9))
-                    ) {
-                        Text(
-                            text = "تراز صعود: $activeElevPersian متر",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isDark) Color(0xFF90CAF9) else Color(0xFF1565C0),
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Main Primary Meteorological Panel (Temperature + Code Icon/Desc with dynamic alpine themes)
-            val tempVal = current.temperature2m
-            val dynamicGlowBrush = remember(tempVal) {
-                when {
-                    tempVal < 0.0 -> Brush.linearGradient(
-                        colors = listOf(
-                            Color(0xFF00E5FF).copy(alpha = 0.12f),
-                            Color(0xFF2979FF).copy(alpha = 0.02f)
-                        )
-                    )
-                    tempVal <= 15.0 -> Brush.linearGradient(
-                        colors = listOf(
-                            Color(0xFF00E676).copy(alpha = 0.10f),
-                            Color(0xFF00B0FF).copy(alpha = 0.01f)
-                        )
-                    )
-                    else -> Brush.linearGradient(
-                        colors = listOf(
-                            Color(0xFFFF9100).copy(alpha = 0.12f),
-                            Color(0xFFFF3D00).copy(alpha = 0.02f)
-                        )
-                    )
-                }
-            }
-            val dynamicBorderColor = remember(tempVal, isDark) {
-                when {
-                    tempVal < 0.0 -> if (isDark) Color(0xFF00E5FF).copy(alpha = 0.22f) else Color(0xFF006064).copy(alpha = 0.35f)
-                    tempVal <= 15.0 -> if (isDark) Color(0xFF00FF87).copy(alpha = 0.18f) else Color(0xFF15803D).copy(alpha = 0.25f)
-                    else -> if (isDark) Color(0xFFFF9100).copy(alpha = 0.22f) else Color(0xFFB45309).copy(alpha = 0.3f)
-                }
-            }
-            val dynamicAccentColor = remember(tempVal, isDark) {
-                when {
-                    tempVal < 0.0 -> if (isDark) Color(0xFF00E5FF) else Color(0xFF006064)
-                    tempVal <= 15.0 -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                    else -> if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(dynamicGlowBrush, RoundedCornerShape(24.dp))
-                    .border(1.dp, dynamicBorderColor, RoundedCornerShape(24.dp))
-                    .padding(20.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(RoundedCornerShape(100))
-                                    .background(dynamicAccentColor)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "جو حاکم بر ارتفاع جاری (${PersianDateHelper.formatToPersianDigits(altitude)} م)",
-                                fontSize = 10.sp,
-                                color = getTextColor(0.6f),
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            val mainTempAbs = PersianDateHelper.formatToPersianDigits(if (current.temperature2m % 1.0 == 0.0) {
-                                String.format(java.util.Locale.US, "%.0f", kotlin.math.abs(current.temperature2m))
-                            } else {
-                                String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(current.temperature2m))
-                            })
-                            val mainTempSign = if (current.temperature2m < 0) "-" else ""
-                            Text(
-                                text = "\u200E$mainTempSign$mainTempAbs°",
-                                fontSize = 46.sp,
-                                fontWeight = FontWeight.Black,
-                                color = getTextColor(),
-                                letterSpacing = (-1).sp
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "سلسیوس",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = dynamicAccentColor,
-                                modifier = Modifier.padding(bottom = 6.dp)
-                            )
-                        }
-                        
-                        Spacer(modifier = Modifier.height(6.dp))
-                        
-                        // Apparent temperature / Wind chill pill
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .background(if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f), RoundedCornerShape(100))
-                                .border(1.dp, getTextColor(0.06f), RoundedCornerShape(100))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SevereCold,
-                                contentDescription = "Severe Cold",
-                                modifier = Modifier.size(12.dp),
-                                tint = dynamicAccentColor
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            val chillPillAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(stats.windChill)))
-                            val chillPillSign = if (stats.windChill < 0) "-" else ""
-                            Text(
-                                text = "سوزباد: \u200E$chillPillSign$chillPillAbs°C \u200E(${stats.chillStatus})",
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = getTextColor(0.85f),
-                                maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
                     Box(
                         modifier = Modifier
-                            .size(80.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(
-                                Brush.radialGradient(
-                                    colors = listOf(
-                                        dynamicAccentColor.copy(alpha = 0.16f),
-                                        Color(0x00000000)
-                                    )
-                                )
-                            )
-                            .border(1.5.dp, dynamicAccentColor.copy(alpha = 0.35f), RoundedCornerShape(20.dp)),
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(accent.copy(alpha = if (isDark) 0.12f else 0.10f))
+                            .border(1.dp, accent.copy(alpha = if (isDark) 0.26f else 0.22f), RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = WeatherCodeHelper.getIcon(current.weatherCode, current.isDay),
-                            contentDescription = "Weather Icon",
-                            modifier = Modifier.size(36.dp),
-                            tint = dynamicAccentColor
+                            imageVector = WeatherMetricIcons.Pressure,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-                
-                // Primary Weather Code Description
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(if (isDark) Color.White.copy(alpha = 0.03f) else Color.Black.copy(alpha = 0.03f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(RoundedCornerShape(100))
-                            .background(dynamicAccentColor)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "پدیده جوی غالب: ${WeatherCodeHelper.getDescription(current.weatherCode, current.isDay)}",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = getTextColor()
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-                
-                // Advanced climate diagnostics grid for Current Atmosphere
-                HorizontalDivider(color = getTextColor(0.06f), thickness = 1.dp)
-                
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    // Diagnostic Column 1
+                    Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "افت دما / ارتفاع",
-                            fontSize = 8.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.4f)
+                            text = "پایش تخصصی اتمسفر",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = getTextColor(0.95f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "۰.۶۵°C / ۱۰۰ متر",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.85f)
-                        )
-                    }
-
-                    // Diagnostic Column 2
-                    Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "وضعیت سطح مسیر",
-                            fontSize = 8.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.4f)
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        // رنگ همسو با خطر: مسیر یخزده = هشدار (کهربایی/قرمز)؛
-                        // مسیر بدون یخ = ایمن (سبز) — قبلاً معکوس بود
-                        Text(
-                            text = if (stats.pathIsFrozen) "یخبندان کامل" else "مرطوب / بدون یخ",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (stats.pathIsFrozen) (if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)) else (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
-                        )
-                    }
-
-                    // Diagnostic Column 3
-                    Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-                        Text(
-                            text = "اشباع هوا (مه)",
-                            fontSize = 8.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.4f)
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        // اشباع هوا (مه): همآستانه با سنجشگر «فاصله اشباع مه» (۱/۳/۱۰)
-                        Text(
-                            text = when {
-                                stats.spread < 1.0 -> "اشباع کامل (مه)"
-                                stats.spread < 3.0 -> "نیمه‌اشباع"
-                                else -> "دید شفاف"
-                            },
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (stats.spread < 1.0) Color(0xFFFF5252) else if (stats.spread < 3.0) (if (isDark) Color(0xFFFFB300) else Color(0xFFB45309)) else (if (isDark) Color(0xFF00FF87) else Color(0xFF15803D))
+                            text = "تحلیل فشار، دید، انجماد و ناپایداری • تراز ${PersianDateHelper.formatToPersianDigits(altitude)} متر",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = getTextColor(0.5f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
+                Spacer(modifier = Modifier.width(8.dp))
+                AtmosphereDayNightBadge(isDay = stats.isDay)
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // At-a-glance risk triage: visibility, freezing level, convective instability
+            Text(
+                text = "شاخص‌های کلیدی جو",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Black,
+                color = getTextColor(0.72f),
+                modifier = Modifier.padding(start = 2.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AtmosphereRiskSummaryCard(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherMetricIcons.Fog,
+                    label = "دید افقی",
+                    value = visibilityValueText,
+                    status = visibilityStatusText,
+                    level = stats.risks.visibility
+                )
+                AtmosphereRiskSummaryCard(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherMetricIcons.Frost,
+                    label = "تراز انجماد",
+                    value = freezingValueText,
+                    status = freezingStatusText,
+                    level = stats.risks.freezing
+                )
+                AtmosphereRiskSummaryCard(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherMetricIcons.Thunderstorm,
+                    label = "ناپایداری (CAPE)",
+                    value = capeValueText,
+                    status = capeStatusText,
+                    level = stats.risks.cape
+                )
             }
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 📈 نمودار ۱۲ ساعته فشار هوا و احتمال طوفان
+            // 12-hour pressure & storm trend
             PressureStormChart(
                 hourly = hourly,
                 altitude = altitude,
                 mountain = mountain,
                 current = current,
-                apiUtcOffsetSeconds = apiUtcOffsetSeconds
+                apiUtcOffsetSeconds = apiUtcOffsetSeconds,
+                units = units
             )
 
             Spacer(modifier = Modifier.height(18.dp))
 
-            Text(
-                text = "سنجشگرهای پیشرفته جوی تراز ${PersianDateHelper.formatToPersianDigits(altitude)} متر:",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Black,
-                color = getTextColor(0.9f),
-                modifier = Modifier.padding(bottom = 10.dp, start = 4.dp)
-            )
+            // Detailed diagnostic gauges (deduplicated with the hero summary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(100))
+                        .background(accent)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "سنجشگرهای تفصیلی جو",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
+                    color = getTextColor(0.9f)
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
 
-            // High-fidelity Grid Layout
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                // Row 1: High Ridge Wind & General Air Pressure
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        val windValFormatted = String.format(java.util.Locale.US, "%.0f", stats.windSpeed80m)
-                        AtmosphereGridTile(
-                            icon = Icons.Default.Air,
-                            title = "تندباد خط‌الراس",
-                            value = "${PersianDateHelper.formatToPersianDigits(windValFormatted)} ک.م/س",
-                            hint = "جهت: ${MountaineeringHelper.getWindDirectionPersian(stats.windDirection80m)}",
-                            tagText = stats.windCategory,
-                            tagColor = if (stats.windSpeed80m > 65.0) Color(0xFFFF5252) else if (stats.windSpeed80m > 45.0) Color(0xFFFF7043) else if (stats.windSpeed80m > 25.0) Color(0xFFFFD54F) else Color(0xFF00FFE0)
-                        )
-                    }
-                    Box(modifier = Modifier.weight(1f)) {
-                        val pressureFormatted = String.format(java.util.Locale.US, "%.0f", stats.surfacePressure)
-                        AtmosphereGridTile(
-                            icon = Icons.Default.Speed,
-                            title = "فشار و اکسیژن",
-                            value = "${PersianDateHelper.formatToPersianDigits(pressureFormatted)} hPa",
-                            hint = "غلظت اکسیژن: ${PersianDateHelper.formatToPersianDigits(stats.oxygenRatio)}٪",
-                            tagText = stats.hypoxiaWarning,
-                            tagColor = if (stats.oxygenRatio < 60) Color(0xFFFF5252) else if (stats.oxygenRatio < 68) Color(0xFFFF7043) else if (stats.oxygenRatio < 76) Color(0xFFFFD54F) else Color(0xFF00FFA3)
-                        )
-                    }
+                    AtmosphereGridTile(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        icon = WeatherMetricIcons.Cloud,
+                        title = "پوشش ابر",
+                        value = cloudValueText,
+                        hint = "پوشش آسمان در تراز صعود",
+                        tagText = stats.cloudCoverWarning,
+                        tagLevel = stats.risks.visibility
+                    )
+                    AtmosphereGridTile(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        icon = WeatherMetricIcons.Humidity,
+                        title = "رطوبت نسبی جو",
+                        value = humidityValueText,
+                        hint = "میزان بخار آب در تراز صعود",
+                        tagText = stats.humidityWarning,
+                        tagLevel = stats.risks.humidity
+                    )
                 }
 
-                // Row 2: Wind Chill & Freezing Elevation Height
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        val chillValAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(stats.windChill)))
-                        val chillSign = if (stats.windChill < 0) "-" else ""
-                        AtmosphereGridTile(
-                            icon = Icons.Default.SevereCold,
-                            title = "سوزباد (سرمای حسی)",
-                            value = "\u200E$chillSign$chillValAbs°C",
-                            hint = "برپایه تندباد خط‌الراس",
-                            tagText = stats.chillStatus,
-                            tagColor = if (stats.windChill < -27.0) Color(0xFFFF5252) else if (stats.windChill < -15.0) Color(0xFFFF7043) else if (stats.windChill < -5.0) Color(0xFFFFD54F) else Color(0xFF00FFE0)
-                        )
-                    }
-                    Box(modifier = Modifier.weight(1f)) {
-                        AtmosphereGridTile(
-                            icon = Icons.Default.AcUnit,
-                            title = "تراز صفر درجه",
-                            value = "${PersianDateHelper.formatToPersianDigits(stats.freezingLevel)} متر",
-                            hint = "ارتفاع فرضی مرز ذوب",
-                            tagText = stats.frozenWarning,
-                            tagColor = if (stats.pathIsFrozen) Color(0xFFFF5252) else Color(0xFF00FF87)
-                        )
-                    }
+                    AtmosphereGridTile(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        icon = WeatherMetricIcons.Temperature,
+                        title = "نقطه شبنم تراز",
+                        value = dewPointValueText,
+                        hint = "دمای اشباع و شروع تراکم",
+                        tagText = stats.dewPointWarning,
+                        tagLevel = stats.risks.spread
+                    )
+                    AtmosphereGridTile(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        icon = WeatherMetricIcons.Fog,
+                        title = "فاصله اشباع مه",
+                        value = spreadValueText,
+                        hint = "اختلاف دما با نقطه شبنم",
+                        tagText = stats.spreadWarning,
+                        tagLevel = stats.risks.spread
+                    )
                 }
 
-                // Row 3: UV Index & Humidity
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        val uvFormatted = if (stats.uvIndex <= 0.0) "۰.۰ UVI" else String.format(java.util.Locale.US, "%.1f UVI", stats.uvIndex)
-                        AtmosphereGridTile(
-                            icon = Icons.Default.WbSunny,
-                            title = "شاخص فرابنفش (UV)",
-                            value = PersianDateHelper.formatToPersianDigits(uvFormatted),
-                            hint = stats.uvHint,
-                            tagText = stats.uvStatus,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.uvColorHex))
-                        )
-                    }
-                    Box(modifier = Modifier.weight(1f)) {
-                        val humFormatted = String.format(java.util.Locale.US, "%.0f", stats.humidity)
-                        AtmosphereGridTile(
-                            icon = Icons.Default.WaterDrop,
-                            title = "رطوبت نسبی جو",
-                            value = "${PersianDateHelper.formatToPersianDigits(humFormatted)}٪",
-                            hint = "تراکم بخار آب پیرامون قله",
-                            tagText = stats.humidityWarning,
-                            tagColor = if (stats.cloudCeilingInFog) Color(0xFFFF5252) else if (stats.humidity > 85.0) Color(0xFFFFD54F) else Color(0xFF00FFE0)
-                        )
-                    }
+                    AtmosphereGridTile(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        icon = WeatherMetricIcons.Snowfall,
+                        title = "بارش برف تازه",
+                        value = snowfallValueText,
+                        hint = "بارش برف در ساعت جاری",
+                        tagText = stats.snowfallWarning,
+                        tagLevel = stats.risks.snowfall
+                    )
+                    AtmosphereGridTile(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        icon = WeatherMetricIcons.Uv,
+                        title = "شاخص فرابنفش",
+                        value = uvFormatted,
+                        hint = stats.uvHint,
+                        tagText = stats.uvStatus,
+                        tagLevel = stats.risks.uv
+                    )
                 }
 
-                // Row 4: Wind Gusts & Cloud/Visibility combination
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        AtmosphereGridTile(
-                            icon = Icons.Default.Air,
-                            title = "تندباد لحظه‌ای",
-                            value = "${PersianDateHelper.formatToPersianDigits(stats.windGusts.toInt())} ک.م/س",
-                            hint = "حداکثر رخداد در خط‌الراس",
-                            tagText = stats.windGustsWarning,
-                            tagColor = if (stats.windGusts > 65.0) Color(0xFFFF5252) else if (stats.windGusts > 50.0) Color(0xFFFF7043) else if (stats.windGusts > 30.0) Color(0xFFFFD54F) else Color(0xFF00FF87)
-                        )
-                    }
-                    Box(modifier = Modifier.weight(1f)) {
-                        val visHintText = when {
-                            stats.visibility < 0.0 -> "عمق دید: نامشخص"
-                            stats.visibility >= 1000.0 -> {
-                                val visKm = stats.visibility / 1000.0
-                                val formatted = if (visKm % 1.0 == 0.0) String.format(java.util.Locale.US, "%.0f", visKm) else String.format(java.util.Locale.US, "%.1f", visKm)
-                                "عمق دید: ${PersianDateHelper.formatToPersianDigits(formatted)} کیلومتر"
-                            }
-                            else -> "عمق دید: ${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", stats.visibility))} متر"
-                        }
-                        AtmosphereGridTile(
-                            icon = Icons.Default.Cloud,
-                            title = "پوشش ابر و عمق دید",
-                            value = if (stats.cloudCover < 0.0) "نامشخص" else "${PersianDateHelper.formatToPersianDigits(stats.cloudCover.toInt())}٪ پوشش",
-                            hint = visHintText,
-                            tagText = stats.cloudCoverWarning,
-                            tagColor = if (stats.visibility in 0.0..1000.0) Color(0xFFFF5252) else if (stats.cloudCover < 0.0) Color(0xFF90A4AE) else if (stats.cloudCover > 65.0 || (stats.visibility in 1000.0..4000.0)) Color(0xFFFFD54F) else Color(0xFF00FF87)
-                        )
-                    }
-                }
-
-                // Row 5: Dew Point & CAPE Lightning potential
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        val dewValAbs = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", kotlin.math.abs(stats.dewPoint)))
-                        val dewSign = if (stats.dewPoint < 0) "-" else ""
-                        AtmosphereGridTile(
-                            icon = Icons.Default.Thermostat,
-                            title = "نقطه شبنم تراز",
-                            value = "\u200E$dewSign$dewValAbs°C",
-                            hint = "تراز مایش سردترین نقطه",
-                            tagText = stats.dewPointWarning,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.dewPointColorHex))
-                        )
-                    }
-                    Box(modifier = Modifier.weight(1f)) {
-                        AtmosphereGridTile(
-                            icon = Icons.Default.Bolt,
-                            title = "پتانسیل صاعقه (CAPE)",
-                            value = "${PersianDateHelper.formatToPersianDigits(stats.cape.toInt())} J/kg",
-                            hint = "انرژی ناپایداری توفنده جو",
-                            tagText = stats.capeWarning,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.capeColorHex))
-                        )
-                    }
-                }
-
-                // Row 6: Fresh Snowfall & Spread Spread indicators
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        val snowFormatted = if (stats.snowfall % 1.0 == 0.0) String.format(java.util.Locale.US, "%.0f", stats.snowfall) else String.format(java.util.Locale.US, "%.1f", stats.snowfall)
-                        AtmosphereGridTile(
-                            icon = Icons.Default.AcUnit,
-                            title = "بارش برف تازه",
-                            value = "${PersianDateHelper.formatToPersianDigits(snowFormatted)} سانتی‌متر",
-                            hint = "بارش برف تازه سطحی تراز",
-                            tagText = stats.snowfallWarning,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.snowfallColorHex))
-                        )
-                    }
-                    Box(modifier = Modifier.weight(1f)) {
-                        val spreadFormatted = String.format(java.util.Locale.US, "%.1f", stats.spread)
-                        AtmosphereGridTile(
-                            icon = Icons.Default.FilterDrama,
-                            title = "فاصله اشباع مه",
-                            value = "${PersianDateHelper.formatToPersianDigits(spreadFormatted)}°C",
-                            hint = "اختلاف دما با نقطه شبنم تراز",
-                            tagText = stats.spreadWarning,
-                            tagColor = Color(android.graphics.Color.parseColor(stats.spreadColorHex))
-                        )
-                    }
+                    AtmosphereGridTile(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        icon = WeatherMetricIcons.WindDirection,
+                        title = "باد خط‌الراس",
+                        value = windDirectionText,
+                        hint = windSpeedHintText,
+                        tagText = stats.windCategory,
+                        tagLevel = stats.risks.wind
+                    )
+                    AtmosphereGridTile(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        icon = WeatherMetricIcons.Pressure,
+                        title = "فشار و اکسیژن",
+                        value = pressureValueText,
+                        hint = oxygenHintText,
+                        tagText = stats.hypoxiaWarning,
+                        tagLevel = stats.risks.oxygen
+                    )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AtmosphereDayNightBadge(isDay: Boolean?) {
+    val isDark = MaterialTheme.colorScheme.background.isDark
+    val isDayText = when (isDay) {
+        true -> "روز"
+        false -> "شب"
+        null -> "نامشخص"
+    }
+    val badgeColor = remember(isDay, isDark) {
+        if (isDay == null) {
+            RiskPalette.tint(null, isDark)
+        } else {
+            WeatherCodeHelper.getConditionAccentColor(
+                code = 0,
+                isDay = if (isDay) 1 else 0,
+                isDark = isDark
+            )
+        }
+    }
+    val badgeIcon = when (isDay) {
+        true -> WeatherMetricIcons.Sun
+        false -> WeatherMetricIcons.Moon
+        null -> WeatherMetricIcons.Cloud
+    }
+    Surface(
+        shape = RoundedCornerShape(100),
+        color = badgeColor.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.35f))
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Icon(
+                imageVector = badgeIcon,
+                contentDescription = null,
+                tint = badgeColor,
+                modifier = Modifier.size(11.dp)
+            )
+            Text(
+                text = isDayText,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = badgeColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun AtmosphereRiskSummaryCard(
+    modifier: Modifier = Modifier,
+    icon: ImageVector,
+    label: String,
+    value: String,
+    status: String,
+    level: RiskLevel?
+) {
+    val isDark = MaterialTheme.colorScheme.background.isDark
+    val tone = RiskPalette.tone(level, isDark)
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(tone.container)
+            .border(1.dp, tone.border, RoundedCornerShape(14.dp))
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tone.tint,
+                    modifier = Modifier.size(12.dp)
+                )
+                Text(
+                    text = label,
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = value,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Black,
+                color = getTextColor(0.95f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Surface(
+            shape = RoundedCornerShape(100),
+            color = tone.track
+        ) {
+            Text(
+                text = status,
+                fontSize = 8.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = tone.tint,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -7065,16 +8878,382 @@ fun CurrentWeatherSection(
 data class HourlyPressureStormPoint(
     val hourLabel: String,
     val fullTime: String,
-    val pressure: Double,
-    val stormProbability: Int,
-    val cape: Double,
-    val windGusts: Double,
-    val precipProb: Int,
-    val weatherCode: Int,
-    val p3hDrop: Double,
-    val isDanger: Boolean,
-    val isCaution: Boolean
+    val pressure: Double?,
+    val stormProbability: Int?,
+    val cape: Double?,
+    val windGusts: Double?,
+    val precipProb: Int?,
+    val weatherCode: Int?,
+    val p3hDrop: Double?,
+    val riskLevel: RiskLevel?
 )
+
+/**
+ * Builds the 12-hour pressure/storm series in normalized metric units.
+ *
+ * `current` is expected to be already altitude-adjusted to [altitude] but still
+ * encoded in the API response's source `units`; all temperature, wind, gust and
+ * precipitation fields are normalized here before calculation. Missing values
+ * stay `null` instead of being replaced by fixed ISA/QNH or humidity defaults.
+ */
+internal fun buildPressureStormPoints(
+    hourly: HourlyData?,
+    altitude: Int,
+    mountain: MountainEntity,
+    current: com.example.data.remote.CurrentWeather,
+    units: com.example.data.remote.WeatherUnits? = null,
+    apiUtcOffsetSeconds: Int? = null
+): List<HourlyPressureStormPoint> {
+    if (hourly == null) return emptyList()
+    val offsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
+        apiUtcOffsetSeconds = apiUtcOffsetSeconds,
+        name = mountain.name,
+        latitude = mountain.latitude,
+        longitude = mountain.longitude
+    )
+    val currentHourIdx = MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
+    if (currentHourIdx < 0) return emptyList()
+
+    val sourceElev = mountain.altitude.toDouble()
+    val targetElev = altitude.toDouble()
+    val lapseOffset = (sourceElev - targetElev) * 0.0065
+    val diffAlt = mountain.altitude - altitude
+    val tempUnit = units?.temperature2m ?: "°C"
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val gustUnit = units?.windGusts10m ?: windUnit
+    val precipUnit = units?.precipitation ?: "mm"
+
+    fun validPressure(value: Double?): Double? = MountaineeringHelper.validPressureHpa(value)
+
+    fun adjustedPressure(
+        basePressure: Double?,
+        qnh: Double?,
+        baseTempC: Double?,
+        targetTempC: Double?
+    ): Double? = when {
+        basePressure != null && baseTempC != null -> MountaineeringHelper.calculateBarometricPressure(
+            basePressure = basePressure,
+            baseTemp = baseTempC,
+            baseAltitude = sourceElev,
+            targetAltitude = targetElev,
+            targetTemp = targetTempC,
+            qnh = qnh ?: 1013.25
+        )
+        qnh != null -> MountaineeringHelper.calculateBarometricPressure(
+            basePressure = null,
+            baseTemp = baseTempC ?: 0.0, // QNH branch is ISA-only and does not use baseTemp.
+            baseAltitude = sourceElev,
+            targetAltitude = targetElev,
+            targetTemp = targetTempC,
+            qnh = qnh
+        )
+        else -> null
+    }
+
+    val currentTempC: Double? = MountaineeringHelper.normalizeTemperatureOrNull(
+        current.temperature2m,
+        tempUnit
+    )
+    val currentWind10Kmh: Double? = MountaineeringHelper.normalizeWindSpeedOrNull(
+        current.windSpeed10m,
+        windUnit
+    )
+    val currentGustKmh = current.windGusts10m?.let {
+        MountaineeringHelper.normalizeWindSpeedOrNull(it, gustUnit)
+    }
+    val currentQnh = validPressure(current.pressureMsl)
+    val currentQnhPressure = if (currentQnh != null) {
+        MountaineeringHelper.calculateBarometricPressure(
+            basePressure = null,
+            baseTemp = currentTempC ?: 0.0, // QNH branch is ISA-only and does not use baseTemp.
+            baseAltitude = targetElev,
+            targetAltitude = targetElev,
+            targetTemp = currentTempC,
+            qnh = currentQnh
+        )
+    } else null
+
+    val list = mutableListOf<HourlyPressureStormPoint>()
+    val total = hourly.time.size
+    for (step in 0 until 12) {
+        val idx = currentHourIdx + step
+        if (idx >= total) break
+        val rawTime = hourly.time.getOrNull(idx) ?: ""
+        val parsedHour = rawTime.substringAfter("T", "").substringBefore(":")
+            .toIntOrNull()?.takeIf { it in 0..23 }
+        val hourOnly = if (parsedHour != null) {
+            PersianDateHelper.formatToPersianDigits(
+                String.format(java.util.Locale.US, "%02d:00", parsedHour)
+            )
+        } else {
+            "نامشخص"
+        }
+        val fullTime = rawTime.ifBlank { "نامشخص" }
+
+        val hourlyTempRaw = hourly.temperature2m.getOrNull(idx)
+        val hourlyTempC = hourlyTempRaw
+            ?.let { MountaineeringHelper.normalizeTemperatureOrNull(it, tempUnit) }
+        // `current` is already adjusted to the selected altitude; derive the
+        // summit reference temperature only when the hourly observation is
+        // absent (present-but-corrupt hourly data stays unknown).
+        val rawTemp: Double? = if (hourlyTempRaw != null) {
+            hourlyTempC
+        } else {
+            currentTempC?.minus(lapseOffset)
+        }
+        val adjTemp: Double? = if (step == 0) currentTempC else rawTemp?.plus(lapseOffset)
+
+        val baseP = validPressure(hourly.surfacePressure?.getOrNull(idx))
+        val qnhP = validPressure(hourly.pressureMsl?.getOrNull(idx))
+        val hourlyAdjP = adjustedPressure(baseP, qnhP, rawTemp, adjTemp)
+        // Step 0 mirrors the already altitude-adjusted current observation
+        // shown by the pressure/oxygen tile and the hero card.
+        val adjP = if (step == 0) {
+            validPressure(current.surfacePressure) ?: currentQnhPressure ?: hourlyAdjP
+        } else {
+            hourlyAdjP
+        }
+
+        // CAPE: for step 0 (current hour) prefer the live current observation,
+        // falling back to the active hourly slot; future hours use hourly cells.
+        val capeFromHourly = MountaineeringHelper.sanitizeCapeOrNull(
+            hourly.cape?.getOrNull(idx)
+        )
+        val capeVal = if (step == 0) {
+            if (current.cape != null) {
+                MountaineeringHelper.sanitizeCapeOrNull(current.cape)
+            } else {
+                capeFromHourly
+            }
+        } else {
+            capeFromHourly
+        }
+
+        val hourlyPrecipNorm = hourly.precipitation?.getOrNull(idx)
+            ?.let { MountaineeringHelper.normalizePrecipitationOrNull(it, precipUnit) }
+        val precipMm = if (step == 0) {
+            if (current.precipitation != null) {
+                MountaineeringHelper.normalizePrecipitationOrNull(current.precipitation, precipUnit)
+            } else {
+                hourlyPrecipNorm
+            }
+        } else {
+            hourlyPrecipNorm
+        }
+        val precipProb = MountaineeringHelper.sanitizeProbabilityPercentOrNull(
+            hourly.precipitationProbability?.getOrNull(idx)
+        )
+
+        val hourlyCloud = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCover?.getOrNull(idx))
+        val cloudCoverVal = if (step == 0) {
+            if (current.cloudCover != null) {
+                MountaineeringHelper.sanitizeCloudCover(current.cloudCover)
+            } else {
+                hourlyCloud
+            }
+        } else {
+            hourlyCloud
+        }
+
+        val hourlyFreezing = MountaineeringHelper.validFreezingLevelMeters(
+            hourly.freezingLevelHeight?.getOrNull(idx)
+        )
+        val freezingLevelVal = if (step == 0) {
+            if (current.freezingLevelHeight != null) {
+                MountaineeringHelper.validFreezingLevelMeters(current.freezingLevelHeight)
+            } else {
+                hourlyFreezing
+            }
+        } else {
+            hourlyFreezing
+        }
+
+        val rawCode = if (step == 0) {
+            WeatherCodeHelper.normalizeWeatherCode(current.weatherCode)
+        } else {
+            hourly.weatherCode.getOrNull(idx)?.let { WeatherCodeHelper.normalizeWeatherCode(it) }
+        }
+        val code: Int? = rawCode?.takeIf { it != WeatherCodeHelper.UNKNOWN_CODE }?.let { validCode ->
+            when {
+                step == 0 -> validCode
+                rawTemp == null || adjTemp == null -> validCode
+                else -> {
+                    val rawHumidity = MountaineeringHelper.sanitizeHumidityOrNull(
+                        hourly.relativeHumidity2m?.getOrNull(idx)
+                    )
+                    val basePressureAtMountain = baseP ?: qnhP?.let {
+                        MountaineeringHelper.calculateBarometricPressure(
+                            basePressure = null,
+                            baseTemp = rawTemp,
+                            baseAltitude = sourceElev,
+                            targetAltitude = sourceElev,
+                            targetTemp = rawTemp,
+                            qnh = it
+                        )
+                    }
+                    val humidityAtAltitude = if (
+                        rawHumidity != null && basePressureAtMountain != null && adjP != null
+                    ) {
+                        MountaineeringHelper.adjustHumidityWithAltitude(
+                            baseHumidity = rawHumidity,
+                            baseTemp = rawTemp,
+                            basePressure = basePressureAtMountain,
+                            targetTemp = adjTemp,
+                            targetPressure = adjP
+                        )
+                    } else {
+                        rawHumidity
+                    }
+                    MountaineeringHelper.adjustWeatherCodeForPhase(
+                        weatherCode = validCode,
+                        tempC = adjTemp,
+                        humidityPct = humidityAtAltitude
+                    )
+                }
+            }
+        }
+
+        // Wind/gust model mirrors the hero card: power-law altitude scaling
+        // with a worst-case floor, and step 0 uses the current observation
+        // directly because the caller already adjusted it to the target altitude.
+        val gustFactor = MountaineeringHelper.calculateDynamicGustFactor(capeVal)
+        val gusts: Double? = if (step == 0) {
+            if (current.windGusts10m != null) {
+                currentGustKmh
+            } else {
+                currentWind10Kmh?.takeIf { it > 0.0 }?.times(gustFactor)
+                    ?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+            }
+        } else {
+            val hourlyWind10 = hourly.windSpeed10m?.getOrNull(idx)
+                ?.let { MountaineeringHelper.normalizeWindSpeedOrNull(it, windUnit) }
+            val adjustedWind10 = hourlyWind10?.let {
+                MountaineeringHelper.adjustWindForAltitudeLayer(
+                    referenceWind = it,
+                    fromAltitudeM = sourceElev,
+                    toAltitudeM = targetElev,
+                    referenceHeightM = 10.0
+                )
+            }?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+            val rawHourlyGust = hourly.windGusts10m?.getOrNull(idx)
+            if (rawHourlyGust != null) {
+                MountaineeringHelper.normalizeWindSpeedOrNull(rawHourlyGust, gustUnit)?.let {
+                    MountaineeringHelper.adjustWindForAltitudeLayer(
+                        referenceWind = it,
+                        fromAltitudeM = sourceElev,
+                        toAltitudeM = targetElev,
+                        referenceHeightM = 10.0
+                    )
+                }?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+            } else {
+                adjustedWind10?.takeIf { it > 0.0 }?.times(gustFactor)
+                    ?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+            }
+        }
+
+        // Calculate 3-hour pressure drop (p3hDrop) using actual hourly index.
+        // A shorter/zero-length lookback cannot establish a 3-hour trend.
+        val p3Idx = (idx - 3).coerceAtLeast(0)
+        val timeDiff = idx - p3Idx
+        val p3HourlyTempRaw = hourly.temperature2m.getOrNull(p3Idx)
+        val p3HourlyTempC = p3HourlyTempRaw
+            ?.let { MountaineeringHelper.normalizeTemperatureOrNull(it, tempUnit) }
+        // A present-but-corrupt 3h hourly temperature stays unknown; only an
+        // absent hourly observation may fall back to the current-derived value.
+        val p3Temp = if (p3HourlyTempRaw != null) {
+            p3HourlyTempC
+        } else {
+            currentTempC?.minus(diffAlt * 0.0065)
+        }
+        val p3BaseP = validPressure(hourly.surfacePressure?.getOrNull(p3Idx))
+        val p3QnhP = validPressure(hourly.pressureMsl?.getOrNull(p3Idx))
+        val p3AdjP = adjustedPressure(
+            basePressure = p3BaseP,
+            qnh = p3QnhP,
+            baseTempC = p3Temp,
+            targetTempC = p3Temp?.plus(diffAlt * 0.0065)
+        )
+        val actualP3hDrop: Double? = when {
+            adjP == null || p3AdjP == null || timeDiff < 3 -> null
+            else -> (p3AdjP - adjP) * (3.0 / timeDiff)
+        }
+        val pointP3hDrop = actualP3hDrop?.coerceAtLeast(0.0)
+
+        // Standardized mountaineering lightning/storm risk engine. Unknown
+        // convective inputs stay unknown instead of fabricating a 0/SAFE value.
+        val hasLightningInputs = capeVal != null || precipMm != null ||
+            cloudCoverVal != null || code != null
+        val baseLightningRisk = if (!hasLightningInputs) {
+            null
+        } else {
+            MountaineeringHelper.calculateLightningRisk(
+                cape = capeVal,
+                precipitation = precipMm,
+                cloudCover = cloudCoverVal,
+                freezingLevel = freezingLevelVal,
+                summitElevation = altitude.toDouble(),
+                weatherCode = code,
+                lightningPotential = null
+            )
+        }
+
+        val pressureDropBonus = when {
+            pointP3hDrop == null -> 0
+            pointP3hDrop >= 3.0 -> 25
+            pointP3hDrop >= 2.0 -> 15
+            pointP3hDrop >= 1.0 -> 8
+            else -> 0
+        }
+
+        val stormPct = baseLightningRisk?.let { (it + pressureDropBonus).coerceIn(0, 100) }
+
+        val pointRiskLevel = evaluateStormPointRisk(
+            stormProbabilityPct = stormPct,
+            pressureDrop3hHpa = actualP3hDrop,
+            gustsKmh = gusts,
+            capeJKg = capeVal,
+            weatherCode = code,
+            altitudeM = altitude
+        )
+        val finalRiskScore = when {
+            stormPct != null && pointRiskLevel != null ->
+                maxOf(stormPct, RiskAggregation.floorScore(pointRiskLevel)).coerceIn(0, 100)
+            stormPct != null -> stormPct
+            pointRiskLevel != null -> RiskAggregation.floorScore(pointRiskLevel)
+            else -> null
+        }
+
+        list.add(
+            HourlyPressureStormPoint(
+                hourLabel = hourOnly,
+                fullTime = fullTime,
+                pressure = adjP,
+                stormProbability = finalRiskScore,
+                cape = capeVal,
+                windGusts = gusts,
+                precipProb = precipProb,
+                weatherCode = code,
+                p3hDrop = actualP3hDrop,
+                riskLevel = pointRiskLevel
+            )
+        )
+    }
+    return list
+}
+
+/**
+ * Resolves the 12-hour pressure trend from the available chart points.
+ * Fewer than two pressure readings cannot establish a trend and stay unknown
+ * instead of producing a fabricated SAFE zero-delta trend.
+ */
+internal fun resolvePressureTrendRisk(
+    points: List<HourlyPressureStormPoint>
+): Pair<Double?, RiskLevel?> {
+    val readings = points.mapNotNull { it.pressure }
+    if (readings.size < 2) return null to null
+    val deltaP = readings.last() - readings.first()
+    return deltaP to RiskPolicy.pressureTrend12h(-deltaP)
+}
 
 @Composable
 fun PressureStormChart(
@@ -7083,6 +9262,7 @@ fun PressureStormChart(
     mountain: MountainEntity,
     current: com.example.data.remote.CurrentWeather,
     apiUtcOffsetSeconds: Int? = null,
+    units: com.example.data.remote.WeatherUnits? = null,
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -7095,237 +9275,118 @@ fun PressureStormChart(
     }
 
     val isDark = MaterialTheme.colorScheme.background.isDark
-    
-    // همراستا با زنجیرهی آفست استاندارد اپ (resolvePeakOffset) — متادیتای DST-aware
-    val offsetHours = remember(mountain.name, mountain.latitude, mountain.longitude, apiUtcOffsetSeconds) {
-        com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
-            apiUtcOffsetSeconds = apiUtcOffsetSeconds,
-            name = mountain.name,
-            latitude = mountain.latitude,
-            longitude = mountain.longitude
+    val points = remember(hourly, altitude, mountain, current, units, apiUtcOffsetSeconds) {
+        buildPressureStormPoints(
+            hourly = hourly,
+            altitude = altitude,
+            mountain = mountain,
+            current = current,
+            units = units,
+            apiUtcOffsetSeconds = apiUtcOffsetSeconds
         )
-    }
-    val currentHourIdx = remember(current, hourly, offsetHours) {
-        MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
-    }
-
-    val points = remember(hourly, currentHourIdx, altitude, mountain) {
-        if (hourly?.time == null || currentHourIdx < 0) emptyList()
-        else {
-            val list = mutableListOf<HourlyPressureStormPoint>()
-            val total = hourly.time.size
-            for (step in 0 until 12) {
-                val idx = currentHourIdx + step
-                if (idx >= total) break
-                val rawTime = hourly.time[idx]
-                val hourOnly = try {
-                    val parts = rawTime.split("T")
-                    val timeParts = parts.getOrNull(1)?.split(":")
-                    val h = timeParts?.getOrNull(0)?.toIntOrNull() ?: 0
-                    val formatted = String.format(java.util.Locale.US, "%02d:00", h)
-                    PersianDateHelper.formatToPersianDigits(formatted)
-                } catch (e: Exception) {
-                    "${step + 1}h"
-                }
-
-                val rawTemp = hourly.temperature2m.getOrNull(idx) ?: current.temperature2m
-                val diffAlt = mountain.altitude - altitude
-                val adjTemp = rawTemp + (diffAlt * 0.0065)
-                val baseP = hourly.surfacePressure?.getOrNull(idx)
-                val qnhP = hourly.pressureMsl?.getOrNull(idx) ?: 1013.25
-                val adjP = MountaineeringHelper.calculateBarometricPressure(
-                    basePressure = baseP,
-                    baseTemp = rawTemp,
-                    baseAltitude = mountain.altitude,
-                    targetAltitude = altitude,
-                    targetTemp = adjTemp,
-                    qnh = qnhP
-                )
-
-                // CAPE: برای گام صفر (ساعت جاری) از current.cape استفاده میشود — همان
-                // مقداری که سنجشگر «پتانسیل صاعقه (CAPE)» در سنجشگرهای پیشرفته جوی
-                // نمایش میدهد (current.cape = لحظهی current.time، بهروزتر از خانهی
-                // ساعتِ مدل). برای ساعات بعدی، خانهی ساعتی رسمی Open-Meteo (§6).
-                val capeVal = if (step == 0 && current.cape != null) {
-                    current.cape
-                } else {
-                    hourly.cape?.getOrNull(idx) ?: current.cape ?: 0.0
-                }
-                val precipMm = hourly.precipitation?.getOrNull(idx) ?: 0.0
-                val precipProb = hourly.precipitationProbability?.getOrNull(idx) ?: 0
-                val cloudCoverVal = hourly.cloudCover?.getOrNull(idx) ?: 0.0
-                val freezingLevelVal = hourly.freezingLevelHeight?.getOrNull(idx) ?: MountaineeringHelper.estimateFreezingLevel(adjTemp, altitude).toDouble()
-                val code = hourly.weatherCode.getOrNull(idx) ?: 0
-                val rawGusts = hourly.windGusts10m?.getOrNull(idx) ?: 0.0
-                // تصحیح ارتفاع تندباد — همسو با سنجشگر «تندباد خط‌الرأس» در همین کارت
-                // و کارت ساعتی؛ در غیر این صورت آستانههای ۶۵/۴۵ در ترازهای پایینتر
-                // با باد سطح قله سنجیده میشد (ناسازگاری فیزیکی)
-                val gusts = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = rawGusts,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
-                )
-
-                // Calculate 3-hour pressure drop (p3hDrop) using actual hourly index
-                val p3Idx = (idx - 3).coerceAtLeast(0)
-                val timeDiff = (idx - p3Idx).coerceAtLeast(1)
-                val p3Temp = hourly.temperature2m.getOrNull(p3Idx) ?: current.temperature2m
-                val p3BaseP = hourly.surfacePressure?.getOrNull(p3Idx)
-                val p3QnhP = hourly.pressureMsl?.getOrNull(p3Idx) ?: 1013.25
-                val p3AdjP = MountaineeringHelper.calculateBarometricPressure(
-                    basePressure = p3BaseP,
-                    baseTemp = p3Temp,
-                    baseAltitude = mountain.altitude,
-                    targetAltitude = altitude,
-                    targetTemp = p3Temp + (diffAlt * 0.0065),
-                    qnh = p3QnhP
-                )
-                val rawDrop = p3AdjP - adjP
-                val actualP3hDrop = if (idx == p3Idx) 0.0 else rawDrop * (3.0 / timeDiff)
-                val pointP3hDrop = actualP3hDrop.coerceAtLeast(0.0)
-
-                // 100% Standardized Mountaineering Lightning/Storm Risk engine
-                val baseLightningRisk = MountaineeringHelper.calculateLightningRisk(
-                    cape = capeVal,
-                    precipitation = precipMm,
-                    cloudCover = cloudCoverVal,
-                    freezingLevel = freezingLevelVal,
-                    summitElevation = altitude.toDouble(),
-                    weatherCode = code,
-                    lightningPotential = null
-                )
-
-                val pressureDropBonus = when {
-                    pointP3hDrop >= 3.0 -> 25
-                    pointP3hDrop >= 2.0 -> 15
-                    pointP3hDrop >= 1.0 -> 8
-                    else -> 0
-                }
-
-                val stormPct = (baseLightningRisk + pressureDropBonus).coerceIn(0, 100)
-                
-                val isDanger = stormPct >= 60 || actualP3hDrop >= 2.0 || gusts >= 65.0 || capeVal >= 500.0
-                val isCaution = stormPct >= 35 || actualP3hDrop >= 1.0 || gusts >= 45.0 || capeVal >= 150.0
-
-                val finalRiskScore = when {
-                    isDanger -> maxOf(stormPct, 65)
-                    isCaution -> maxOf(stormPct, 40)
-                    else -> stormPct
-                }
-
-                list.add(
-                    HourlyPressureStormPoint(
-                        hourLabel = hourOnly,
-                        fullTime = hourOnly,
-                        pressure = adjP,
-                        stormProbability = finalRiskScore,
-                        cape = capeVal,
-                        windGusts = gusts,
-                        precipProb = precipProb,
-                        weatherCode = code,
-                        p3hDrop = actualP3hDrop,
-                        isDanger = isDanger,
-                        isCaution = isCaution
-                    )
-                )
-            }
-            list
-        }
     }
 
     if (points.isEmpty()) return
 
-    val firstP = points.first().pressure
-    val lastP = points.last().pressure
-    val deltaP = lastP - firstP
+    val (deltaP, trendRiskLevel) = resolvePressureTrendRisk(points)
 
-    val isSevereStormRisk = points.any { it.isDanger } || deltaP <= -5.0
-    val isModerateStormRisk = points.any { it.isCaution } || deltaP <= -2.5
+    val pointsWorstLevel = RiskAggregation.worstOf(points.map { it.riskLevel })
+    val overallRiskLevel = RiskAggregation.worstOf(
+        pointsWorstLevel,
+        trendRiskLevel
+    )
+    val alertTone = RiskPalette.tone(overallRiskLevel, isDark)
+    val stormSeriesTone = RiskPalette.tone(RiskLevel.DANGER, isDark)
+    val stormSeriesBaseTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
+    val isSevereStormRisk = overallRiskLevel == RiskLevel.DANGER
+    val isModerateStormRisk = overallRiskLevel == RiskLevel.CAUTION
 
     val alertMessage = when {
-        deltaP <= -5.0 -> "⚠️ افت شدید فشار بارومتریک (هشدار ورود سیستم طوفان‌زا)"
-        isSevereStormRisk -> "⚡ احتمال بالا برای وقوع صاعقه و ناپایداری‌های طوفنده در ۱۲ ساعت آینده"
-        isModerateStormRisk -> "📉 ناپایداری احتمالی در ساعات آتی (احتیاط در صعود)"
-        deltaP >= 2.0 -> "📈 افزایش فشار بارومتریک (ترسیم روند بهبود پایداری هوای قله)"
-        else -> "⚖️ روند فشار جوی و پایداری هوا در ۱۲ ساعت آینده متعادل"
+        overallRiskLevel == null -> "داده‌های کافی برای ارزیابی فشار و طوفان در ۱۲ ساعت آینده در دسترس نیست"
+        trendRiskLevel == RiskLevel.DANGER -> "افت شدید فشار بارومتریک؛ احتمال ورود سیستم طوفان‌زا"
+        isSevereStormRisk -> "احتمال بالا برای وقوع صاعقه و ناپایداری‌های طوفنده در ۱۲ ساعت آینده"
+        isModerateStormRisk -> "ناپایداری احتمالی در ساعات آتی؛ احتیاط در صعود"
+        deltaP != null && deltaP >= 2.0 -> "افزایش فشار بارومتریک؛ روند بهبود پایداری هوا"
+        deltaP == null -> "روند فشار در دسترس نیست؛ شاخص‌های موجود طوفان و باد پایدار است"
+        else -> "روند فشار جوی و پایداری هوا در ۱۲ ساعت آینده متعادل"
     }
 
-    val alertColor = when {
-        isSevereStormRisk -> Color(0xFFFF5252)
-        isModerateStormRisk -> Color(0xFFFF9100)
-        else -> Color(0xFF00FF87)
+    val alertColor = alertTone.tint
+
+    val headerBadgeText = when (overallRiskLevel) {
+        RiskLevel.DANGER -> "هشدار طوفان (۱۲س)"
+        RiskLevel.CAUTION -> "احتیاط صعود (۱۲س)"
+        RiskLevel.SAFE -> "جو پایدار (۱۲س)"
+        null -> "داده ناکافی"
     }
 
-    val headerBadgeText = when {
-        isSevereStormRisk -> "هشدار طوفان (۱۲س) ⚡"
-        isModerateStormRisk -> "احتیاط صعود (۱۲س) 🌩️"
-        else -> "جو پایدار (۱۲س) ☀️"
-    }
-
-    var selectedIndex by remember { mutableIntStateOf(0) }
-    val selectedPoint = points.getOrNull(selectedIndex) ?: points.first()
+    var selectedIndex by remember(points) { mutableIntStateOf(0) }
+    val safeSelectedIndex = selectedIndex.coerceIn(0, points.lastIndex)
+    val selectedPoint = points.getOrNull(safeSelectedIndex) ?: points.first()
+    val pressureColor = getAccentColor()
+    val chartSurfaceColor = getCardBgColor(Color(0xFF090D16))
+    val tooltipSurfaceColor = getCardBgColor(Color(0xFF101726))
+    val innerCardColor = MaterialTheme.colorScheme.surfaceVariant
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .testTag("pressure_storm_chart"),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isDark) Color(0xFF090D16) else Color(0xFFF8FAFC),
-        border = BorderStroke(1.dp, if (isDark) Color(0xFF00FFE0).copy(alpha = 0.2f) else Color(0xFFCBD5E1))
+        shape = RoundedCornerShape(18.dp),
+        color = chartSurfaceColor,
+        border = BorderStroke(1.dp, pressureColor.copy(alpha = if (isDark) 0.22f else 0.35f))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp)
         ) {
-            // Header: Title
+            // Header: title + overall 12h risk badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Default.TrendingUp,
-                    contentDescription = "Pressure Storm Chart",
-                    tint = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7),
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "نمودار ۱۲ ساعته فشار هوا و طوفان",
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = getTextColor(1f),
-                    fontFamily = Vazirmatn,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Badge & Alert Message
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = WeatherMetricIcons.RapidChange,
+                        contentDescription = null,
+                        tint = pressureColor,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "نمودار ۱۲ ساعته فشار و طوفان",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = getTextColor(1f),
+                        fontFamily = Vazirmatn,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
                 Surface(
                     shape = RoundedCornerShape(100),
-                    color = alertColor.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, alertColor.copy(alpha = 0.4f))
+                    color = alertTone.container,
+                    border = BorderStroke(1.dp, alertTone.border)
                 ) {
                     Text(
                         text = headerBadgeText,
-                        fontSize = 9.sp,
+                        fontSize = 8.sp,
                         fontWeight = FontWeight.Bold,
                         color = alertColor,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        fontFamily = Vazirmatn
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        fontFamily = Vazirmatn,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(7.dp))
 
             Text(
                 text = alertMessage,
@@ -7344,15 +9405,17 @@ fun PressureStormChart(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Legend order follows the axes in RTL: storm (%) sits above the
+                // right-hand axis and pressure (hPa) above the left-hand axis.
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .size(10.dp, 3.dp)
-                            .background(if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7), RoundedCornerShape(100))
+                            .size(10.dp, 8.dp)
+                            .background(stormSeriesTone.tint.copy(alpha = 0.5f), RoundedCornerShape(2.dp))
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "فشار بارومتریک (hPa)",
+                        text = "احتمال طوفان (٪)",
                         fontSize = 9.sp,
                         color = getTextColor(0.8f),
                         fontFamily = Vazirmatn
@@ -7364,12 +9427,12 @@ fun PressureStormChart(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .size(10.dp, 8.dp)
-                            .background(Color(0xFFFF5252).copy(alpha = 0.5f), RoundedCornerShape(2.dp))
+                            .size(10.dp, 3.dp)
+                            .background(pressureColor, RoundedCornerShape(100))
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "احتمال طوفان (٪)",
+                        text = "فشار بارومتریک (hPa)",
                         fontSize = 9.sp,
                         color = getTextColor(0.8f),
                         fontFamily = Vazirmatn
@@ -7380,9 +9443,8 @@ fun PressureStormChart(
             Spacer(modifier = Modifier.height(8.dp))
 
             // Canvas Chart
-            val pressureColor = if (isDark) Color(0xFF00FFE0) else Color(0xFF0284C7)
-            val stormAreaTopColor = Color(0xFFFF5252).copy(alpha = 0.35f)
-            val stormAreaBottomColor = Color(0xFFFF9100).copy(alpha = 0.05f)
+            val stormAreaTopColor = stormSeriesTone.tint.copy(alpha = 0.35f)
+            val stormAreaBottomColor = stormSeriesBaseTone.tint.copy(alpha = 0.05f)
             val gridLineColor = getTextColor(0.12f)
             val textColor = getTextColor(0.6f)
 
@@ -7402,7 +9464,7 @@ fun PressureStormChart(
                         }
                     }
                     .pointerInput(points) {
-                        detectDragGestures { change, _ ->
+                        detectHorizontalDragGestures { change, _ ->
                             val width = size.width
                             val leftPadding = 35.dp.toPx()
                             val rightPadding = 35.dp.toPx()
@@ -7410,6 +9472,7 @@ fun PressureStormChart(
                             val stepWidth = availableWidth / (points.size - 1).coerceAtLeast(1)
                             val rawIndex = ((change.position.x - leftPadding) / stepWidth).roundToInt()
                             selectedIndex = rawIndex.coerceIn(0, points.size - 1)
+                            change.consume()
                         }
                     }
             ) {
@@ -7424,8 +9487,10 @@ fun PressureStormChart(
                     val chartWidth = width - leftPadding - rightPadding
                     val chartHeight = height - topPadding - bottomPadding
 
-                    val minP = (points.minOf { it.pressure }) - 1.2
-                    val maxP = (points.maxOf { it.pressure }) + 1.2
+                    val pressureValues = points.mapNotNull { it.pressure }
+                    val hasPressure = pressureValues.isNotEmpty()
+                    val minP = if (hasPressure) pressureValues.minOf { it } - 1.2 else 0.0
+                    val maxP = if (hasPressure) pressureValues.maxOf { it } + 1.2 else 1.0
                     val pRange = (maxP - minP).coerceAtLeast(1.0)
 
                     // Draw Horizontal Grid Lines & Y-Axis values
@@ -7433,7 +9498,7 @@ fun PressureStormChart(
                     for (g in 0..gridSteps) {
                         val fraction = g / gridSteps.toFloat()
                         val y = topPadding + chartHeight * (1 - fraction)
-                        
+
                         drawLine(
                             color = gridLineColor,
                             start = Offset(leftPadding, y),
@@ -7442,8 +9507,14 @@ fun PressureStormChart(
                         )
 
                         // Left Y-Axis: Pressure (hPa)
-                        val pVal = minP + pRange * fraction
-                        val pText = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", pVal))
+                        val pText = if (hasPressure) {
+                            val pVal = minP + pRange * fraction
+                            PersianDateHelper.formatToPersianDigits(
+                                String.format(java.util.Locale.US, "%.0f", pVal)
+                            )
+                        } else {
+                            "—"
+                        }
                         drawContext.canvas.nativeCanvas.drawText(
                             pText,
                             leftPadding - 6.dp.toPx(),
@@ -7474,92 +9545,108 @@ fun PressureStormChart(
 
                     val stepX = chartWidth / (points.size - 1).coerceAtLeast(1)
 
-                    // 1. Render Storm Probability Area (Right Axis: 0..100)
-                    val stormPath = Path()
-                    val stormFillPath = Path()
-
+                    // 1. Render Storm Probability Area (Right Axis: 0..100).
+                    // Unknown points split the curve instead of plotting a fake zero.
+                    val stormSegments = mutableListOf<MutableList<Offset>>()
+                    var currentStormSegment: MutableList<Offset>? = null
                     for (i in points.indices) {
-                        val p = points[i]
+                        val stormProbability = points[i].stormProbability
+                        if (stormProbability == null) {
+                            currentStormSegment = null
+                            continue
+                        }
                         val x = leftPadding + i * stepX
-                        val stormFrac = p.stormProbability / 100f
+                        val stormFrac = stormProbability / 100f
                         val y = topPadding + chartHeight * (1 - stormFrac)
-
-                        if (i == 0) {
-                            stormPath.moveTo(x, y)
-                            stormFillPath.moveTo(x, topPadding + chartHeight)
-                            stormFillPath.lineTo(x, y)
-                        } else {
-                            val prevX = leftPadding + (i - 1) * stepX
-                            val prevStormFrac = points[i - 1].stormProbability / 100f
-                            val prevY = topPadding + chartHeight * (1 - prevStormFrac)
-
-                            val controlX1 = prevX + (x - prevX) / 2f
-                            val controlX2 = prevX + (x - prevX) / 2f
-                            stormPath.cubicTo(controlX1, prevY, controlX2, y, x, y)
-                            stormFillPath.cubicTo(controlX1, prevY, controlX2, y, x, y)
+                        if (currentStormSegment == null) {
+                            currentStormSegment = mutableListOf()
+                            stormSegments.add(currentStormSegment)
                         }
-
-                        if (i == points.size - 1) {
-                            stormFillPath.lineTo(x, topPadding + chartHeight)
-                            stormFillPath.close()
-                        }
+                        currentStormSegment.add(Offset(x, y))
                     }
+                    for (segment in stormSegments) {
+                        if (segment.isEmpty()) continue
+                        val stormPath = Path()
+                        val stormFillPath = Path()
+                        val first = segment.first()
+                        stormPath.moveTo(first.x, first.y)
+                        stormFillPath.moveTo(first.x, topPadding + chartHeight)
+                        stormFillPath.lineTo(first.x, first.y)
+                        for (s in 1 until segment.size) {
+                            val prev = segment[s - 1]
+                            val curr = segment[s]
+                            val controlX1 = prev.x + (curr.x - prev.x) / 2f
+                            val controlX2 = prev.x + (curr.x - prev.x) / 2f
+                            stormPath.cubicTo(controlX1, prev.y, controlX2, curr.y, curr.x, curr.y)
+                            stormFillPath.cubicTo(controlX1, prev.y, controlX2, curr.y, curr.x, curr.y)
+                        }
+                        val last = segment.last()
+                        stormFillPath.lineTo(last.x, topPadding + chartHeight)
+                        stormFillPath.close()
 
-                    drawPath(
-                        path = stormFillPath,
-                        brush = Brush.verticalGradient(
-                            colors = listOf(stormAreaTopColor, stormAreaBottomColor),
-                            startY = topPadding,
-                            endY = topPadding + chartHeight
+                        drawPath(
+                            path = stormFillPath,
+                            brush = Brush.verticalGradient(
+                                colors = listOf(stormAreaTopColor, stormAreaBottomColor),
+                                startY = topPadding,
+                                endY = topPadding + chartHeight
+                            )
                         )
-                    )
-
-                    drawPath(
-                        path = stormPath,
-                        color = Color(0xFFFF5252).copy(alpha = 0.7f),
-                        style = Stroke(width = 1.5.dp.toPx())
-                    )
+                        drawPath(
+                            path = stormPath,
+                            color = stormSeriesTone.tint.copy(alpha = 0.7f),
+                            style = Stroke(width = 1.5.dp.toPx())
+                        )
+                    }
 
                     // 2. Render Pressure Line (Left Axis: minP..maxP)
                     val pressurePath = Path()
-                    val pointOffsets = mutableListOf<Offset>()
+                    val pointOffsets = MutableList<Offset?>(points.size) { null }
+                    var previousPressurePos: Offset? = null
 
                     for (i in points.indices) {
-                        val p = points[i]
+                        val pressure = points[i].pressure
+                        if (pressure == null) {
+                            previousPressurePos = null
+                            continue
+                        }
                         val x = leftPadding + i * stepX
-                        val pFrac = ((p.pressure - minP) / pRange).toFloat()
+                        val pFrac = ((pressure - minP) / pRange).toFloat()
                         val y = topPadding + chartHeight * (1 - pFrac)
                         val pos = Offset(x, y)
-                        pointOffsets.add(pos)
+                        pointOffsets[i] = pos
 
-                        if (i == 0) {
+                        val prev = previousPressurePos
+                        if (prev == null) {
                             pressurePath.moveTo(x, y)
                         } else {
-                            val prevX = pointOffsets[i - 1].x
-                            val prevY = pointOffsets[i - 1].y
-                            val controlX1 = prevX + (x - prevX) / 2f
-                            val controlX2 = prevX + (x - prevX) / 2f
-                            pressurePath.cubicTo(controlX1, prevY, controlX2, y, x, y)
+                            val controlX1 = prev.x + (x - prev.x) / 2f
+                            val controlX2 = prev.x + (x - prev.x) / 2f
+                            pressurePath.cubicTo(controlX1, prev.y, controlX2, y, x, y)
                         }
+                        previousPressurePos = pos
                     }
 
-                    drawPath(
-                        path = pressurePath,
-                        color = pressureColor,
-                        style = Stroke(width = 2.5.dp.toPx())
-                    )
+                    if (hasPressure) {
+                        drawPath(
+                            path = pressurePath,
+                            color = pressureColor,
+                            style = Stroke(width = 2.5.dp.toPx())
+                        )
+                    }
 
                     // 3. Draw Circles & Highlights
                     for (i in points.indices) {
                         val pos = pointOffsets[i]
-                        val isSelected = i == selectedIndex
+                        val isSelected = i == safeSelectedIndex
+                        val x = leftPadding + i * stepX
 
                         // Time label under X-axis
                         val hourStr = points[i].hourLabel
                         if (i % 2 == 0 || isSelected) {
                             drawContext.canvas.nativeCanvas.drawText(
                                 hourStr,
-                                pos.x,
+                                x,
                                 height - 4.dp.toPx(),
                                 android.graphics.Paint().apply {
                                     color = (if (isSelected) pressureColor else textColor).toArgb()
@@ -7571,31 +9658,41 @@ fun PressureStormChart(
                             )
                         }
 
-                        if (isSelected) {
-                            // Vertical guide line for selected hour
-                            drawLine(
-                                color = pressureColor.copy(alpha = 0.5f),
-                                start = Offset(pos.x, topPadding),
-                                end = Offset(pos.x, topPadding + chartHeight),
-                                strokeWidth = 1.5.dp.toPx()
-                            )
+                        if (pos != null) {
+                            if (isSelected) {
+                                // Vertical guide line for selected hour
+                                drawLine(
+                                    color = pressureColor.copy(alpha = 0.5f),
+                                    start = Offset(pos.x, topPadding),
+                                    end = Offset(pos.x, topPadding + chartHeight),
+                                    strokeWidth = 1.5.dp.toPx()
+                                )
 
-                            // Halo circle
-                            drawCircle(
-                                color = pressureColor.copy(alpha = 0.3f),
-                                radius = 7.dp.toPx(),
-                                center = pos
-                            )
-                            drawCircle(
-                                color = pressureColor,
-                                radius = 4.dp.toPx(),
-                                center = pos
-                            )
-                        } else {
-                            drawCircle(
-                                color = pressureColor,
-                                radius = 2.5.dp.toPx(),
-                                center = pos
+                                // Halo circle
+                                drawCircle(
+                                    color = pressureColor.copy(alpha = 0.3f),
+                                    radius = 7.dp.toPx(),
+                                    center = pos
+                                )
+                                drawCircle(
+                                    color = pressureColor,
+                                    radius = 4.dp.toPx(),
+                                    center = pos
+                                )
+                            } else {
+                                drawCircle(
+                                    color = pressureColor,
+                                    radius = 2.5.dp.toPx(),
+                                    center = pos
+                                )
+                            }
+                        } else if (isSelected) {
+                            // Selected hour has no pressure reading; still mark the hour.
+                            drawLine(
+                                color = pressureColor.copy(alpha = 0.25f),
+                                start = Offset(x, topPadding),
+                                end = Offset(x, topPadding + chartHeight),
+                                strokeWidth = 1.dp.toPx()
                             )
                         }
                     }
@@ -7605,36 +9702,34 @@ fun PressureStormChart(
             Spacer(modifier = Modifier.height(10.dp))
 
             // Selected Hour Detail Tooltip Box (2x2 Grid + Advisory)
-            val formatP = String.format(java.util.Locale.US, "%.1f", selectedPoint.pressure)
-            val pDiffFromStart = selectedPoint.pressure - points.first().pressure
-            val diffStr = if (pDiffFromStart >= 0) "+${String.format(java.util.Locale.US, "%.1f", pDiffFromStart)}" else String.format(java.util.Locale.US, "%.1f", pDiffFromStart)
+            val formatP = selectedPoint.pressure?.let {
+                String.format(java.util.Locale.US, "%.1f", it)
+            }
 
             val p3hDrop = selectedPoint.p3hDrop
             val p3hTrendStr = when {
-                p3hDrop > 0.1 -> "📉 -${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", p3hDrop))} hPa"
-                p3hDrop < -0.1 -> "📈 +${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", -p3hDrop))} hPa"
-                else -> "⚖️ بدون تغییر"
+                p3hDrop == null -> "نامشخص"
+                p3hDrop > 0.1 -> "کاهش ${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", p3hDrop))} hPa"
+                p3hDrop < -0.1 -> "افزایش ${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", -p3hDrop))} hPa"
+                else -> "بدون تغییر"
             }
 
-            val isHourDanger = selectedPoint.isDanger
-            val isHourCaution = selectedPoint.isCaution
+            val selectedLevel = selectedPoint.riskLevel
+            val selectedTone = RiskPalette.tone(selectedLevel, isDark)
 
-            val stormRiskBadgeText = when {
-                isHourDanger -> "خطر طوفان ⚡"
-                isHourCaution -> "احتیاط صعود 🌩️"
-                else -> "شرایط پایدار ☀️"
+            val stormRiskBadgeText = when (selectedLevel) {
+                RiskLevel.DANGER -> "خطر طوفان"
+                RiskLevel.CAUTION -> "احتیاط صعود"
+                RiskLevel.SAFE -> "شرایط پایدار"
+                null -> "داده ناکافی"
             }
-            val stormRiskBadgeColor = when {
-                isHourDanger -> Color(0xFFFF5252)
-                isHourCaution -> Color(0xFFFF9100)
-                else -> Color(0xFF00FF87)
-            }
+            val stormRiskBadgeColor = selectedTone.tint
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
-                color = if (isDark) Color(0xFF101726) else Color(0xFFF1F5F9),
-                border = BorderStroke(1.dp, if (isDark) Color(0xFF00FFE0).copy(alpha = 0.25f) else Color(0xFFCBD5E1))
+                color = tooltipSurfaceColor,
+                border = BorderStroke(1.dp, selectedTone.border)
             ) {
                 Column(
                     modifier = Modifier
@@ -7678,8 +9773,8 @@ fun PressureStormChart(
 
                         Surface(
                             shape = RoundedCornerShape(100),
-                            color = stormRiskBadgeColor.copy(alpha = 0.12f),
-                            border = BorderStroke(1.dp, stormRiskBadgeColor.copy(alpha = 0.4f))
+                            color = selectedTone.container,
+                            border = BorderStroke(1.dp, selectedTone.border)
                         ) {
                             Text(
                                 text = stormRiskBadgeText,
@@ -7709,7 +9804,7 @@ fun PressureStormChart(
                                 .weight(1f)
                                 .fillMaxHeight(),
                             shape = RoundedCornerShape(10.dp),
-                            color = if (isDark) Color(0xFF182236) else Color.White,
+                            color = innerCardColor,
                             border = BorderStroke(1.dp, getTextColor(0.08f))
                         ) {
                             Column(
@@ -7724,7 +9819,9 @@ fun PressureStormChart(
                                     maxLines = 1
                                 )
                                 Text(
-                                    text = "${PersianDateHelper.formatToPersianDigits(formatP)} hPa",
+                                    text = formatP?.let {
+                                        "${PersianDateHelper.formatToPersianDigits(it)} hPa"
+                                    } ?: "نامشخص",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = pressureColor,
@@ -7732,11 +9829,12 @@ fun PressureStormChart(
                                     maxLines = 1
                                 )
                                 Text(
-                                    text = "تغییر ۳h: $p3hTrendStr",
+                                    text = "روند ۳ساعته: $p3hTrendStr",
                                     fontSize = 8.5.sp,
                                     color = getTextColor(0.75f),
                                     fontFamily = Vazirmatn,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -7747,7 +9845,7 @@ fun PressureStormChart(
                                 .weight(1f)
                                 .fillMaxHeight(),
                             shape = RoundedCornerShape(10.dp),
-                            color = if (isDark) Color(0xFF182236) else Color.White,
+                            color = innerCardColor,
                             border = BorderStroke(1.dp, getTextColor(0.08f))
                         ) {
                             Column(
@@ -7762,20 +9860,38 @@ fun PressureStormChart(
                                     maxLines = 1
                                 )
                                 Text(
-                                    text = "${PersianDateHelper.formatToPersianDigits(selectedPoint.stormProbability)}٪ طوفان",
+                                    text = selectedPoint.stormProbability?.let {
+                                        "${PersianDateHelper.formatToPersianDigits(it)}٪ طوفان"
+                                    } ?: "نامشخص",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = stormRiskBadgeColor,
                                     fontFamily = Vazirmatn,
                                     maxLines = 1
                                 )
-                                Text(
-                                    text = "احتمال بارش: ${PersianDateHelper.formatToPersianDigits(selectedPoint.precipProb)}٪",
-                                    fontSize = 8.5.sp,
-                                    color = getTextColor(0.75f),
-                                    fontFamily = Vazirmatn,
-                                    maxLines = 1
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = selectedPoint.weatherCode?.takeIf { it in 0..99 }?.let {
+                                            WeatherCodeHelper.getPrecipitationTypeIcon(it)
+                                        } ?: WeatherMetricIcons.Cloud,
+                                        contentDescription = null,
+                                        tint = getTextColor(0.75f),
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    Text(
+                                        text = selectedPoint.precipProb?.let {
+                                            "احتمال بارش: ${PersianDateHelper.formatToPersianDigits(it)}٪"
+                                        } ?: "احتمال بارش: نامشخص",
+                                        fontSize = 8.5.sp,
+                                        color = getTextColor(0.75f),
+                                        fontFamily = Vazirmatn,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
@@ -7789,16 +9905,15 @@ fun PressureStormChart(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Card 3: Wind Gusts
-                        val gustsVal = selectedPoint.windGusts.toInt()
-                        val gustsColor = when {
-                            gustsVal >= 65 -> Color(0xFFFF5252)
-                            gustsVal >= 45 -> Color(0xFFFF9100)
-                            else -> getTextColor(0.9f)
-                        }
-                        val gustsStatusStr = when {
-                            gustsVal >= 65 -> "طوفانی و خطرناک"
-                            gustsVal >= 45 -> "تندباد شدید"
-                            else -> "سرعت عادی باد"
+                        val gustsKmh = selectedPoint.windGusts
+                        val gustsVal = gustsKmh?.roundToInt()
+                        val gustsLevel = gustsKmh?.let { RiskPolicy.windGust(it, altitude) }
+                        val gustsColor = RiskPalette.tint(gustsLevel, isDark)
+                        val gustsStatusStr = when (gustsLevel) {
+                            RiskLevel.DANGER -> "طوفانی و خطرناک"
+                            RiskLevel.CAUTION -> "تندباد شدید"
+                            RiskLevel.SAFE -> "سرعت عادی باد"
+                            null -> "نامشخص"
                         }
 
                         Surface(
@@ -7806,7 +9921,7 @@ fun PressureStormChart(
                                 .weight(1f)
                                 .fillMaxHeight(),
                             shape = RoundedCornerShape(10.dp),
-                            color = if (isDark) Color(0xFF182236) else Color.White,
+                            color = innerCardColor,
                             border = BorderStroke(1.dp, getTextColor(0.08f))
                         ) {
                             Column(
@@ -7814,14 +9929,16 @@ fun PressureStormChart(
                                 verticalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = "سرعت تندباد (Gusts)",
+                                    text = "تندباد لحظه‌ای",
                                     fontSize = 9.sp,
                                     color = getTextColor(0.6f),
                                     fontFamily = Vazirmatn,
                                     maxLines = 1
                                 )
                                 Text(
-                                    text = "${PersianDateHelper.formatToPersianDigits(gustsVal)} ک.م/س",
+                                    text = gustsVal?.let {
+                                        "${PersianDateHelper.formatToPersianDigits(it)} ک.م/س"
+                                    } ?: "نامشخص",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = gustsColor,
@@ -7833,22 +9950,21 @@ fun PressureStormChart(
                                     fontSize = 8.5.sp,
                                     color = getTextColor(0.75f),
                                     fontFamily = Vazirmatn,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
 
                         // Card 4: CAPE Index
-                        val capeVal = selectedPoint.cape.toInt()
-                        val capeColor = when {
-                            capeVal >= 500 -> Color(0xFFFF5252)
-                            capeVal >= 150 -> Color(0xFFFF9100)
-                            else -> getTextColor(0.9f)
-                        }
-                        val capeStatusStr = when {
-                            capeVal >= 500 -> "ریسک بالا صاعقه"
-                            capeVal >= 150 -> "ناپایدار موضعی"
-                            else -> "جو کاملاً پایدار"
+                        val capeVal = selectedPoint.cape?.toInt()
+                        val capeLevel = selectedPoint.cape?.let { RiskPolicy.cape(it) }
+                        val capeColor = RiskPalette.tint(capeLevel, isDark)
+                        val capeStatusStr = when (capeLevel) {
+                            RiskLevel.DANGER -> "ریسک بالا صاعقه"
+                            RiskLevel.CAUTION -> "ناپایداری موضعی"
+                            RiskLevel.SAFE -> "جو کاملاً پایدار"
+                            null -> "نامشخص"
                         }
 
                         Surface(
@@ -7856,7 +9972,7 @@ fun PressureStormChart(
                                 .weight(1f)
                                 .fillMaxHeight(),
                             shape = RoundedCornerShape(10.dp),
-                            color = if (isDark) Color(0xFF182236) else Color.White,
+                            color = innerCardColor,
                             border = BorderStroke(1.dp, getTextColor(0.08f))
                         ) {
                             Column(
@@ -7871,7 +9987,9 @@ fun PressureStormChart(
                                     maxLines = 1
                                 )
                                 Text(
-                                    text = "${PersianDateHelper.formatToPersianDigits(capeVal)} J/kg",
+                                    text = capeVal?.let {
+                                        "${PersianDateHelper.formatToPersianDigits(it)} J/kg"
+                                    } ?: "نامشخص",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = capeColor,
@@ -7883,7 +10001,8 @@ fun PressureStormChart(
                                     fontSize = 8.5.sp,
                                     color = getTextColor(0.75f),
                                     fontFamily = Vazirmatn,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -7891,21 +10010,19 @@ fun PressureStormChart(
 
                     // Mountaineering Safety Advisory Banner
                     Spacer(modifier = Modifier.height(10.dp))
-                    val hourAdvisory = when {
-                        isHourDanger -> 
-                            "⛔ هشدار صعود: جو بسیار ناپایدار است. صعود به خط‌الرأس در این ساعت خطر صاعقه و سقوط دارد."
-                        isHourCaution -> 
-                            "⚠️ احتیاط کوهنوردی: احتمال پدیده‌های ناگهانی جوی یا افزایش باد وجود دارد. پناهگاه‌ها را مدنظر داشته باشید."
-                        else -> 
-                            "✅ شرایط مساعد کوهنوردی: فشار جو متعادل و ریسک طوفان در این ساعت پایین است."
+                    val hourAdvisory = when (selectedLevel) {
+                        RiskLevel.DANGER ->
+                            "هشدار صعود: شرایط جوی این ساعت پرخطر است؛ احتمال تندباد شدید، ناپایداری و صاعقه وجود دارد. صعود به خط‌الرأس توصیه نمی‌شود."
+                        RiskLevel.CAUTION ->
+                            "احتیاط کوهنوردی: احتمال تندباد، ناپایداری یا پدیده‌های ناگهانی جوی وجود دارد. پناهگاه‌ها را مدنظر داشته باشید."
+                        RiskLevel.SAFE ->
+                            "شرایط مساعد کوهنوردی: فشار جو متعادل و ریسک طوفان در این ساعت پایین است."
+                        null ->
+                            "برای این ساعت داده‌های کافی فشار، طوفان یا باد ثبت نشده است؛ ارزیابی را با اطلاعات میدانی تکمیل کنید."
                     }
 
-                    val advisoryBg = stormRiskBadgeColor.copy(alpha = 0.12f)
-                    val advisoryTxtColor = when {
-                        isHourDanger -> Color(0xFFFF5252)
-                        isHourCaution -> Color(0xFFFF9100)
-                        else -> Color(0xFF00E676)
-                    }
+                    val advisoryBg = selectedTone.container
+                    val advisoryTxtColor = selectedTone.tint
 
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -7935,66 +10052,36 @@ fun AtmosphereGridTile(
     value: String,
     hint: String,
     tagText: String,
-    tagColor: Color
-
+    tagLevel: RiskLevel?,
+    modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.background.isDark
-    val finalTagColor = remember(tagColor, isDark) {
-        if (isDark) {
-            tagColor
-        } else {
-            val r = tagColor.red
-            val g = tagColor.green
-            val b = tagColor.blue
-            when {
-                // Neon Cyan / Ice Blue -> Deep Teal
-                g > 0.75f && b > 0.85f && r < 0.2f -> Color(0xFF006D77)
-                // Neon Green -> Forest Green
-                g > 0.85f && r < 0.2f -> Color(0xFF15803D)
-                // Yellow / Bright Amber -> Dark Gold/Orange
-                r > 0.85f && g > 0.75f && b < 0.4f -> Color(0xFFB45309)
-                // Orange -> Dark Amber/Red-Orange
-                r > 0.85f && g > 0.5f && b < 0.2f -> Color(0xFFC2410C)
-                // Red / Pink-Red -> Dark Crimson
-                r > 0.85f && g < 0.4f && b < 0.4f -> Color(0xFFB91C1C)
-                // Soft Silver Slate
-                r > 0.5f && g > 0.6f && b > 0.61f && r < 0.8f -> Color(0xFF374151)
-                else -> {
-                    val luminance = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                    if (luminance > 0.6f) {
-                        Color(r * 0.5f, g * 0.5f, b * 0.5f, tagColor.alpha)
-                    } else {
-                        tagColor
-                    }
-                }
-            }
-        }
-    }
+    val tagTone = RiskPalette.tone(tagLevel, isDark)
 
     Card(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 138.dp),
+            .heightIn(min = 128.dp),
         shape = RoundedCornerShape(18.dp),
-        border = getCardBorderStroke(),
+        border = BorderStroke(1.dp, tagTone.border),
         colors = CardDefaults.cardColors(
             containerColor = getCardBgColor(Color(0xFF0C101B))
         )
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // High-fidelity status visual accent strip
+            // Status accent strip anchored to the reading edge
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .width(3.5.dp)
-                    .background(finalTagColor.copy(alpha = 0.85f))
+                    .background(tagTone.tint.copy(alpha = 0.9f))
                     .align(Alignment.CenterStart)
             )
 
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                    .padding(start = 14.dp, end = 12.dp, top = 11.dp, bottom = 11.dp),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Column {
@@ -8002,18 +10089,26 @@ fun AtmosphereGridTile(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = title,
-                            tint = finalTagColor,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(tagTone.track),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = tagTone.tint,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(7.dp))
                         Text(
                             text = title,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            color = getTextColor(0.55f),
+                            color = getTextColor(0.58f),
                             maxLines = 1,
                             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
@@ -8023,32 +10118,33 @@ fun AtmosphereGridTile(
                         text = value,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Black,
-                        color = getTextColor(),
+                        color = getTextColor(0.96f),
                         maxLines = 1,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = hint,
                         fontSize = 9.sp,
-                        color = getTextColor(0.4f),
-                        modifier = Modifier.padding(top = 2.dp),
-                        maxLines = 1,
+                        color = getTextColor(0.44f),
+                        lineHeight = 12.sp,
+                        maxLines = 2,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
                 }
-                
+
                 Surface(
                     shape = RoundedCornerShape(100),
-                    color = finalTagColor.copy(alpha = 0.08f),
-                    border = BorderStroke(1.dp, finalTagColor.copy(alpha = 0.15f)),
+                    color = tagTone.container,
+                    border = BorderStroke(1.dp, tagTone.border),
                     modifier = Modifier.align(Alignment.Start)
                 ) {
                     Text(
                         text = tagText,
                         fontSize = 8.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        color = finalTagColor,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                        color = tagTone.tint,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                         maxLines = 1,
                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
@@ -8075,24 +10171,40 @@ data class MoonStats(
     val isInSky: Boolean,
     val stateText: String,
     val intensity: String,
-    val intensityColor: Color,
+    val intensityLevel: RiskLevel?,
     val isValid: Boolean = true,
     val ageDays: Double = 0.0,
     val effectiveIlluminationPercent: Double = 0.0,
     val currentAltitude: Double = 0.0
 )
 
+private fun unavailableMoonStats(): MoonStats = MoonStats(
+    phaseName = "فاز ماه نامشخص",
+    phaseSymbol = "—",
+    illuminationPercent = Double.NaN,
+    moonrise = "نامشخص",
+    moonset = "نامشخص",
+    isInSky = false,
+    stateText = "داده نجومی ماه نامشخص است",
+    intensity = "داده نجومی ماه نامشخص است",
+    intensityLevel = null,
+    isValid = false,
+    ageDays = Double.NaN,
+    effectiveIlluminationPercent = Double.NaN,
+    currentAltitude = Double.NaN
+)
+
 data class DaylightReport(
     val status: String,
     val message: String,
-    val color: Color,
+    val riskLevel: RiskLevel?,
     val isDaylight: Boolean
 )
 
 data class AlpineWindowReport(
     val status: String,
     val message: String,
-    val color: Color,
+    val riskLevel: RiskLevel?,
     val icon: androidx.compose.ui.graphics.vector.ImageVector,
     val currentProgress: Float,
     val totalDurationText: String,
@@ -8128,6 +10240,160 @@ private fun isHourInInterval(h: Double, start: Double, end: Double): Boolean {
     }
 }
 
+/**
+ * Normalizes the current observation for the mountaineering/alpine dispatch.
+ * `current` is altitude-adjusted but still encoded in the API response units,
+ * so imperial payloads must be converted before comparing or displaying.
+ */
+internal data class AlpineHazardInputs(
+    val tempC: Double?,
+    val windSpeedKmh: Double?,
+    val windGustKmh: Double?,
+    val capeJkg: Double?,
+    val isWindHazard: Boolean,
+    val isColdHazard: Boolean,
+    val isConvectiveHazard: Boolean,
+    val isWeatherHazard: Boolean,
+    val hasUnknownCriticalWeather: Boolean = false
+)
+
+internal fun resolveAlpineHazardInputs(
+    current: com.example.data.remote.CurrentWeather,
+    hourly: com.example.data.remote.HourlyData?,
+    units: com.example.data.remote.WeatherUnits? = null,
+    altitudeM: Int = 0
+): AlpineHazardInputs {
+    val tempUnit = units?.temperature2m ?: "°C"
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val gustUnit = units?.windGusts10m ?: windUnit
+
+    val tempC = MountaineeringHelper.normalizeTemperatureOrNull(current.temperature2m, tempUnit)
+    val windSpeedKmh = MountaineeringHelper.normalizeWindSpeedOrNull(current.windSpeed10m, windUnit)
+    val windGustKmh = MountaineeringHelper.normalizeWindSpeedOrNull(current.windGusts10m, gustUnit)
+    val weatherCode = WeatherCodeHelper.normalizeWeatherCode(current.weatherCode)
+
+    val hourPrefix = current.time.takeIf { it.length >= 13 }?.take(13)
+    val currentHourIdx = if (hourPrefix != null && hourly != null) {
+        hourly.time.indexOfFirst { it.startsWith(hourPrefix) }
+    } else -1
+    val capeJkg = if (current.cape != null) {
+        // Present-but-corrupt current CAPE stays unknown instead of being
+        // masked by the matching hourly slot.
+        MountaineeringHelper.sanitizeCapeOrNull(current.cape)
+    } else {
+        MountaineeringHelper.sanitizeCapeOrNull(hourly?.cape?.getOrNull(currentHourIdx))
+    }
+
+    // Shared altitude-aware wind/cold thresholds; convective instability at the
+    // CAPE caution threshold or an explicit WMO thunderstorm code is treated as
+    // a hazard inside the alpine golden window.
+    val isWindHazard = RiskPolicy.windOrNull(
+        speedKmh = windSpeedKmh,
+        gustsKmh = windGustKmh,
+        altitudeM = altitudeM
+    ) == RiskLevel.DANGER
+    val isColdHazard = RiskPolicy.coldAirOrNull(tempC) == RiskLevel.DANGER
+    val isConvectiveHazard = RiskPolicy.thunderOrNull(weatherCode) == RiskLevel.DANGER ||
+        (capeJkg != null && RiskPolicy.capeOrNull(capeJkg) != RiskLevel.SAFE)
+    val isWeatherHazard = isWindHazard || isColdHazard || isConvectiveHazard
+    // Missing/corrupt temperature, sustained wind, weather code or an explicit
+    // corrupt gust means the safety of the alpine window cannot be certified.
+    // A missing CAPE observation alone stays non-blocking (legacy contract).
+    val hasUnknownCriticalWeather = tempC == null ||
+        windSpeedKmh == null ||
+        weatherCode == WeatherCodeHelper.UNKNOWN_CODE ||
+        (current.windGusts10m != null && windGustKmh == null)
+    return AlpineHazardInputs(
+        tempC = tempC,
+        windSpeedKmh = windSpeedKmh,
+        windGustKmh = windGustKmh,
+        capeJkg = capeJkg,
+        isWindHazard = isWindHazard,
+        isColdHazard = isColdHazard,
+        isConvectiveHazard = isConvectiveHazard,
+        isWeatherHazard = isWeatherHazard,
+        hasUnknownCriticalWeather = hasUnknownCriticalWeather
+    )
+}
+
+internal data class AlpineWindowGeometry(
+    val startUTC: Double,
+    val endUTC: Double,
+    val durationHours: Double
+)
+
+/**
+ * Computes the alpine golden window (start = sunrise - 2h, end = sunset - 4h).
+ * Returns `null` when the day is too short for a positive-length window instead
+ * of wrapping a negative interval into a bogus ~24h safe window.
+ */
+internal fun resolveAlpineWindowGeometry(
+    riseUTC: Double?,
+    setUTC: Double?
+): AlpineWindowGeometry? {
+    if (riseUTC == null || setUTC == null || !riseUTC.isFinite() || !setUTC.isFinite()) return null
+    val daylightHours = ((setUTC - riseUTC) % 24.0 + 24.0) % 24.0
+    val durationHours = daylightHours - 2.0
+    if (durationHours <= 0.0) return null
+    val startUTC = ((riseUTC - 2.0) % 24.0 + 24.0) % 24.0
+    val endUTC = ((setUTC - 4.0) % 24.0 + 24.0) % 24.0
+    return AlpineWindowGeometry(startUTC, endUTC, durationHours)
+}
+
+/** Rounds a duration to whole minutes, carrying 60 minutes into the next hour. */
+internal fun splitRoundedHoursMinutes(durationHours: Double): Pair<Int, Int> {
+    if (!durationHours.isFinite() || durationHours <= 0.0) return 0 to 0
+    val totalMinutes = kotlin.math.round(durationHours * 60.0).toLong()
+    return (totalMinutes / 60L).toInt() to (totalMinutes % 60L).toInt()
+}
+
+/**
+ * Observation-based day/night fallback used when astronomical sun times are
+ * unavailable. Missing/invalid `is_day` stays `null` instead of assuming a
+ * fabricated 06:00–18:00 local window.
+ */
+internal fun resolveObservedIsDay(
+    current: com.example.data.remote.CurrentWeather,
+    hourly: com.example.data.remote.HourlyData?,
+    offsetHours: Double
+): Boolean? {
+    current.isDay?.takeIf { it == 0 || it == 1 }?.let { return it == 1 }
+    val idx = MountaineeringHelper.findHourlyIndexForCurrent(current, hourly, offsetHours)
+    if (idx < 0) return null
+    return hourly?.isDay?.getOrNull(idx)?.takeIf { it == 0 || it == 1 }?.let { it == 1 }
+}
+
+/**
+ * Current daylight state with neutral unknown handling. When NOAA sun times
+ * are usable they decide; polar day/night flags are explicit; otherwise only
+ * an observed `is_day` value is trusted. Returns `null` when none is available.
+ */
+internal fun resolveCurrentDaylight(
+    sunTimesUsable: Boolean,
+    sunriseUTC: Double?,
+    sunsetUTC: Double?,
+    currentHourUTC: Double,
+    isPolarDay: Boolean,
+    isPolarNight: Boolean,
+    observedIsDay: Boolean?
+): Boolean? {
+    if (sunTimesUsable) {
+        if (sunriseUTC == null || sunsetUTC == null || !sunriseUTC.isFinite() ||
+            !sunsetUTC.isFinite() || !currentHourUTC.isFinite()
+        ) return null
+        return if (sunriseUTC < sunsetUTC) {
+            currentHourUTC >= sunriseUTC && currentHourUTC < sunsetUTC
+        } else {
+            currentHourUTC >= sunriseUTC || currentHourUTC < sunsetUTC
+        }
+    }
+    return when {
+        isPolarDay -> true
+        isPolarNight -> false
+        else -> observedIsDay
+    }
+}
+
 @Composable
 fun MountaineeringStatsSection(
     current: com.example.data.remote.CurrentWeather,
@@ -8135,6 +10401,7 @@ fun MountaineeringStatsSection(
     daily: com.example.data.remote.DailyData?,
     hourly: com.example.data.remote.HourlyData?,
     mountain: com.example.data.local.MountainEntity,
+    units: com.example.data.remote.WeatherUnits? = null,
     apiUtcOffsetSeconds: Int? = null,
     minuteTick: Long = 0L
 ) {
@@ -8167,14 +10434,18 @@ fun MountaineeringStatsSection(
                 longitude = mountain.longitude
             )
             val localHour = (currentHourUTC + peakOffset + 24.0) % 24.0
-            val formatted = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(localHour)
-            val persianTime = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formatted)
-            val offsetSign = if (peakOffset >= 0) "+" else ""
-            val formattedOffset = String.format(java.util.Locale.US, "%.1f", peakOffset)
-            val offsetPersian = "\u200E$offsetSign" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedOffset)
-            "ساعت محلی قله: $persianTime (UTC$offsetPersian)"
+            if (peakOffset.isFinite() && localHour.isFinite()) {
+                val formatted = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(localHour)
+                val persianTime = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formatted)
+                val offsetSign = if (peakOffset >= 0) "+" else ""
+                val formattedOffset = String.format(java.util.Locale.US, "%.1f", peakOffset)
+                val offsetPersian = "\u200E$offsetSign" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedOffset)
+                "ساعت محلی قله: $persianTime (UTC$offsetPersian)"
+            } else {
+                "ساعت محلی قله: نامشخص"
+            }
         } catch (e: Exception) {
-            "خطا در محاسبه ساعت"
+            "ساعت محلی قله: نامشخص"
         }
     }
     
@@ -8232,88 +10503,119 @@ fun MountaineeringStatsSection(
         }
     }
 
-    val nauticalDawnLocal = remember(twilightTimesUTC, peakOffsetHours) {
-        twilightTimesUTC?.nauticalDawnUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+    val isPolarDay = sunTimesUTC?.isAlwaysAbove == true
+    val isPolarNight = sunTimesUTC?.isAlwaysBelow == true
+    val sunTimesUsable = sunTimesUTC != null &&
+        !sunTimesUTC.isAlwaysBelow &&
+        !sunTimesUTC.isAlwaysAbove &&
+        sunTimesUTC.sunriseUTC?.isFinite() == true &&
+        sunTimesUTC.sunsetUTC?.isFinite() == true
+
+    val alpineGeometry = remember(sunTimesUTC, sunTimesUsable) {
+        if (sunTimesUsable) {
+            resolveAlpineWindowGeometry(sunTimesUTC?.sunriseUTC, sunTimesUTC?.sunsetUTC)
+        } else null
     }
-    val nauticalDawnPersian = remember(nauticalDawnLocal) {
-        nauticalDawnLocal?.let {
-            "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(
-                com.example.ui.util.AstronomicalCalculator.formatFractionalHour(it)
+    val hasAlpineWindow = alpineGeometry != null
+
+    val sunriseLocal: Double? = remember(sunTimesUTC, sunTimesUsable, peakOffsetHours) {
+        if (sunTimesUsable) {
+            sunTimesUTC?.sunriseUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+        } else null
+    }
+
+    val sunsetLocal: Double? = remember(sunTimesUTC, sunTimesUsable, peakOffsetHours) {
+        if (sunTimesUsable) {
+            sunTimesUTC?.sunsetUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+        } else null
+    }
+
+    val dawnLocal: Double? = remember(twilightTimesUTC, peakOffsetHours, sunriseLocal) {
+        twilightTimesUTC?.nauticalDawnUTC?.takeIf { it.isFinite() }
+            ?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+            ?: sunriseLocal?.let { (it - 0.8 + 24.0) % 24.0 }
+    }
+    val duskLocal: Double? = remember(twilightTimesUTC, peakOffsetHours, sunsetLocal) {
+        twilightTimesUTC?.nauticalDuskUTC?.takeIf { it.isFinite() }
+            ?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+            ?: sunsetLocal?.let { (it + 0.8) % 24.0 }
+    }
+    val dawnPersian = remember(dawnLocal, isPolarDay, isPolarNight, sunTimesUsable) {
+        when {
+            isPolarDay -> "روشن دائم"
+            isPolarNight -> "تاریک دائم"
+            !sunTimesUsable || dawnLocal == null -> "نامشخص"
+            else -> "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(
+                com.example.ui.util.AstronomicalCalculator.formatFractionalHour(dawnLocal!!)
             )
-        } ?: "--:--"
+        }
     }
-
-    val sunriseLocal = remember(sunTimesUTC, peakOffsetHours) {
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
-            val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-            ((riseUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
-        } else {
-            6.0
+    val duskPersian = remember(duskLocal, isPolarDay, isPolarNight, sunTimesUsable) {
+        when {
+            isPolarDay -> "روشن دائم"
+            isPolarNight -> "تاریک دائم"
+            !sunTimesUsable || duskLocal == null -> "نامشخص"
+            else -> "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(
+                com.example.ui.util.AstronomicalCalculator.formatFractionalHour(duskLocal!!)
+            )
         }
     }
 
-    val sunsetLocal = remember(sunTimesUTC, peakOffsetHours) {
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
-            val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
-            ((setUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
-        } else {
-            18.0
-        }
-    }
-
-    val alpineStartLocal = remember(sunriseLocal) {
+    val alpineStartLocal: Double? = remember(sunriseLocal) {
         // همراستا با alpineReport: شروع پنجره = طلوع − ۲ ساعت
-        (sunriseLocal - 2.0 + 24.0) % 24.0
+        sunriseLocal?.let { (it - 2.0 + 24.0) % 24.0 }
     }
 
-    val alpineEndLocal = remember(sunsetLocal) {
+    val alpineEndLocal: Double? = remember(sunsetLocal) {
         // همراستا با alpineReport: پایان پنجره = غروب − ۴ ساعت
-        (sunsetLocal - 4.0 + 24.0) % 24.0
+        sunsetLocal?.let { (it - 4.0 + 24.0) % 24.0 }
     }
 
     val currentHourLocal = remember(currentHourUTC, peakOffsetHours) {
         ((currentHourUTC + peakOffsetHours + 24.0) % 24.0).toFloat()
     }
     
-    val calculationPrecisionText = if (sunTimesUTC != null) "دقیق (NOAA)" else "تخمینی (خطا)"
-    val calculationPrecisionColor = if (sunTimesUTC != null) Color(0xFF00FF87) else Color(0xFFFFD54F)
+    val hasAstronomicalData = sunTimesUTC != null && (sunTimesUsable || isPolarDay || isPolarNight)
+    val calculationPrecisionText = if (hasAstronomicalData) "دقیق (NOAA)" else "نامشخص (داده نجومی ناقص)"
+    val calculationPrecisionLevel: RiskLevel? =
+        if (hasAstronomicalData) RiskLevel.SAFE else null
+    val calculationPrecisionColor = RiskPalette.tint(calculationPrecisionLevel, isDark)
 
-    val isCurrentlyDaylight = remember(sunTimesUTC, currentHourUTC) {
-        if (sunTimesUTC != null) {
-            if (sunTimesUTC.isAlwaysAbove) {
-                true
-            } else if (sunTimesUTC.isAlwaysBelow) {
-                false
-            } else {
-                val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-                val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
-                if (riseUTC < setUTC) {
-                    currentHourUTC >= riseUTC && currentHourUTC < setUTC
-                } else {
-                    currentHourUTC >= riseUTC || currentHourUTC < setUTC
-                }
-            }
-        } else {
-            // sunTimesUTC==null فقط وقتی رخ میدهد که خود calculateSunriseSunsetUTC
-            // خطا کرده باشد؛ اینجا از آفست قله (نه منطقه دستگاه) استفاده میکنیم
-            // تا وضعیت روز/شب همیشه متعلق به قله باشد نه گوشی کاربر.
-            val peakLocalHour = (currentHourUTC + peakOffsetHours + 24.0) % 24.0
-            peakLocalHour >= 6.0 && peakLocalHour < 18.0
-        }
+    val observedIsDay = remember(current, hourly, peakOffsetHours) {
+        resolveObservedIsDay(current, hourly, peakOffsetHours)
     }
 
-    val sunStats = remember(sunTimesUTC, peakOffsetHours) {
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
-            val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-            val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
+    val isCurrentlyDaylight: Boolean? = remember(
+        sunTimesUTC,
+        sunTimesUsable,
+        currentHourUTC,
+        isPolarDay,
+        isPolarNight,
+        observedIsDay
+    ) {
+        resolveCurrentDaylight(
+            sunTimesUsable = sunTimesUsable,
+            sunriseUTC = sunTimesUTC?.sunriseUTC,
+            sunsetUTC = sunTimesUTC?.sunsetUTC,
+            currentHourUTC = currentHourUTC,
+            isPolarDay = isPolarDay,
+            isPolarNight = isPolarNight,
+            observedIsDay = observedIsDay
+        )
+    }
+
+    val sunStats = remember(sunTimesUTC, sunTimesUsable, peakOffsetHours) {
+        if (sunTimesUsable && sunTimesUTC?.sunriseUTC != null && sunTimesUTC.sunsetUTC != null) {
+            val riseUTC = sunTimesUTC.sunriseUTC
+            val setUTC = sunTimesUTC.sunsetUTC
             
             val peakSunriseHour = ((riseUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
             val peakSunsetHour = ((setUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
             
-            val totalDaylightHours = if (setUTC > riseUTC) setUTC - riseUTC else (setUTC + 24.0) - riseUTC
-            val daylightH = totalDaylightHours.toInt()
-            val daylightM = Math.round((totalDaylightHours - daylightH) * 60.0).toInt() % 60
+            val totalDaylightHours = ((setUTC - riseUTC) % 24.0 + 24.0) % 24.0
+            val (daylightH, daylightM) = splitRoundedHoursMinutes(totalDaylightHours)
             
+            val geometry = resolveAlpineWindowGeometry(riseUTC, setUTC)
             val peakAlpineStartHour = (peakSunriseHour - 2.0 + 24.0) % 24.0
             val peakAlpineEndHour = (peakSunsetHour - 4.0 + 24.0) % 24.0
             
@@ -8322,8 +10624,16 @@ fun MountaineeringStatsSection(
             val formattedAlpineStart = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(peakAlpineStartHour)
             val formattedAlpineEnd = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(peakAlpineEndHour)
             
-            val alpineStartP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineStart)
-            val alpineEndP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineEnd)
+            val alpineStartP = if (geometry != null) {
+                "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineStart)
+            } else {
+                "غیرقابل اجرا"
+            }
+            val alpineEndP = if (geometry != null) {
+                "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineEnd)
+            } else {
+                "غیرقابل اجرا"
+            }
             val sunriseP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedSunrise)
             val sunsetP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedSunset)
             val totalDaylightP = "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(daylightH)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(daylightM)} دقیقه"
@@ -8341,8 +10651,8 @@ fun MountaineeringStatsSection(
                     sunrisePersian = "روشن دائم",
                     sunsetPersian = "روشن دائم",
                     totalDaylightPersian = "۲۴ ساعت روشنایی مداوم قطبی",
-                    alpineStartPersian = "شروع دلخواه",
-                    alpineEndPersian = "پایان دلخواه"
+                    alpineStartPersian = "غیرقابل اجرا",
+                    alpineEndPersian = "غیرقابل اجرا"
                 )
             } else if (sunTimesUTC?.isAlwaysBelow == true) {
                 DailySunStats(
@@ -8354,11 +10664,11 @@ fun MountaineeringStatsSection(
                 )
             } else {
                 DailySunStats(
-                    sunrisePersian = "خطا",
-                    sunsetPersian = "خطا",
-                    totalDaylightPersian = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
-                    alpineStartPersian = "خطا",
-                    alpineEndPersian = "خطا"
+                    sunrisePersian = "نامشخص",
+                    sunsetPersian = "نامشخص",
+                    totalDaylightPersian = "داده نجومی کافی برای محاسبه مدت روشنایی روز در دسترس نیست",
+                    alpineStartPersian = "نامشخص",
+                    alpineEndPersian = "نامشخص"
                 )
             }
         }
@@ -8370,29 +10680,15 @@ fun MountaineeringStatsSection(
     val alpineStartPersian = sunStats.alpineStartPersian
     val alpineEndPersian = sunStats.alpineEndPersian
 
-    val currentProgressPercent = remember(sunTimesUTC, currentHourUTC, isCurrentlyDaylight) {
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
-            val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-            val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
-            if (isCurrentlyDaylight) {
-                val totalDayUTC = if (setUTC > riseUTC) setUTC - riseUTC else (setUTC + 24.0) - riseUTC
-                val elapsedUTC = if (currentHourUTC >= riseUTC) currentHourUTC - riseUTC else (currentHourUTC + 24.0) - riseUTC
-                (elapsedUTC / totalDayUTC).toFloat().coerceIn(0.0f, 1.0f)
-            } else {
-                0.0f
-            }
-        } else {
-            0.5f
-        }
-    }
-
-    val daylightReport = remember(sunTimesUTC, currentHourUTC, isCurrentlyDaylight, isDark) {
-        if (sunTimesUTC == null) {
+    val daylightReport = remember(sunTimesUTC, sunTimesUsable, currentHourUTC, isCurrentlyDaylight) {
+        if (sunTimesUTC == null || (!sunTimesUTC.isAlwaysAbove && !sunTimesUTC.isAlwaysBelow && !sunTimesUsable)) {
             return@remember DaylightReport(
-                status = "خطا در پایش",
-                message = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
-                isDaylight = false
+                status = "وضعیت روشنایی نامشخص",
+                message = "داده‌های زمان طلوع و غروب خورشید در دسترس نیست؛ وضعیت روشنایی روز قابل محاسبه دقیق نیست.",
+                riskLevel = isCurrentlyDaylight?.let {
+                    RiskPolicy.daylight(isAvailable = true, isCurrentlyDaylight = it)
+                },
+                isDaylight = isCurrentlyDaylight == true
             )
         }
         
@@ -8400,7 +10696,7 @@ fun MountaineeringStatsSection(
             return@remember DaylightReport(
                 status = "روز قطبی مداوم",
                 message = "خورشید در این تاریخ ۲۴ ساعته بالای افق است. روشنایی دائم برقرار است.",
-                color = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D),
+                riskLevel = RiskPolicy.daylight(isAvailable = true, isPolarDay = true),
                 isDaylight = true
             )
         }
@@ -8408,22 +10704,37 @@ fun MountaineeringStatsSection(
             return@remember DaylightReport(
                 status = "شب قطبی مداوم",
                 message = "خورشید در این تاریخ طلوع نمی‌کند. تاریکی دائم برقرار است.",
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                riskLevel = RiskPolicy.daylight(isAvailable = true, isPolarNight = true),
                 isDaylight = false
             )
         }
 
-        val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-        val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
+        val riseUTC = sunTimesUTC.sunriseUTC
+        val setUTC = sunTimesUTC.sunsetUTC
+        if (riseUTC == null || setUTC == null || !riseUTC.isFinite() || !setUTC.isFinite()) {
+            return@remember DaylightReport(
+                status = "وضعیت روشنایی نامشخص",
+                message = "داده‌های زمان طلوع و غروب خورشید ناقص است؛ وضعیت روشنایی روز قابل محاسبه دقیق نیست.",
+                riskLevel = isCurrentlyDaylight?.let {
+                    RiskPolicy.daylight(isAvailable = true, isCurrentlyDaylight = it)
+                },
+                isDaylight = isCurrentlyDaylight == true
+            )
+        }
+        val currentDaylight = isCurrentlyDaylight ?: return@remember DaylightReport(
+            status = "وضعیت روشنایی نامشخص",
+            message = "وضعیت روشنایی روز از داده‌های موجود قابل تعیین نیست.",
+            riskLevel = null,
+            isDaylight = false
+        )
         
-        if (isCurrentlyDaylight) {
+        if (currentDaylight) {
             val remainingHours = if (currentHourUTC < setUTC) {
                 setUTC - currentHourUTC
             } else {
                 (setUTC + 24.0) - currentHourUTC
             }
-            val h = remainingHours.toInt()
-            val m = Math.round((remainingHours - h) * 60.0).toInt() % 60
+            val (h, m) = splitRoundedHoursMinutes(remainingHours)
             val timeStr = if (h > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(h)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(m)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(m)} دقیقه"
             
             val shadowWarning = if (remainingHours <= 1.0) {
@@ -8439,11 +10750,11 @@ fun MountaineeringStatsSection(
             DaylightReport(
                 status = "روشنایی روز برقرار است",
                 message = "$timeStr تا غروب آفتاب و تاریک شدن جبهه صعود باقی مانده است.\n$advice",
-                color = if (remainingHours < 3.0) {
-                    if (isDark) Color(0xFFFF9100) else Color(0xFFC2410C)
-                } else {
-                    if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                },
+                riskLevel = RiskPolicy.daylight(
+                    isAvailable = true,
+                    isCurrentlyDaylight = true,
+                    remainingDaylightHours = remainingHours
+                ),
                 isDaylight = true
             )
         } else {
@@ -8452,8 +10763,7 @@ fun MountaineeringStatsSection(
             } else {
                 (riseUTC + 24.0) - currentHourUTC
             }
-            val h = remainingHours.toInt()
-            val m = Math.round((remainingHours - h) * 60.0).toInt() % 60
+            val (h, m) = splitRoundedHoursMinutes(remainingHours)
             val timeStr = if (h > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(h)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(m)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(m)} دقیقه"
             
             val isPostSunset = if (riseUTC < setUTC) currentHourUTC >= setUTC else (currentHourUTC >= setUTC && currentHourUTC < riseUTC)
@@ -8462,31 +10772,66 @@ fun MountaineeringStatsSection(
             DaylightReport(
                 status = nightStatus,
                 message = "آفتاب غروب کرده و تاریکی شب حاکم است. $timeStr تا شروع روشنایی روز و جلای جبهه صعود باقی مانده است.",
-                color = if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309),
+                riskLevel = RiskPolicy.daylight(isAvailable = true, isCurrentlyDaylight = false),
                 isDaylight = false
             )
         }
     }
 
-    val currentWindSpeed = current.windSpeed10m ?: 0.0
-    val currentWindGusts = current.windGusts10m ?: 0.0
-    val currentTemp = current.temperature2m ?: 0.0
-    val currentCape = current.cape ?: hourly?.cape?.getOrNull(
-        hourly.time.indexOfFirst { it.startsWith(current.time.take(13)) }.coerceAtLeast(0)
-    ) ?: 0.0
+    val hazardInputs = remember(current, hourly, units, altitude) {
+        resolveAlpineHazardInputs(current, hourly, units, altitude)
+    }
+    val currentWindSpeed = hazardInputs.windSpeedKmh
+    val currentWindGusts = hazardInputs.windGustKmh
+    val currentTemp = hazardInputs.tempC
+    val currentCape = hazardInputs.capeJkg
     // اسکیل §21: کد ۹۵ (طوفان تندری) و کدهای ۹۶/۹۹ (با تگرگ) مخاطرهی حیاتیاند
     // حتی با باد ملایم؛ بدون این گارد، پنجره طلایی برای ساعت طوفانی «ایمن» رندر میشد.
-    val isConvectiveHazard = current.weatherCode in listOf(95, 96, 99) || currentCape >= 400.0
-    val isWeatherHazardInAlpine = currentWindSpeed >= 38.0 || currentWindGusts >= 55.0 ||
-        currentTemp <= -20.0 || isConvectiveHazard
+    val isConvectiveHazard = hazardInputs.isConvectiveHazard
+    val isWeatherHazardInAlpine = hazardInputs.isWeatherHazard
+    val hasUnknownCriticalWeather = hazardInputs.hasUnknownCriticalWeather
 
-    val alpineReport = remember(sunTimesUTC, currentHourUTC, isDark, isWeatherHazardInAlpine, currentWindSpeed, currentTemp, current.weatherCode, currentCape) {
-        if (sunTimesUTC == null || sunTimesUTC.isAlwaysBelow || sunTimesUTC.isAlwaysAbove) {
-            val errMsg = if (sunTimesUTC == null) "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید." else "محاسبات فنی به علت موقعیت قطبی در دسترس نیست."
+    val alpineReport = remember(
+        sunTimesUTC,
+        sunTimesUsable,
+        alpineGeometry,
+        currentHourUTC,
+        altitude,
+        hazardInputs.isWindHazard,
+        hazardInputs.isColdHazard,
+        isWeatherHazardInAlpine,
+        hasUnknownCriticalWeather,
+        currentWindSpeed,
+        currentWindGusts,
+        currentTemp,
+        current.weatherCode,
+        currentCape
+    ) {
+        if (!sunTimesUsable) {
+            val errMsg = if (sunTimesUTC == null) {
+                "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید."
+            } else if (sunTimesUTC.isAlwaysBelow || sunTimesUTC.isAlwaysAbove) {
+                "محاسبات فنی به علت موقعیت قطبی در دسترس نیست."
+            } else {
+                "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید."
+            }
             return@remember AlpineWindowReport(
                 status = "خطا در پایش بازه آلپاین",
                 message = errMsg,
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                riskLevel = RiskPolicy.alpineWindow(isAvailable = false),
+                icon = Icons.Default.Info,
+                currentProgress = 0.0f,
+                totalDurationText = "--",
+                isInside = false
+            )
+        }
+
+        val geometry = alpineGeometry
+        if (geometry == null) {
+            return@remember AlpineWindowReport(
+                status = "بازه آلپاین در این روز وجود ندارد",
+                message = "طول روز برای تشکیل پنجره آلپاین (حداقل ۲ ساعت روشنایی) کافی نیست؛ صعود در این تاریخ ایمن نیست.",
+                riskLevel = RiskPolicy.alpineWindow(isAvailable = false),
                 icon = Icons.Default.Info,
                 currentProgress = 0.0f,
                 totalDurationText = "--",
@@ -8494,15 +10839,10 @@ fun MountaineeringStatsSection(
             )
         }
         
-        val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-        val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
-        
-        val alpineStartUTC = (riseUTC - 2.0 + 24.0) % 24.0
-        val alpineEndUTC = (setUTC - 4.0 + 24.0) % 24.0
-        
-        val totalAlpineHours = if (alpineEndUTC > alpineStartUTC) alpineEndUTC - alpineStartUTC else (alpineEndUTC + 24.0) - alpineStartUTC
-        val durationH = totalAlpineHours.toInt()
-        val durationM = Math.round((totalAlpineHours - durationH) * 60.0).toInt() % 60
+        val alpineStartUTC = geometry.startUTC
+        val alpineEndUTC = geometry.endUTC
+        val totalAlpineHours = geometry.durationHours
+        val (durationH, durationM) = splitRoundedHoursMinutes(totalAlpineHours)
         val totalAlpineDurationPersian = "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(durationH)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(durationM)} دقیقه"
         
         val isInside = if (alpineStartUTC < alpineEndUTC) {
@@ -8516,17 +10856,17 @@ fun MountaineeringStatsSection(
             (elapsed / totalAlpineHours).toFloat().coerceIn(0.0f, 1.0f)
         } else {
             val distToStart = if (currentHourUTC < alpineStartUTC) alpineStartUTC - currentHourUTC else (alpineStartUTC + 24.0) - currentHourUTC
-            val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - alpineEndUTC
+            val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - currentHourUTC
             if (distToStart < distFromEnd) 0.0f else 1.0f
         }
         
         var status: String
         var message: String
-        var color: Color
+        val distToStart = if (currentHourUTC < alpineStartUTC) alpineStartUTC - currentHourUTC else (alpineStartUTC + 24.0) - currentHourUTC
         val icon = if (!isInside) {
-            val distToStart = if (currentHourUTC < alpineStartUTC) alpineStartUTC - currentHourUTC else (alpineStartUTC + 24.0) - currentHourUTC
-            if (distToStart < 12.0) Icons.Default.Timer else Icons.Default.Warning
-        } else if (isWeatherHazardInAlpine) {
+            if (hasUnknownCriticalWeather) Icons.Default.Warning
+            else if (distToStart < 12.0) Icons.Default.Timer else Icons.Default.Warning
+        } else if (isWeatherHazardInAlpine || hasUnknownCriticalWeather) {
             Icons.Default.Warning
         } else {
             Icons.Default.CheckCircle
@@ -8535,52 +10875,71 @@ fun MountaineeringStatsSection(
         if (isInside) {
             // فاصله تا پایان پنجره؛ هر دو طرف با wrap-around ۲۴ ساعته سنجیده میشود
             val remainingHours = if (currentHourUTC < alpineEndUTC) alpineEndUTC - currentHourUTC else (alpineEndUTC + 24.0) - currentHourUTC
-            val rh = remainingHours.toInt()
-            val rm = Math.round((remainingHours - rh) * 60.0).toInt() % 60
+            val (rh, rm) = splitRoundedHoursMinutes(remainingHours)
             val timeP = if (rh > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rh)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه"
             
             if (isWeatherHazardInAlpine) {
-                val pWind = com.example.ui.util.PersianDateHelper.formatToPersianDigits(currentWindSpeed.toInt())
-                val pTemp = com.example.ui.util.PersianDateHelper.formatToPersianDigits(currentTemp.toInt())
+                val pWind = currentWindSpeed?.let {
+                    com.example.ui.util.PersianDateHelper.formatToPersianDigits(it.toInt())
+                }
+                val pGust = currentWindGusts?.takeIf { RiskPolicy.windGustOrNull(it, altitude) == RiskLevel.DANGER }?.let {
+                    com.example.ui.util.PersianDateHelper.formatToPersianDigits(it.toInt())
+                }
+                val pTemp = currentTemp?.let {
+                    com.example.ui.util.PersianDateHelper.formatToPersianDigits(it.toInt())
+                }
+                val isWindSpeedDanger = RiskPolicy.windSpeedOrNull(currentWindSpeed, altitude) == RiskLevel.DANGER
                 val hazardCause = when {
                     isConvectiveHazard -> "خطر صاعقه و ناپایداری همرفتی (وضعیت تندری جبهه صعود)"
-                    currentWindSpeed >= 38.0 || currentWindGusts >= 55.0 -> "باد شدید ($pWind ک‌م/س)"
-                    else -> "سرمای افراطی ($pTemp°C)"
+                    hazardInputs.isWindHazard -> when {
+                        isWindSpeedDanger && pGust != null && pWind != null ->
+                            "باد شدید ($pWind ک‌م/س) / تندباد ($pGust ک‌م/س)"
+                        isWindSpeedDanger && pWind != null -> "باد شدید ($pWind ک‌م/س)"
+                        pGust != null -> "تندباد شدید ($pGust ک‌م/س)"
+                        pWind != null -> "باد شدید ($pWind ک‌م/س)"
+                        else -> "باد شدید (سرعت نامشخص)"
+                    }
+                    currentTemp != null && pTemp != null -> "سرمای افراطی ($pTemp°C)"
+                    else -> "سرمای افراطی (دمای نامشخص)"
                 }
                 status = "پنجره نوری فعال اما مخاطره‌آمیز (طوفان/باد)"
                 message = "⚠️ عدم تطابق شرایط جوی با پنجره آلپاین: اگرچه از نظر زمان نوری داخل پنجره ایمن هستید، اما به دلیل $hazardCause، صعود پرخطر است. صعود پیشنهاد نمی‌شود!"
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
+            } else if (hasUnknownCriticalWeather) {
+                status = "داخل پنجره نوری (داده جوی نامشخص)"
+                message = "⚠️ داده‌های دما، باد یا وضعیت جوی ناقص یا نامعتبر است؛ اگرچه از نظر زمان نوری داخل بازه پنجره آلپاین هستید، اما ایمنی شرایط جوی قابل تأیید نیست. پیش از صعود، داده‌های به‌روز را بررسی کنید و ارزیابی میدانی انجام دهید."
             } else {
                 status = "داخل پنجره طلایی (ایمن)"
                 message = "$timeP تا پایان پنجره طلایی و مهلت فرود ایمن باقی‌مانده است. بهترین و ایمن‌ترین بازه نوری اتمسفر جهت دستیابی به قله و بازگشت متعادل برقرار می‌باشد."
-                color = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
             }
         } else {
-            val distToStart = if (currentHourUTC < alpineStartUTC) alpineStartUTC - currentHourUTC else (alpineStartUTC + 24.0) - currentHourUTC
             if (distToStart < 12.0) {
-                val rh = distToStart.toInt()
-                val rm = Math.round((distToStart - rh) * 60.0).toInt() % 60
+                val (rh, rm) = splitRoundedHoursMinutes(distToStart)
                 val timeP = if (rh > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rh)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه"
                 
                 status = "قبل از پنجره طلایی"
                 message = "بازه صعود آلپاین هنوز شروع نشده است. $timeP تا آغاز پنجره طلایی آلپاین باقی مانده است. زمان باقی‌مانده را صرف آمادگی تجهیزات فنی، مسیریابی نهایی و هیدراتاسیون کنید."
-                color = if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309)
             } else {
-                val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - alpineEndUTC
-                val rh = distFromEnd.toInt()
-                val rm = Math.round((distFromEnd - rh) * 60.0).toInt() % 60
+                val distFromEnd = if (currentHourUTC >= alpineEndUTC) currentHourUTC - alpineEndUTC else (alpineEndUTC + 24.0) - currentHourUTC
+                val (rh, rm) = splitRoundedHoursMinutes(distFromEnd)
                 val timeP = if (rh > 0) "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rh)} ساعت و \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه" else "\u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(rm)} دقیقه"
                 
                 status = "خروج اضطراری (بازه تاریک)"
                 message = "هشدار جدی ایمنی: $timeP از زمان نهایی دوربرگردان آلپاین سپری شده است! جبهه قله رو به سرما، صعود شبانه دشوار، بادهای شدید جبهه‌ای و تاریکی اتمسفر می‌رود. همین حالا ارتفاع کم کنید."
-                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
             }
         }
         
         AlpineWindowReport(
             status = status,
             message = message,
-            color = color,
+            riskLevel = when {
+                isInside && hasUnknownCriticalWeather && !isWeatherHazardInAlpine -> null
+                else -> RiskPolicy.alpineWindow(
+                    isAvailable = true,
+                    isInside = isInside,
+                    hasWeatherHazard = isWeatherHazardInAlpine,
+                    hoursUntilStart = distToStart
+                )
+            },
             icon = icon,
             currentProgress = progress,
             totalDurationText = totalAlpineDurationPersian,
@@ -8588,7 +10947,7 @@ fun MountaineeringStatsSection(
         )
     }
 
-    val moonDetails = remember(mountain, altitude, todayNoonUTC, statsTick) {
+    val moonDetails = remember(mountain, altitude, todayNoonUTC, statsTick, peakOffsetHours, isCurrentlyDaylight) {
         try {
             val isTodaySelected = try {
                 val nowUTC = java.util.Date()
@@ -8638,10 +10997,22 @@ fun MountaineeringStatsSection(
             
             val riseUTC = stableMoonTimes.moonriseUTC
             val setUTC = stableMoonTimes.moonsetUTC
-            
+
             val localRise = riseUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
             val localSet = setUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
-            
+
+            val hasValidMoonTimes = when {
+                stableMoonTimes.isAlwaysAbove && stableMoonTimes.isAlwaysBelow -> false
+                stableMoonTimes.isAlwaysAbove || stableMoonTimes.isAlwaysBelow -> true
+                else -> {
+                    val r = riseUTC
+                    val s = setUTC
+                    r != null && s != null && r.isFinite() && s.isFinite() &&
+                        r in 0.0..24.0 && s in 0.0..24.0 &&
+                        localRise?.isFinite() == true && localSet?.isFinite() == true
+                }
+            }
+
             val riseStr = if (stableMoonTimes.isAlwaysAbove) {
                 "دائم"
             } else if (stableMoonTimes.isAlwaysBelow) {
@@ -8656,10 +11027,10 @@ fun MountaineeringStatsSection(
             } else {
                 com.example.ui.util.AstronomicalCalculator.formatFractionalHour(localSet)
             }
-            
+
             val riseStrPersian = if (riseStr == "دائم" || riseStr.contains("-")) riseStr else "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(riseStr)
             val setStrPersian = if (setStr == "دائم" || setStr.contains("-")) setStr else "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(setStr)
-            
+
             // Mathematically precise real-time above-horizon calculation using spherical trigonometry
             val currentAltitude = com.example.ui.util.AstronomicalCalculator.getMoonAltitude(
                 latitude = mountain.latitude,
@@ -8673,11 +11044,11 @@ fun MountaineeringStatsSection(
                 elevation = altitude.toDouble(),
                 date = calculationDate
             )
-            
+
             val illuminationPercent = details.illuminationPercent
-            
+
             // Effective summit atmospheric moon luminosity is modeled as phase illumination * sin(altitude) if night, else 0%
-            val effectiveIlluminationPercent = if (isMoonInSky && !isCurrentlyDaylight) {
+            val effectiveIlluminationPercent = if (isMoonInSky && isCurrentlyDaylight == false) {
                 val altRad = Math.toRadians(currentAltitude)
                 val factor = Math.sin(altRad).coerceIn(0.0, 1.0)
                 illuminationPercent * factor
@@ -8685,17 +11056,35 @@ fun MountaineeringStatsSection(
                 0.0
             }
 
-            val (intensityLabel, intensityColor) = when {
-                !isMoonInSky -> Pair("فاقد بازتاب (ماه زیر خط افق کوهستان است)", Color(0xFF9E9E9E))
-                isCurrentlyDaylight -> Pair("غیرقابل رویت (نور خورشید مانع بازتاب موثر مهتاب است)", Color(0xFF9E9E9E))
-                effectiveIlluminationPercent >= 80.0 -> Pair("شدت بسیار قوی - روشنایی کامل جبهه‌ای جهت صعودهای گرید شبانه", Color(0xFF00FF87))
-                effectiveIlluminationPercent >= 45.0 -> Pair("شدت متوسط - سایه‌اندازی مناسب یال‌ها و تسهیل ملموس هدگیری", Color(0xFFFFD54F))
-                effectiveIlluminationPercent >= 15.0 -> Pair("شدت ضعیف - نفوذ نوری کم، استفاده مداوم سیستم روشنایی الزامیست", Color(0xFFFF9100))
-                else -> Pair("شدت ناچیز و تاریک - جبهه بدون بازتاب فعال اتمسفری، صعود در ظلمت کامل", Color(0xFFFF5252))
+            val isValid = details.phaseName.isNotBlank() &&
+                details.phaseSymbol.isNotBlank() &&
+                illuminationPercent.isFinite() && illuminationPercent in 0.0..100.0 &&
+                details.ageDays.isFinite() && details.ageDays in 0.0..31.0 &&
+                currentAltitude.isFinite() && currentAltitude in -90.0..90.0 &&
+                effectiveIlluminationPercent.isFinite() &&
+                effectiveIlluminationPercent in 0.0..100.0 &&
+                hasValidMoonTimes
+            if (!isValid) return@remember unavailableMoonStats()
+
+            val intensityLabel = when {
+                isCurrentlyDaylight == null -> "وضعیت نور روز نامشخص است؛ شدت مؤثر مهتاب قابل ارزیابی نیست"
+                !isMoonInSky -> "فاقد بازتاب (ماه زیر خط افق کوهستان است)"
+                isCurrentlyDaylight == true -> "غیرقابل رویت (نور خورشید مانع بازتاب موثر مهتاب است)"
+                effectiveIlluminationPercent >= 80.0 -> "شدت بسیار قوی - روشنایی کامل جبهه‌ای جهت صعودهای گرید شبانه"
+                effectiveIlluminationPercent >= 45.0 -> "شدت متوسط - سایه‌اندازی مناسب یال‌ها و تسهیل ملموس هدگیری"
+                effectiveIlluminationPercent >= 15.0 -> "شدت ضعیف - نفوذ نوری کم، استفاده مداوم سیستم روشنایی الزامیست"
+                else -> "شدت ناچیز و تاریک - جبهه بدون بازتاب فعال اتمسفری، صعود در ظلمت کامل"
             }
-            
+            val intensityLevel = isCurrentlyDaylight?.let { daylight ->
+                RiskPolicy.moonlight(
+                    effectiveIlluminationPercent = effectiveIlluminationPercent,
+                    isMoonInSky = isMoonInSky,
+                    isCurrentlyDaylight = daylight
+                )
+            }
+
             val stateText = if (isMoonInSky) "بله، بالای افق جبهه مستقر است" else "خیر، در حال حاضر زیر افق کوهستان است"
-            
+
             MoonStats(
                 phaseName = details.phaseName,
                 phaseSymbol = details.phaseSymbol,
@@ -8705,47 +11094,19 @@ fun MountaineeringStatsSection(
                 isInSky = isMoonInSky,
                 stateText = stateText,
                 intensity = intensityLabel,
-                intensityColor = intensityColor,
+                intensityLevel = intensityLevel,
                 isValid = true,
                 ageDays = details.ageDays,
                 effectiveIlluminationPercent = effectiveIlluminationPercent,
                 currentAltitude = currentAltitude
             )
         } catch (e: Exception) {
-            MoonStats(
-                phaseName = "خطا در محاسبه",
-                phaseSymbol = "⚠️",
-                illuminationPercent = 0.0,
-                moonrise = "اطلاعات نجومی در دسترس نیست",
-                moonset = "اطلاعات نجومی در دسترس نیست",
-                isInSky = false,
-                stateText = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
-                intensity = "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید.",
-                intensityColor = Color(0xFFFF5252),
-                isValid = false,
-                ageDays = 0.0,
-                effectiveIlluminationPercent = 0.0,
-                currentAltitude = -90.0
-            )
+            unavailableMoonStats()
         }
     }
 
-    val isDaylightSafe = daylightReport.color == Color(0xFF00FF87) || daylightReport.color == Color(0xFF15803D)
-    val daylightCardBg = if (isDaylightSafe) {
-        if (isDark) Color(0xFF09140E) else Color(0xFFE8F5E9)
-    } else {
-        if (isDark) Color(0xFF1E0A0C) else Color(0xFFFFEBEE)
-    }
-    val daylightCardBorderColor = if (isDaylightSafe) {
-        if (isDark) Color(0xFF00FF87).copy(alpha = 0.25f) else Color(0xFF15803D).copy(alpha = 0.4f)
-    } else {
-        if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFB91C1C).copy(alpha = 0.4f)
-    }
-    val daylightCardTitleColor = if (isDaylightSafe) {
-        if (isDark) Color(0xFFE2FFE9) else Color(0xFF15803D)
-    } else {
-        if (isDark) Color(0xFFFFE2E2) else Color(0xFFB91C1C)
-    }
+    val daylightTone = RiskPalette.tone(daylightReport.riskLevel, isDark)
+    val daylightColor = daylightTone.tint
 
     androidx.compose.runtime.CompositionLocalProvider(
         androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Rtl
@@ -8756,9 +11117,9 @@ fun MountaineeringStatsSection(
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
                 shape = RoundedCornerShape(24.dp),
-                border = BorderStroke(1.dp, daylightCardBorderColor),
+                border = BorderStroke(1.dp, daylightTone.border),
                 colors = CardDefaults.cardColors(
-                    containerColor = daylightCardBg
+                    containerColor = daylightTone.container
                 )
             ) {
         Column(
@@ -8798,14 +11159,14 @@ fun MountaineeringStatsSection(
                         modifier = Modifier
                             .size(12.dp)
                             .clip(RoundedCornerShape(100))
-                            .background(daylightReport.color)
+                            .background(daylightColor)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "پایش نور روز و محاسبات نجومی صعود",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = daylightCardTitleColor,
+                        color = daylightTone.tint,
                         letterSpacing = 0.5.sp
                     )
                 }
@@ -8820,14 +11181,14 @@ fun MountaineeringStatsSection(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(100),
-                        color = daylightReport.color.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, daylightReport.color.copy(alpha = 0.35f))
+                        color = daylightTone.container,
+                        border = BorderStroke(1.dp, daylightTone.border)
                     ) {
                         Text(
                             text = "وضعیت: ${daylightReport.status}",
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Black,
-                            color = daylightReport.color,
+                            color = daylightColor,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
@@ -8883,8 +11244,8 @@ fun MountaineeringStatsSection(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.WbSunny,
-                                contentDescription = "Sunrise",
+                                imageVector = WeatherMetricIcons.Sunrise,
+                                contentDescription = "طلوع آفتاب",
                                 tint = if (isDark) Color(0xFFFFB300) else Color(0xFFD97706),
                                 modifier = Modifier.size(18.dp)
                             )
@@ -8933,8 +11294,8 @@ fun MountaineeringStatsSection(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Schedule,
-                                contentDescription = "Sunset",
+                                imageVector = WeatherMetricIcons.Sunset,
+                                contentDescription = "غروب آفتاب",
                                 tint = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
                                 modifier = Modifier.size(18.dp)
                             )
@@ -8994,13 +11355,6 @@ fun MountaineeringStatsSection(
                 Spacer(modifier = Modifier.height(12.dp))
 
                 // 24h day-to-night timeline bar
-                val dawnLocal = nauticalDawnLocal ?: ((sunriseLocal - 0.8 + 24.0) % 24.0)
-                val duskLocal = (sunsetLocal + 0.8) % 24.0
-                val formattedDawn = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(dawnLocal)
-                val formattedDusk = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(duskLocal)
-                val dawnPersian = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedDawn)
-                val duskPersian = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedDusk)
-
                 val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 
                 Box(
@@ -9019,16 +11373,30 @@ fun MountaineeringStatsSection(
                         val h = size.height
                         val segmentWidth = w / 240f
                         
+                        val riseHour = sunriseLocal
+                        val setHour = sunsetLocal
+                        val dawnHour = dawnLocal
+                        val duskHour = duskLocal
                         for (i in 0 until 240) {
                             val hourVal = i * 0.1
                             val color = when {
-                                isHourInInterval(hourVal, sunriseLocal, sunsetLocal) -> {
+                                isPolarDay -> {
+                                    if (isDark) Color(0xFFFCD34D) else Color(0xFFF59E0B)
+                                }
+                                isPolarNight || !sunTimesUsable ||
+                                    riseHour == null || setHour == null -> {
+                                    if (isDark) Color(0xFF1E293B) else Color(0xFF94A3B8)
+                                }
+                                riseHour != null && setHour != null &&
+                                    isHourInInterval(hourVal, riseHour, setHour) -> {
                                     if (isDark) Color(0xFFFCD34D) else Color(0xFFF59E0B) // Golden Daylight
                                 }
-                                isHourInInterval(hourVal, dawnLocal, sunriseLocal) -> {
+                                dawnHour != null && riseHour != null &&
+                                    isHourInInterval(hourVal, dawnHour, riseHour) -> {
                                     Color(0xFF6366F1) // Indigo Dawn
                                 }
-                                isHourInInterval(hourVal, sunsetLocal, duskLocal) -> {
+                                setHour != null && duskHour != null &&
+                                    isHourInInterval(hourVal, setHour, duskHour) -> {
                                     Color(0xFFEC4899) // Pink Dusk
                                 }
                                 else -> {
@@ -9153,7 +11521,7 @@ fun MountaineeringStatsSection(
                             .padding(top = 5.dp)
                             .size(6.dp)
                             .clip(RoundedCornerShape(100))
-                            .background(daylightReport.color)
+                            .background(daylightColor)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
@@ -9161,7 +11529,7 @@ fun MountaineeringStatsSection(
                             text = "وضعیت نور زنده اتمسفر (${daylightReport.status}):",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            color = daylightReport.color,
+                            color = daylightColor,
                             lineHeight = 15.sp
                         )
                         Spacer(modifier = Modifier.height(4.dp))
@@ -9181,49 +11549,17 @@ fun MountaineeringStatsSection(
     Spacer(modifier = Modifier.height(16.dp))
 
     // Stands alone: Card #2: "دیسپچ نجومی ماه و صعود شبانه قله"
-    val isMoonSafe = moonDetails.isInSky && moonDetails.effectiveIlluminationPercent >= 15.0
+    val moonTone = RiskPalette.tone(if (moonDetails.isValid) moonDetails.intensityLevel else null, isDark)
+    val moonStatusColor = moonTone.tint
 
-    val moonCardBg = if (isCurrentlyDaylight) {
-        if (isDark) Color(0xFF0F172A).copy(alpha = 0.5f) else Color(0xFFF1F5F9)
-    } else if (isMoonSafe) {
-        if (isDark) Color(0xFF09140E) else Color(0xFFE8F5E9)
-    } else {
-        if (isDark) Color(0xFF1E0A0C) else Color(0xFFFFEBEE)
-    }
-    
-    val moonCardBorderColor = if (isCurrentlyDaylight) {
-        if (isDark) Color(0xFF334155).copy(alpha = 0.5f) else Color(0xFFCBD5E1)
-    } else if (isMoonSafe) {
-        if (isDark) Color(0xFF00FF87).copy(alpha = 0.25f) else Color(0xFF15803D).copy(alpha = 0.4f)
-    } else {
-        if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFB91C1C).copy(alpha = 0.4f)
-    }
-    
-    val moonCardTitleColor = if (isCurrentlyDaylight) {
-        if (isDark) Color(0xFFCBD5E1) else Color(0xFF475569)
-    } else if (isMoonSafe) {
-        if (isDark) Color(0xFFE2FFE9) else Color(0xFF15803D)
-    } else {
-        if (isDark) Color(0xFFFFE2E2) else Color(0xFFB91C1C)
-    }
-
-    val moonStatusText = if (isCurrentlyDaylight) {
-        "وضعیت: روز فعال (روشنایی خورشید)"
-    } else if (moonDetails.isInSky) {
-        if (moonDetails.effectiveIlluminationPercent >= 45.0) "وضعیت: نور ماه مطلوب (ایمن/کمکی)" else "وضعیت: مهتاب ضعیف (نیاز به هدلامپ)"
-    } else {
-        "وضعیت: ماه زیر افق (تاریکی مطلق/توجه)"
-    }
-    val moonStatusColor = if (isCurrentlyDaylight) {
-        if (isDark) Color(0xFF64748B) else Color(0xFF94A3B8)
-    } else if (moonDetails.isInSky) {
-        if (moonDetails.effectiveIlluminationPercent >= 45.0) {
-            if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-        } else {
-            if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309)
+    val moonStatusText = when {
+        !moonDetails.isValid -> "وضعیت: اطلاعات نجومی ماه نامشخص"
+        isCurrentlyDaylight == true -> "وضعیت: روز فعال (روشنایی خورشید)"
+        isCurrentlyDaylight == null -> "وضعیت: روشنایی روز نامشخص"
+        moonDetails.isInSky -> {
+            if (moonDetails.effectiveIlluminationPercent >= 45.0) "وضعیت: نور ماه مطلوب (ایمن/کمکی)" else "وضعیت: مهتاب ضعیف (نیاز به هدلامپ)"
         }
-    } else {
-        if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
+        else -> "وضعیت: ماه زیر افق (تاریکی مطلق/توجه)"
     }
 
     Card(
@@ -9231,41 +11567,33 @@ fun MountaineeringStatsSection(
             .fillMaxWidth()
             .padding(vertical = 4.dp),
         shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(1.dp, moonCardBorderColor),
+        border = BorderStroke(1.dp, moonTone.border),
         colors = CardDefaults.cardColors(
-            containerColor = moonCardBg
+            containerColor = moonTone.container
         )
     ) {
-        val finalIntensityColor = remember(moonDetails.intensityColor, isDark) {
-            if (isDark) {
-                moonDetails.intensityColor
-            } else {
-                when (moonDetails.intensityColor) {
-                    Color(0xFF00FF87) -> Color(0xFF15803D)
-                    Color(0xFFFFD54F) -> Color(0xFFB45309)
-                    Color(0xFFFF9100) -> Color(0xFFC2410C)
-                    Color(0xFFFF5252) -> Color(0xFFB91C1C)
-                    Color(0xFF9E9E9E) -> Color(0xFF4B5563)
-                    else -> moonDetails.intensityColor
-                }
-            }
-        }
+        val horizonLevel: RiskLevel? = if (moonDetails.isValid && isCurrentlyDaylight == false) moonDetails.intensityLevel else null
+        val horizonTone = RiskPalette.tone(horizonLevel, isDark)
+        val horizonColor = horizonTone.tint
 
-        val horizonColor = remember(moonDetails.isInSky, isCurrentlyDaylight, isDark) {
-            if (isCurrentlyDaylight) {
-                if (isDark) Color(0xFF9E9E9E) else Color(0xFF616161)
-            } else if (moonDetails.isInSky) {
-                if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-            } else {
-                if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-            }
-        }
-
-        val horizonMessage = remember(moonDetails.isInSky, isCurrentlyDaylight) {
-            if (isCurrentlyDaylight) {
+        val horizonMessage = remember(
+            moonDetails.isInSky,
+            moonDetails.effectiveIlluminationPercent,
+            moonDetails.isValid,
+            isCurrentlyDaylight
+        ) {
+            if (!moonDetails.isValid) {
+                "اطلاعات نجومی ماه در دسترس نیست؛ برنامه‌ریزی ناوبری شبانه را با روشنایی مصنوعی و احتیاط انجام دهید."
+            } else if (isCurrentlyDaylight == true) {
                 "با توجه به حضور آفتاب در آسمان و روشنایی روز، درخشندگی ماه فاقد کارکرد نوری در ناوبری است."
+            } else if (isCurrentlyDaylight == null) {
+                "وضعیت روشنایی روز از داده‌های نجومی و مشاهده‌های جوی در دسترس نیست؛ ارزیابی نور مهتاب نیازمند بررسی شرایط نور محیط است."
             } else if (moonDetails.isInSky) {
-                "ماه بالای خط افق جبهه مستقر است و با بازتاب نور اتمسفری، مسیریابی در صعود را تسهیل می‌کند."
+                if (moonDetails.effectiveIlluminationPercent >= 45.0) {
+                    "ماه بالای خط افق جبهه مستقر است و با بازتاب نور اتمسفری، مسیریابی در صعود را تسهیل می‌کند."
+                } else {
+                    "ماه بالای افق است اما بازتاب مؤثر آن برای ناوبری کافی نیست؛ استفاده از هدلامپ الزامی است."
+                }
             } else {
                 "ماه در حال حاضر زیر افق کوهستان قرار دارد. صعود در تاریکی مطلق و ظلمت کامل کوهستان رقم خواهد خورد."
             }
@@ -9280,7 +11608,7 @@ fun MountaineeringStatsSection(
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Default.Brightness3,
+                        imageVector = WeatherMetricIcons.Moon,
                         contentDescription = null,
                         tint = moonStatusColor,
                         modifier = Modifier.size(16.dp)
@@ -9290,7 +11618,7 @@ fun MountaineeringStatsSection(
                         text = "دیسپچ نجومی ماه و صعود شبانه قله",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = moonCardTitleColor,
+                        color = moonTone.tint,
                         letterSpacing = 0.5.sp
                     )
                 }
@@ -9305,8 +11633,8 @@ fun MountaineeringStatsSection(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(100),
-                        color = moonStatusColor.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, moonStatusColor.copy(alpha = 0.35f))
+                        color = moonTone.container,
+                        border = BorderStroke(1.dp, moonTone.border)
                     ) {
                         Text(
                             text = moonStatusText,
@@ -9317,8 +11645,10 @@ fun MountaineeringStatsSection(
                         )
                     }
 
-                    val moonPrecisionText = if (moonDetails.isValid) "دقیق (Meeus)" else "تخمینی (خطا)"
-                    val moonPrecisionColor = if (moonDetails.isValid) Color(0xFF00FF87) else Color(0xFFFFD54F)
+                    val moonPrecisionText = if (moonDetails.isValid) "دقیق (Meeus)" else "نامشخص"
+                    val moonPrecisionLevel =
+                        if (moonDetails.isValid) RiskLevel.SAFE else null
+                    val moonPrecisionColor = RiskPalette.tint(moonPrecisionLevel, isDark)
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -9353,12 +11683,26 @@ fun MountaineeringStatsSection(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 // Moon Phase Visual (perfect alignment)
-                MoonPhaseCanvas(
-                    illuminationPercent = moonDetails.illuminationPercent.toInt(),
-                    ageDays = moonDetails.ageDays,
-                    phaseName = moonDetails.phaseName,
-                    modifier = Modifier.size(76.dp)
-                )
+                if (moonDetails.isValid) {
+                    MoonPhaseCanvas(
+                        illuminationPercent = moonDetails.illuminationPercent.toInt(),
+                        ageDays = moonDetails.ageDays,
+                        phaseName = moonDetails.phaseName,
+                        modifier = Modifier.size(76.dp)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier.size(76.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "نامشخص",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = getTextColor(0.55f)
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(12.dp))
                 
                 // Dynamic Moon Phase Badge on a complete full-width row / beautiful display style
@@ -9368,7 +11712,11 @@ fun MountaineeringStatsSection(
                     border = BorderStroke(1.dp, if (isDark) Color(0xFF3F51B5).copy(alpha = 0.35f) else Color(0xFFCBD5E1))
                 ) {
                     Text(
-                        text = "${moonDetails.phaseSymbol} ${moonDetails.phaseName}",
+                        text = if (moonDetails.isValid) {
+                            "${moonDetails.phaseSymbol} ${moonDetails.phaseName}"
+                        } else {
+                            "فاز ماه نامشخص"
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = if (isDark) Color(0xFFC5CAE9) else Color(0xFF1A237E),
@@ -9395,7 +11743,7 @@ fun MountaineeringStatsSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Brightness3,
+                        imageVector = WeatherMetricIcons.Moon,
                         contentDescription = null,
                         tint = if (isDark) Color(0xFF9FA8DA) else Color(0xFF3F51B5),
                         modifier = Modifier.size(13.dp)
@@ -9409,7 +11757,11 @@ fun MountaineeringStatsSection(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.illuminationPercent)) + "%",
+                        text = if (moonDetails.isValid) {
+                            "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.illuminationPercent)) + "%"
+                        } else {
+                            "نامشخص"
+                        },
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (isDark) Color(0xFF9FA8DA) else Color(0xFF3F51B5)
@@ -9425,13 +11777,15 @@ fun MountaineeringStatsSection(
                         .clip(RoundedCornerShape(100))
                         .background(if (isDark) Color.White.copy(alpha = 0.04f) else Color(0xFFE2E8F0))
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth((moonDetails.illuminationPercent / 100.0).toFloat())
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(100))
-                            .background(if (isDark) Color(0xFF3F51B5) else Color(0xFF4F46E5))
-                    )
+                    if (moonDetails.isValid) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth((moonDetails.illuminationPercent / 100.0).toFloat().coerceIn(0f, 1f))
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(100))
+                                .background(if (isDark) Color(0xFF3F51B5) else Color(0xFF4F46E5))
+                        )
+                    }
                 }
                 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -9442,7 +11796,7 @@ fun MountaineeringStatsSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Default.WbSunny,
+                        imageVector = if (isCurrentlyDaylight == true) WeatherMetricIcons.Sun else WeatherMetricIcons.Moon,
                         contentDescription = null,
                         tint = if (isDark) Color(0xFFFF4081) else Color(0xFFDB2777),
                         modifier = Modifier.size(13.dp)
@@ -9456,7 +11810,11 @@ fun MountaineeringStatsSection(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.effectiveIlluminationPercent)) + "%",
+                        text = if (moonDetails.isValid) {
+                            "\u200E" + PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.effectiveIlluminationPercent)) + "%"
+                        } else {
+                            "نامشخص"
+                        },
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Black,
                         color = if (isDark) Color(0xFFFF4081) else Color(0xFFDB2777)
@@ -9473,20 +11831,22 @@ fun MountaineeringStatsSection(
                         .clip(RoundedCornerShape(100))
                         .background(if (isDark) Color.White.copy(alpha = 0.06f) else Color(0xFFE2E8F0))
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth((moonDetails.effectiveIlluminationPercent / 100.0).toFloat())
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(100))
-                            .background(
-                                Brush.horizontalGradient(
-                                    colors = listOf(
-                                        if (isDark) Color(0xFF3F51B5) else Color(0xFF4F46E5),
-                                        if (isDark) Color(0xFFFF4081) else Color(0xFFEC4899)
+                    if (moonDetails.isValid) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth((moonDetails.effectiveIlluminationPercent / 100.0).toFloat().coerceIn(0f, 1f))
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(100))
+                                .background(
+                                    Brush.horizontalGradient(
+                                        colors = listOf(
+                                            if (isDark) Color(0xFF3F51B5) else Color(0xFF4F46E5),
+                                            if (isDark) Color(0xFFFF4081) else Color(0xFFEC4899)
+                                        )
                                     )
                                 )
-                            )
-                    )
+                        )
+                    }
                 }
             }
 
@@ -9519,9 +11879,11 @@ fun MountaineeringStatsSection(
                                 .background(if (isDark) Color(0xFF3F51B5).copy(alpha = 0.12f) else Color(0xFF3F51B5).copy(alpha = 0.25f)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "🌙",
-                                fontSize = 14.sp
+                            Icon(
+                                imageVector = WeatherMetricIcons.Moon,
+                                contentDescription = "طلوع ماه",
+                                tint = if (isDark) Color(0xFF9FA8DA) else Color(0xFF3F51B5),
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
@@ -9567,9 +11929,11 @@ fun MountaineeringStatsSection(
                                 .background(if (isDark) Color(0xFFE91E63).copy(alpha = 0.12f) else Color(0xFFE91E63).copy(alpha = 0.25f)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "🌌",
-                                fontSize = 14.sp
+                            Icon(
+                                imageVector = WeatherMetricIcons.Moon,
+                                contentDescription = "غروب ماه",
+                                tint = if (isDark) Color(0xFFF48FB1) else Color(0xFFBE185D),
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
@@ -9600,8 +11964,8 @@ fun MountaineeringStatsSection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(horizonColor.copy(alpha = 0.06f))
-                    .border(1.dp, horizonColor.copy(alpha = 0.15f), RoundedCornerShape(12.dp))
+                    .background(horizonTone.container)
+                    .border(1.dp, horizonTone.border, RoundedCornerShape(12.dp))
                     .padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -9625,37 +11989,21 @@ fun MountaineeringStatsSection(
             Spacer(modifier = Modifier.height(12.dp))
 
             // Unified Smart Astronomical & Technical Climbing Dispatch Box
-            val advisoryBoxColor = remember(moonDetails.isInSky, isCurrentlyDaylight, finalIntensityColor) {
-                if (isCurrentlyDaylight) Color(0xFF9E9E9E) else if (moonDetails.isInSky) finalIntensityColor else Color(0xFFFF5252)
-            }
-            
-            val advisoryThemeColor = remember(advisoryBoxColor, isDark) {
-                if (isDark) {
-                    advisoryBoxColor
-                } else {
-                    // Safe high-contrast colors suited perfectly for light mode
-                    when (advisoryBoxColor) {
-                        Color(0xFF00FF87) -> Color(0xFF15803D)
-                        Color(0xFFFFD54F) -> Color(0xFF9E5C00)
-                        Color(0xFFFF9100) -> Color(0xFFC2410C)
-                        Color(0xFFFF5252), Color(0xFFB91C1C) -> Color(0xFFB91C1C)
-                        Color(0xFF9E9E9E) -> Color(0xFF374151)
-                        else -> advisoryBoxColor
-                    }
-                }
-            }
-
-            val advisoryMessage = remember(moonDetails.isInSky, moonDetails.illuminationPercent, moonDetails.effectiveIlluminationPercent, isCurrentlyDaylight, moonDetails.moonrise, currentTemp, altitude) {
+            val advisoryMessage = remember(moonDetails.isInSky, moonDetails.isValid, moonDetails.illuminationPercent, moonDetails.effectiveIlluminationPercent, isCurrentlyDaylight, moonDetails.moonrise, currentTemp, altitude) {
                 val effectiveIllumFormatted = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.effectiveIlluminationPercent))
                 val rawIllumFormatted = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", moonDetails.illuminationPercent))
                 val altFormatted = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(altitude)
                 
-                val snowAlbedoNote = if (currentTemp <= 0.0 || altitude >= 3000) {
+                val snowAlbedoNote = if ((currentTemp != null && currentTemp <= 0.0) || altitude >= 3000) {
                     "\n• شاخص بازتاب برف (Snow Albedo): به علت بازتاب ۸۰٪ نور ماه از سطح برف و رقت جو در ارتفاع $altFormatted متری، دید شبانه تقویت شده است (احتمال خیرگی برفی شبانه)."
                 } else ""
 
-                if (isCurrentlyDaylight) {
+                if (!moonDetails.isValid) {
+                    "• وضعیت نور: اطلاعات نجومی ماه در دسترس نیست؛ نمی‌توان روی مهتاب برای ناوبری شبانه حساب کرد.\n• تجهیزات لازم: هدلامپ بالای ۳۰۰ لومن با باتری پشتیبان + سیستم‌های ناوبری فعال آفلاین\n• توصیه فنی: برنامه‌ریزی صعود شبانه را با فرض تاریکی مطلق و روشنایی مصنوعی انجام دهید."
+                } else if (isCurrentlyDaylight == true) {
                     "• وضعیت نور: روز فعال (روشنایی کامل خورشید)\n• دید محیطی: دید افقی کامل و ایده‌آل جبهه‌ها و یال‌های صعود بدون نیاز به روشنایی مصنوعی.\n• توصیه فنی: نیازی به پایش شدت مهتاب در حضور روشنایی مستقیم خورشید نیست."
+                } else if (isCurrentlyDaylight == null) {
+                    "• وضعیت نور: وضعیت روشنایی روز نامشخص است؛ ارزیابی دقیق نور مهتاب ممکن نیست.\n• تجهیزات لازم: هدلامپ و سیستم ناوبری فعال را با احتیاط همراه داشته باشید.\n• توصیه فنی: پیش از صعود، وضعیت نور محیط و زمان محلی را با مشاهدات میدانی بررسی کنید."
                 } else if (!moonDetails.isInSky) {
                     val timingNote = if (moonDetails.illuminationPercent >= 40.0) {
                         "\n• ⚠️ عدم همزمانی حضور ماه: فاز ماه $rawIllumFormatted٪ است، اما طلوع آن ساعت ${moonDetails.moonrise} می‌باشد. تا قبل از طلوع، پیمایش در تاریکی مطلق (بدون مهتاب) است!"
@@ -9671,8 +12019,8 @@ fun MountaineeringStatsSection(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(advisoryThemeColor.copy(alpha = 0.05f), RoundedCornerShape(14.dp))
-                    .border(1.dp, advisoryThemeColor.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
+                    .background(moonTone.container, RoundedCornerShape(14.dp))
+                    .border(1.dp, moonTone.border, RoundedCornerShape(14.dp))
                     .padding(14.dp)
             ) {
                 Row(
@@ -9684,7 +12032,7 @@ fun MountaineeringStatsSection(
                             .padding(top = 5.dp)
                             .size(7.dp)
                             .clip(RoundedCornerShape(100))
-                            .background(advisoryThemeColor)
+                            .background(moonTone.tint)
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
@@ -9692,7 +12040,7 @@ fun MountaineeringStatsSection(
                             text = "راهنمای سناریوی صعود و دیسپچ نوری شبانه:",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = advisoryThemeColor
+                            color = moonTone.tint
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -9711,22 +12059,11 @@ fun MountaineeringStatsSection(
     Spacer(modifier = Modifier.height(16.dp))
 
     // Alpine Golden Safe Climbing Window Callout & Professional Mountaineering Dispatch
-    val isInside = alpineReport.isInside
-    val alpineCardBg = if (isInside) {
-        if (isDark) Color(0xFF09140E) else Color(0xFFE8F5E9)
-    } else {
-        if (isDark) Color(0xFF1E0A0C) else Color(0xFFFFEBEE)
-    }
-    val alpineCardBorderColor = if (isInside) {
-        if (isDark) Color(0xFF00FF87).copy(alpha = 0.25f) else Color(0xFF15803D).copy(alpha = 0.4f)
-    } else {
-        if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFB91C1C).copy(alpha = 0.4f)
-    }
-    val alpineTitleColor = if (isInside) {
-        if (isDark) Color(0xFFE2FFE9) else Color(0xFF15803D)
-    } else {
-        if (isDark) Color(0xFFFFE2E2) else Color(0xFFB91C1C)
-    }
+    val alpineTone = RiskPalette.tone(alpineReport.riskLevel, isDark)
+    val alpineColor = alpineTone.tint
+    val alpineSafeColor = RiskPalette.tint(RiskLevel.SAFE, isDark)
+    val alpineCautionColor = RiskPalette.tint(RiskLevel.CAUTION, isDark)
+    val alpineDangerColor = RiskPalette.tint(RiskLevel.DANGER, isDark)
     
     val textPrimary = if (isDark) Color.White else Color(0xFF1B2A1E)
     val textSecondary = if (isDark) Color.White.copy(alpha = 0.4f) else Color(0xFF4E6352)
@@ -9739,9 +12076,9 @@ fun MountaineeringStatsSection(
             .fillMaxWidth()
             .padding(vertical = 4.dp),
         shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(1.dp, alpineCardBorderColor),
+        border = BorderStroke(1.dp, alpineTone.border),
         colors = CardDefaults.cardColors(
-            containerColor = alpineCardBg
+            containerColor = alpineTone.container
         )
     ) {
         Column(
@@ -9755,7 +12092,7 @@ fun MountaineeringStatsSection(
                     Icon(
                         imageVector = Icons.Default.CheckCircle,
                         contentDescription = "Safe Window Icon",
-                        tint = alpineReport.color,
+                        tint = alpineColor,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
@@ -9763,7 +12100,7 @@ fun MountaineeringStatsSection(
                         text = "پنجره طلایی صعود ایمن (بازه آلپاین)",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = alpineTitleColor,
+                        color = alpineTone.tint,
                         letterSpacing = 0.5.sp
                     )
                 }
@@ -9773,14 +12110,14 @@ fun MountaineeringStatsSection(
                 // Status Badge sitting securely on its own line
                 Surface(
                     shape = RoundedCornerShape(100),
-                    color = alpineReport.color.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, alpineReport.color.copy(alpha = 0.35f))
+                    color = alpineTone.container,
+                    border = BorderStroke(1.dp, alpineTone.border)
                 ) {
                     Text(
                         text = "وضعیت: ${alpineReport.status}",
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Black,
-                        color = alpineReport.color,
+                        color = alpineColor,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
@@ -9818,8 +12155,8 @@ fun MountaineeringStatsSection(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.WbSunny,
-                                contentDescription = "Start ascent",
+                                imageVector = WeatherMetricIcons.Sun,
+                                contentDescription = "شروع صعود ایمن",
                                 tint = if (isDark) Color(0xFFFFD54F) else Color(0xFFD97706),
                                 modifier = Modifier.size(18.dp)
                             )
@@ -9848,7 +12185,7 @@ fun MountaineeringStatsSection(
                 Card(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(16.dp),
-                    border = getCardBorderStroke(Color(0xFFFF5252)),
+                    border = getCardBorderStroke(alpineDangerColor),
                     colors = CardDefaults.cardColors(
                         containerColor = if (isDark) Color.Black.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.55f)
                     )
@@ -9864,13 +12201,13 @@ fun MountaineeringStatsSection(
                             modifier = Modifier
                                 .size(32.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(if (isDark) Color(0xFFFF5252).copy(alpha = 0.12f) else Color(0xFFFF5252).copy(alpha = 0.25f)),
+                                .background(alpineDangerColor.copy(alpha = if (isDark) 0.12f else 0.18f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Warning,
                                 contentDescription = "Turnaround limit",
-                                tint = Color(0xFFFF5252),
+                                tint = alpineDangerColor,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -9879,7 +12216,7 @@ fun MountaineeringStatsSection(
                                 text = "سررسید فرود",
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isDark) Color(0xFFFF5252).copy(alpha = 0.7f) else Color(0xFFB91C1C),
+                                color = alpineDangerColor.copy(alpha = if (isDark) 0.7f else 1f),
                                 maxLines = 1
                             )
                             Spacer(modifier = Modifier.height(2.dp))
@@ -9887,7 +12224,7 @@ fun MountaineeringStatsSection(
                                 text = alpineEndPersian,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Black,
-                                color = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                                color = alpineDangerColor,
                                 maxLines = 1
                             )
                         }
@@ -9916,7 +12253,7 @@ fun MountaineeringStatsSection(
                     Icon(
                         imageVector = Icons.Default.Timer,
                         contentDescription = null,
-                        tint = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D),
+                        tint = alpineSafeColor,
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
@@ -9931,7 +12268,7 @@ fun MountaineeringStatsSection(
                         text = alpineReport.totalDurationText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Black,
-                        color = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
+                        color = alpineSafeColor
                     )
                 }
             }
@@ -9958,10 +12295,15 @@ fun MountaineeringStatsSection(
                         color = textSecondary
                     )
                     Text(
-                        text = if (alpineReport.currentProgress >= 1.0f) "پنجره سپری شده" else if (alpineReport.currentProgress <= 0.0f) "پنجره پیش‌رو" else "\u200E${PersianDateHelper.formatToPersianDigits((alpineReport.currentProgress * 100).toInt())}% طی شده",
+                        text = when {
+                            !hasAlpineWindow -> if (sunTimesUsable) "بازه کافی نیست" else "نامشخص"
+                            alpineReport.currentProgress >= 1.0f -> "پنجره سپری شده"
+                            alpineReport.currentProgress <= 0.0f -> "پنجره پیش‌رو"
+                            else -> "\u200E${PersianDateHelper.formatToPersianDigits((alpineReport.currentProgress * 100).toInt())}% طی شده"
+                        },
                         fontSize = 9.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        color = alpineReport.color
+                        color = alpineColor
                     )
                 }
 
@@ -9986,17 +12328,26 @@ fun MountaineeringStatsSection(
                         val h = size.height
                         val segmentWidth = w / 240f
                         
+                        val aStart = alpineStartLocal
+                        val aEnd = alpineEndLocal
+                        val sEnd = sunsetLocal
                         for (i in 0 until 240) {
                             val hourVal = i * 0.1
                             val color = when {
-                                isHourInInterval(hourVal, alpineStartLocal, alpineEndLocal) -> {
-                                    Color(0xFF10B981) // Emerald Green - Alpine Safe Window
+                                !hasAlpineWindow || aStart == null || aEnd == null || sEnd == null -> {
+                                    if (isDark) Color(0xFF1E293B) else Color(0xFF94A3B8)
                                 }
-                                isHourInInterval(hourVal, alpineEndLocal, (sunsetLocal + 1.0) % 24.0) -> {
-                                    Color(0xFFEF4444) // Crimson Red - Critical Danger (after turnaround)
+                                aStart != null && aEnd != null &&
+                                    isHourInInterval(hourVal, aStart, aEnd) -> {
+                                    alpineSafeColor // Alpine Safe Window
                                 }
-                                isHourInInterval(hourVal, (alpineStartLocal - 1.5 + 24.0) % 24.0, alpineStartLocal) -> {
-                                    Color(0xFFF59E0B) // Amber - Pre-Alpine Prep
+                                aEnd != null && sEnd != null &&
+                                    isHourInInterval(hourVal, aEnd, (sEnd + 1.0) % 24.0) -> {
+                                    alpineDangerColor // Critical Danger (after turnaround)
+                                }
+                                aStart != null &&
+                                    isHourInInterval(hourVal, (aStart - 1.5 + 24.0) % 24.0, aStart) -> {
+                                    alpineCautionColor // Pre-Alpine Prep
                                 }
                                 else -> {
                                     if (isDark) Color(0xFF1E293B) else Color(0xFF94A3B8) // Deep Night / Rest
@@ -10031,14 +12382,14 @@ fun MountaineeringStatsSection(
                                 .size(16.dp)
                                 .clip(RoundedCornerShape(100))
                                 .background(Color.White)
-                                .border(3.5.dp, Color(0xFF10B981), RoundedCornerShape(100)),
+                                .border(3.5.dp, getAccentColor(), RoundedCornerShape(100)),
                             contentAlignment = Alignment.Center
                         ) {
                             Box(
                                 modifier = Modifier
                                     .size(4.dp)
                                     .clip(RoundedCornerShape(100))
-                                    .background(Color(0xFF10B981))
+                                    .background(getAccentColor())
                             )
                         }
                         if (ratio < 0.999f) {
@@ -10063,13 +12414,13 @@ fun MountaineeringStatsSection(
                     Text(
                         text = "آغاز بازه: $alpineStartPersian",
                         fontSize = 8.5.sp,
-                        color = Color(0xFF10B981),
+                        color = alpineSafeColor,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = "سررسید فرود: $alpineEndPersian",
                         fontSize = 8.5.sp,
-                        color = Color(0xFFEF4444),
+                        color = alpineDangerColor,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -10087,15 +12438,15 @@ fun MountaineeringStatsSection(
                         Text("استراحت/شب", fontSize = 7.5.sp, color = textSecondary, fontWeight = FontWeight.Bold)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(Color(0xFFF59E0B)))
+                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(alpineCautionColor))
                         Text("آماده‌سازی", fontSize = 7.5.sp, color = textSecondary, fontWeight = FontWeight.Bold)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(Color(0xFF10B981)))
+                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(alpineSafeColor))
                         Text("پنجره آلپاین (صعود ایمن)", fontSize = 7.5.sp, color = textSecondary, fontWeight = FontWeight.Bold)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(Color(0xFFEF4444)))
+                        Box(modifier = Modifier.size(6.dp).clip(RoundedCornerShape(100)).background(alpineDangerColor))
                         Text("خطر/فرود اضطراری", fontSize = 7.5.sp, color = textSecondary, fontWeight = FontWeight.Bold)
                     }
                 }
@@ -10107,8 +12458,8 @@ fun MountaineeringStatsSection(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(alpineReport.color.copy(alpha = if (isDark) 0.05f else 0.1f), RoundedCornerShape(12.dp))
-                    .border(1.dp, alpineReport.color.copy(alpha = if (isDark) 0.16f else 0.35f), RoundedCornerShape(12.dp))
+                    .background(alpineTone.container, RoundedCornerShape(12.dp))
+                    .border(1.dp, alpineTone.border, RoundedCornerShape(12.dp))
                     .padding(12.dp)
             ) {
                 Row(
@@ -10118,7 +12469,7 @@ fun MountaineeringStatsSection(
                     Icon(
                         imageVector = alpineReport.icon,
                         contentDescription = null,
-                        tint = alpineReport.color,
+                        tint = alpineColor,
                         modifier = Modifier
                             .padding(top = 1.dp)
                             .size(16.dp)
@@ -10129,7 +12480,7 @@ fun MountaineeringStatsSection(
                             text = "سیستم توصیه ایمنی آلپاین (تلفیق زنده):",
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = alpineReport.color
+                            color = alpineColor
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
@@ -10154,6 +12505,15 @@ fun MountaineeringStatsSection(
 
 
 
+/**
+ * Single lock contract shared by hourly cards, the analyst cockpit and
+ * selection reset: free users can open only the current hour and next five
+ * hours of today; past hours and +6 onward are locked.
+ */
+internal fun isHourLocked(index: Int, currentHourIdx: Int, isPremium: Boolean): Boolean =
+    !isPremium && currentHourIdx >= 0 &&
+        (index < currentHourIdx || (index - currentHourIdx) >= 6)
+
 data class CompiledHourlyItem(
     val id: String,
     val index: Int,
@@ -10163,13 +12523,14 @@ data class CompiledHourlyItem(
     val tempPersian: String,
     val apparentTempVal: Double,
     val apparentTempPersian: String,
-    val relativeHumidityVal: Int,
+    val relativeHumidityVal: Int?,
     val relativeHumidityPersian: String,
     val windSpeedVal: Double,
     val windSpeedPersian: String,
+    val windSpeed10mVal: Double = windSpeedVal,
     val windGustsVal: Double,
     val windGustsPersian: String,
-    val prob: Int,
+    val prob: Int?,
     val probPersian: String,
     val precipitationMm: Double,
     val precipitationPersian: String,
@@ -10179,23 +12540,463 @@ data class CompiledHourlyItem(
     val visibilityPersian: String,
     val freezingLevelMeters: Double,
     val freezingLevelPersian: String,
-    val uvIndexVal: Double,
+    val uvIndexVal: Double?,
     val uvIndexPersian: String,
-    val windDirectionVal: Double = 0.0,
+    val windDirectionVal: Double? = null,
     val windDirectionPersian: String = "نامشخص",
-    val pressureVal: Double = 1013.25,
-    val pressurePersian: String = "۱۰۱۳",
-    val isDay: Int = 1,
+    val pressureVal: Double? = null,
+    val pressurePersian: String = "نامشخص",
+    val isDay: Int? = null,
     val frostbiteWarning: String? = null,
     val suddenChangeWarning: String? = null
 )
 
+data class HourlyRiskLevels(
+    val wind: RiskLevel? = null,
+    val gust: RiskLevel? = null,
+    val temperature: RiskLevel? = null,
+    val apparent: RiskLevel? = null,
+    val precipitation: RiskLevel? = null,
+    val snowfall: RiskLevel? = null,
+    val visibility: RiskLevel? = null,
+    val humidity: RiskLevel? = null,
+    val freezing: RiskLevel? = null,
+    val uv: RiskLevel? = null,
+    val cape: RiskLevel? = null,
+    val thunder: RiskLevel? = null,
+    val pressure: RiskLevel? = null,
+    val isFreezingRain: Boolean = false,
+    val criticalObservationsComplete: Boolean = true
+) {
+    /**
+     * Worst condition within this hour. Known hazards stay visible, but a
+     * calm summary is only certified [RiskLevel.SAFE] when the critical
+     * observations needed to judge the hour are actually present.
+     */
+    val overall: RiskLevel?
+        get() {
+            val worst = RiskAggregation.worstOf(
+                wind, gust, temperature, apparent, precipitation, snowfall,
+                visibility, humidity, freezing, uv, cape, thunder, pressure
+            ) ?: return null
+            return when {
+                worst != RiskLevel.SAFE -> worst
+                criticalObservationsComplete -> RiskLevel.SAFE
+                else -> null
+            }
+        }
+}
+
+/**
+ * Evaluates every hourly metric through [RiskPolicy] so hourly cards and the
+ * analyst cockpit can never drift from the shared thresholds. Nullable inputs
+ * preserve missing/corrupt observations as unknown instead of coercing them
+ * into calm defaults; [HourlyRiskLevels.overall] refuses to certify SAFE from
+ * incomplete critical observations.
+ */
+internal fun evaluateHourlyRisks(
+    tempC: Double?,
+    apparentC: Double?,
+    windSpeedKmh: Double?,
+    windGustKmh: Double?,
+    altitudeM: Int,
+    humidityPct: Double?,
+    precipitationMm: Double?,
+    precipProbabilityPct: Int?,
+    snowfallCm: Double?,
+    visibilityMeters: Double?,
+    cloudCoverPct: Double?,
+    freezingLevelM: Double?,
+    uvIndex: Double?,
+    isNight: Boolean,
+    capeJKg: Double?,
+    weatherCode: Int?,
+    pressureHpa: Double?
+): HourlyRiskLevels {
+    val validTemp = tempC?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+    val validApparent = apparentC?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+    val validWind = MountaineeringHelper.normalizeWindSpeedOrNull(windSpeedKmh, "km/h")
+    val validGust = MountaineeringHelper.normalizeWindSpeedOrNull(windGustKmh, "km/h")
+    val validHumidity = humidityPct?.takeIf { it.isFinite() && it >= 0.0 && it <= 100.0 }
+    val validProb = MountaineeringHelper.sanitizeProbabilityPercentOrNull(precipProbabilityPct)
+    val validPrecip = precipitationMm?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+    val validSnow = snowfallCm?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+    val validCode = weatherCode?.takeIf { it in 0..99 }
+    val vis = visibilityMeters?.takeIf { it.isFinite() && it >= 0.0 }
+    val cloud = MountaineeringHelper.sanitizeCloudCover(cloudCoverPct)
+    val freezing = MountaineeringHelper.validFreezingLevelMeters(freezingLevelM)
+
+    // Wet-bulb phase is only computed from valid observations; a missing
+    // humidity observation falls back to the dry-bulb temperature while a
+    // corrupt humidity observation leaves the phase unknown.
+    val phaseTemp: Double? = when {
+        validTemp == null -> null
+        humidityPct == null -> validTemp
+        validHumidity != null -> MountaineeringHelper.wetBulbTemp(validTemp, validHumidity)
+        else -> null
+    }
+
+    val precipCorrupt = precipitationMm != null && validPrecip == null
+    val snowCorrupt = snowfallCm != null && validSnow == null
+    val effectiveSnowfallCm: Double? = when {
+        snowCorrupt -> null
+        validSnow != null && validSnow > 0.0 -> validSnow
+        validSnow != null && validSnow == 0.0 -> when {
+            precipCorrupt -> null
+            validPrecip == null -> 0.0
+            validPrecip == 0.0 -> 0.0
+            phaseTemp == null -> null
+            phaseTemp <= 0.5 -> validPrecip * 0.8
+            else -> 0.0
+        }
+        // Missing snowfall observation: only liquid-equivalent fallback when
+        // precipitation and the phase temperature are both known.
+        else -> when {
+            precipCorrupt -> null
+            validPrecip == null -> null
+            validPrecip == 0.0 -> 0.0
+            phaseTemp == null -> null
+            phaseTemp <= 0.5 -> validPrecip * 0.8
+            else -> 0.0
+        }
+    }
+
+    val isFreezingRain = (validCode != null && validCode in setOf(56, 57, 66, 67)) ||
+        (phaseTemp != null && phaseTemp <= 0.5 &&
+            validTemp != null && validTemp in -2.5..1.8 &&
+            validPrecip != null && validPrecip > 0.1 &&
+            effectiveSnowfallCm != null && effectiveSnowfallCm < 0.2)
+
+    val probabilityWarning: RiskLevel? = validProb?.let { prob ->
+        val level = RiskPolicy.precipitation(
+            probabilityPct = prob,
+            amountMm = 0.0,
+            isFreezingRain = false,
+            period = RiskPolicy.Period.HOURLY,
+            humidityPct = null
+        )
+        if (level != RiskLevel.SAFE) level else null
+    }
+
+    val precipitationRisk: RiskLevel? = when {
+        isFreezingRain -> RiskLevel.DANGER
+        validPrecip != null -> {
+            val computed = RiskPolicy.precipitation(
+                probabilityPct = validProb,
+                amountMm = validPrecip,
+                isFreezingRain = false,
+                period = RiskPolicy.Period.HOURLY,
+                humidityPct = validHumidity
+            )
+            when {
+                computed != RiskLevel.SAFE -> computed
+                // A corrupt non-null probability cannot certify SAFE.
+                precipProbabilityPct != null && validProb == null -> null
+                else -> computed
+            }
+        }
+        // Missing/corrupt amount: probability can still raise a warning, but
+        // a low/absent probability cannot certify a safe hour.
+        precipProbabilityPct != null && validProb == null -> null
+        else -> probabilityWarning
+    }
+
+    val snowfallRisk = RiskPolicy.snowfallOrNull(effectiveSnowfallCm, RiskPolicy.Period.HOURLY)
+    val humidityRisk: RiskLevel? = when {
+        humidityPct == null -> RiskPolicy.humidity(null, vis, cloud)
+        validHumidity == null -> null
+        else -> RiskPolicy.humidity(validHumidity, vis, cloud)
+    }
+    val windRisk = if (validWind != null && validGust != null) {
+        RiskPolicy.windOrNull(validWind, validGust, altitudeM)
+    } else null
+    val gustRisk = RiskPolicy.windGustOrNull(windGustKmh, altitudeM)
+    val temperatureRisk =
+        if (validTemp != null && validApparent != null) RiskPolicy.temperature(validTemp, validApparent) else null
+    val apparentRisk = RiskPolicy.apparentOrNull(apparentC)
+    val visibilityRisk = RiskPolicy.visibility(vis, cloud)
+    val freezingRisk = RiskPolicy.freezingLevel(freezing, altitudeM)
+    val uvRisk = if (isNight) {
+        RiskPolicy.uv(0.0, isNight = true)
+    } else {
+        RiskPolicy.uvOrNull(uvIndex, isNight = false)
+    }
+    val capeRisk = RiskPolicy.capeOrNull(capeJKg)
+    val thunderRisk = RiskPolicy.thunderOrNull(weatherCode)
+    val pressureRisk = MountaineeringHelper.validPressureHpa(pressureHpa)
+        ?.let { RiskPolicy.pressureAtAltitude(it, altitudeM) }
+
+    val criticalComplete = validTemp != null && validApparent != null &&
+        validWind != null && validGust != null &&
+        validCode != null &&
+        precipitationRisk != null && snowfallRisk != null &&
+        uvRisk != null && capeRisk != null && thunderRisk != null
+
+    return HourlyRiskLevels(
+        wind = windRisk,
+        gust = gustRisk,
+        temperature = temperatureRisk,
+        apparent = apparentRisk,
+        precipitation = precipitationRisk,
+        snowfall = snowfallRisk,
+        visibility = visibilityRisk,
+        humidity = humidityRisk,
+        freezing = freezingRisk,
+        uv = uvRisk,
+        cape = capeRisk,
+        thunder = thunderRisk,
+        pressure = pressureRisk,
+        isFreezingRain = isFreezingRain,
+        criticalObservationsComplete = criticalComplete
+    )
+}
+
+private fun hourlyRiskLabelsAt(levels: HourlyRiskLevels, level: RiskLevel): String {
+    val labels = mutableListOf<String>()
+    if (levels.wind == level || levels.gust == level) labels.add("باد/تندباد")
+    if (levels.temperature == level || levels.apparent == level) labels.add("دما/سوزباد")
+    if (levels.precipitation == level) labels.add("بارش")
+    if (levels.snowfall == level) labels.add("برف تازه")
+    if (levels.visibility == level) labels.add("دید/ابر")
+    if (levels.humidity == level) labels.add("رطوبت/مه")
+    if (levels.freezing == level) labels.add("تراز انجماد")
+    if (levels.uv == level) labels.add("UV")
+    if (levels.cape == level) labels.add("CAPE")
+    if (levels.thunder == level) labels.add("رعدوبرق")
+    if (levels.pressure == level) labels.add("افت فشار")
+    return labels.joinToString("، ")
+}
+
+private fun hourlyRiskLabel(level: RiskLevel): String = when (level) {
+    RiskLevel.DANGER -> "بحرانی"
+    RiskLevel.CAUTION -> "نیازمند احتیاط"
+    RiskLevel.SAFE -> "ایمن"
+}
+
+data class DailyRiskLevels(
+    val wind: RiskLevel?,
+    val gust: RiskLevel?,
+    val temperature: RiskLevel?,
+    val apparent: RiskLevel?,
+    val precipitation: RiskLevel?,
+    val snowfall: RiskLevel?,
+    val uv: RiskLevel?,
+    val thunder: RiskLevel?,
+    val visibility: RiskLevel? = null,
+    val humidity: RiskLevel? = null,
+    val freezing: RiskLevel? = null,
+    val cape: RiskLevel? = null,
+    val pressure: RiskLevel? = null,
+    val isFreezingRain: Boolean = false,
+    val criticalObservationsComplete: Boolean = true
+) {
+    /**
+     * Worst condition within this day; unknown (`null`) metrics are ignored.
+     * A calm day is only certified [RiskLevel.SAFE] when the critical
+     * observations needed to judge it are all present and valid.
+     */
+    val overall: RiskLevel?
+        get() {
+            val worst = RiskAggregation.worstOf(
+                wind, gust, temperature, apparent, precipitation, snowfall,
+                visibility, humidity, freezing, uv, cape, thunder, pressure
+            ) ?: return null
+            return when {
+                worst != RiskLevel.SAFE -> worst
+                criticalObservationsComplete -> RiskLevel.SAFE
+                else -> null
+            }
+        }
+}
+
+/** Shared snow-phase temperature: uses wet-bulb only with valid humidity. */
+internal fun resolveDailySnowPhaseTemp(
+    tempMinC: Double?,
+    humidityPct: Double?
+): Double? {
+    val temp = tempMinC?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 } ?: return null
+    val humidity = MountaineeringHelper.sanitizeHumidityOrNull(humidityPct)
+    return if (humidity != null) MountaineeringHelper.wetBulbTemp(temp, humidity) else temp
+}
+
+/**
+ * Evaluates the daily summary values (min/max temperature, wind maxima,
+ * accumulated rain/snow, peak probability/UV and representative weather code)
+ * through [RiskPolicy]. Hourly-level risks are merged separately.
+ */
+internal fun evaluateDailyRisks(
+    tempMaxC: Double?,
+    tempMinC: Double?,
+    apparentMinC: Double?,
+    apparentMaxC: Double?,
+    windSpeedMaxKmh: Double?,
+    windGustMaxKmh: Double?,
+    altitudeM: Int,
+    precipitationProbabilityMaxPct: Int?,
+    precipitationSumMm: Double?,
+    snowfallSumCm: Double?,
+    weatherCode: Int?,
+    uvIndex: Double?,
+    humidityPct: Double? = null
+): DailyRiskLevels {
+    val validProb = MountaineeringHelper.sanitizeProbabilityPercentOrNull(precipitationProbabilityMaxPct)
+    val validPrecipMm = precipitationSumMm?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+    val validSnowCm = snowfallSumCm?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+    val precipCorrupt = precipitationSumMm != null && validPrecipMm == null
+    val snowCorrupt = snowfallSumCm != null && validSnowCm == null
+    val validTempMin = tempMinC?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+    val validTempMax = tempMaxC?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+    val validApparentMin = apparentMinC?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+    val validApparentMax = apparentMaxC?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+    val validWindMax = windSpeedMaxKmh?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+    val validGustMax = windGustMaxKmh?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+    val phaseTempC = resolveDailySnowPhaseTemp(validTempMin, humidityPct)
+    val effectiveSnowfallCm: Double? = when {
+        snowCorrupt -> null
+        validSnowCm != null && validSnowCm > 0.0 -> validSnowCm
+        validSnowCm != null && validSnowCm == 0.0 -> when {
+            precipCorrupt -> null
+            validPrecipMm == null -> 0.0
+            validPrecipMm == 0.0 -> 0.0
+            phaseTempC == null -> null
+            phaseTempC <= 0.5 -> validPrecipMm * 0.8
+            else -> 0.0
+        }
+        else -> when {
+            precipCorrupt -> null
+            validPrecipMm == null -> null
+            validPrecipMm == 0.0 -> 0.0
+            phaseTempC == null -> null
+            phaseTempC <= 0.5 -> validPrecipMm * 0.8
+            else -> 0.0
+        }
+    }
+    val validWeatherCode = weatherCode?.takeIf { it in 0..99 }
+    val isFreezingRain = validWeatherCode in setOf(56, 57, 66, 67)
+    val temperatureCandidates = buildList {
+        listOfNotNull(validTempMin, validTempMax).forEach { airC ->
+            add(RiskPolicy.coldAirOrNull(airC))
+            add(RiskPolicy.heatAirOrNull(airC))
+        }
+        listOfNotNull(validApparentMin, validApparentMax).forEach { apparentC ->
+            add(RiskPolicy.coldApparentOrNull(apparentC))
+            add(RiskPolicy.heatApparentOrNull(apparentC))
+        }
+    }
+    val apparentCandidates = listOfNotNull(validApparentMin, validApparentMax).flatMap { apparentC ->
+        listOf(RiskPolicy.coldApparentOrNull(apparentC), RiskPolicy.heatApparentOrNull(apparentC))
+    }
+    val precipitationRisk: RiskLevel? = if (isFreezingRain) {
+        RiskLevel.DANGER
+    } else {
+        RiskPolicy.precipitationOrNull(
+            probabilityPct = precipitationProbabilityMaxPct,
+            amountMm = precipitationSumMm,
+            isFreezingRain = false,
+            period = RiskPolicy.Period.DAILY
+        )
+    }
+    val snowfallRisk = RiskPolicy.snowfallOrNull(effectiveSnowfallCm, RiskPolicy.Period.DAILY)
+    val uvRisk = RiskPolicy.uvOrNull(uvIndex, isNight = false)
+    val windRisk = RiskPolicy.windOrNull(validWindMax, validGustMax, altitudeM)
+    val gustRisk = RiskPolicy.windGustOrNull(validGustMax, altitudeM)
+    val criticalComplete = validTempMin != null && validTempMax != null &&
+        validApparentMin != null && validApparentMax != null &&
+        validWindMax != null && validGustMax != null &&
+        validProb != null && validPrecipMm != null && validSnowCm != null &&
+        validWeatherCode != null && uvRisk != null
+    return DailyRiskLevels(
+        wind = windRisk,
+        gust = gustRisk,
+        temperature = RiskAggregation.worstOf(temperatureCandidates),
+        apparent = RiskAggregation.worstOf(apparentCandidates),
+        precipitation = precipitationRisk,
+        snowfall = snowfallRisk,
+        uv = uvRisk,
+        thunder = RiskPolicy.thunderOrNull(weatherCode),
+        isFreezingRain = isFreezingRain,
+        criticalObservationsComplete = criticalComplete
+    )
+}
+
+internal fun HourlyRiskLevels.asDailyRiskLevels(): DailyRiskLevels = DailyRiskLevels(
+    wind = wind,
+    gust = gust,
+    temperature = temperature,
+    apparent = apparent,
+    precipitation = precipitation,
+    snowfall = snowfall,
+    uv = uv,
+    thunder = thunder,
+    visibility = visibility,
+    humidity = humidity,
+    freezing = freezing,
+    cape = cape,
+    pressure = pressure,
+    isFreezingRain = isFreezingRain,
+    criticalObservationsComplete = criticalObservationsComplete
+)
+
+/** Merges two daily risk summaries, keeping the worst value of each metric. */
+internal fun mergeDailyRisks(a: DailyRiskLevels, b: DailyRiskLevels): DailyRiskLevels = DailyRiskLevels(
+    wind = maxNullableRiskLevel(a.wind, b.wind),
+    gust = maxNullableRiskLevel(a.gust, b.gust),
+    temperature = maxNullableRiskLevel(a.temperature, b.temperature),
+    apparent = maxNullableRiskLevel(a.apparent, b.apparent),
+    precipitation = maxNullableRiskLevel(a.precipitation, b.precipitation),
+    snowfall = maxNullableRiskLevel(a.snowfall, b.snowfall),
+    uv = RiskAggregation.worstOf(a.uv, b.uv),
+    thunder = maxNullableRiskLevel(a.thunder, b.thunder),
+    visibility = RiskAggregation.worstOf(a.visibility, b.visibility),
+    humidity = RiskAggregation.worstOf(a.humidity, b.humidity),
+    freezing = RiskAggregation.worstOf(a.freezing, b.freezing),
+    cape = RiskAggregation.worstOf(a.cape, b.cape),
+    pressure = RiskAggregation.worstOf(a.pressure, b.pressure),
+    isFreezingRain = a.isFreezingRain || b.isFreezingRain,
+    criticalObservationsComplete = a.criticalObservationsComplete && b.criticalObservationsComplete
+)
+
+/** Adds one hour's central risk evaluation into a daily accumulator. */
+internal fun mergeDailyRisk(daily: DailyRiskLevels, hour: HourlyRiskLevels): DailyRiskLevels =
+    mergeDailyRisks(daily, hour.asDailyRiskLevels())
+
+private fun maxNullableRiskLevel(a: RiskLevel?, b: RiskLevel?): RiskLevel? =
+    RiskAggregation.worstOf(a, b)
+
+private fun dailyRiskLabelsAt(levels: DailyRiskLevels, level: RiskLevel): String {
+    val labels = mutableListOf<String>()
+    if (levels.wind == level || levels.gust == level) labels.add("باد/تندباد")
+    if (levels.temperature == level || levels.apparent == level) labels.add("دما/سوزباد")
+    if (levels.precipitation == level) labels.add("بارش")
+    if (levels.snowfall == level) labels.add("برف تازه")
+    if (levels.visibility == level) labels.add("دید/ابر")
+    if (levels.humidity == level) labels.add("رطوبت/مه")
+    if (levels.freezing == level) labels.add("تراز انجماد")
+    if (levels.uv == level) labels.add("UV")
+    if (levels.cape == level) labels.add("CAPE")
+    if (levels.thunder == level) labels.add("رعدوبرق")
+    if (levels.pressure == level) labels.add("افت فشار")
+    return labels.joinToString("، ")
+}
+
+private fun dailyRiskLabel(level: RiskLevel): String = when (level) {
+    RiskLevel.DANGER -> "بحرانی"
+    RiskLevel.CAUTION -> "نیازمند احتیاط"
+    RiskLevel.SAFE -> "ایمن"
+}
+
+private fun safetyStatusOf(level: RiskLevel): com.example.ui.util.SafetyStatus = when (level) {
+    RiskLevel.DANGER -> com.example.ui.util.SafetyStatus.RED
+    RiskLevel.CAUTION -> com.example.ui.util.SafetyStatus.YELLOW
+    RiskLevel.SAFE -> com.example.ui.util.SafetyStatus.GREEN
+}
+
 data class HourlySafetyReport(
     val status: String,
     val advice: String,
-    val color: Color,
     val message: String,
-    val statusEnum: com.example.ui.util.SafetyStatus
+    val riskLevel: RiskLevel,
+    val risks: HourlyRiskLevels
 )
 
 data class MetricStatus(
@@ -10205,75 +13006,132 @@ data class MetricStatus(
 )
 
 fun getMetricStatus(
-    level: String,
+    level: RiskLevel?,
     isDark: Boolean
 ): MetricStatus {
-    return when (level) {
-        "CRITICAL" -> {
-            val tint = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-            val bg = if (isDark) Color(0xFF261012) else Color(0xFFFFEBEE)
-            val borderColor = if (isDark) Color(0xFFFF5252).copy(alpha = 0.35f) else Color(0xFFB91C1C).copy(alpha = 0.5f)
-            MetricStatus(bg = bg, border = BorderStroke(1.5.dp, borderColor), tint = tint)
-        }
-        "WARNING" -> {
-            val tint = if (isDark) Color(0xFFFFD54F) else Color(0xFFB45309)
-            val bg = if (isDark) Color(0xFF241F0A) else Color(0xFFFFFDE7)
-            val borderColor = if (isDark) Color(0xFFFFD54F).copy(alpha = 0.35f) else Color(0xFFB45309).copy(alpha = 0.45f)
-            MetricStatus(bg = bg, border = BorderStroke(1.2.dp, borderColor), tint = tint)
-        }
-        else -> { // "SAFE" / "NORMAL"
-            val tint = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-            val bg = if (isDark) Color(0xFF0C1A12) else Color(0xFFE8F5E9)
-            val borderColor = if (isDark) Color(0xFF00FF87).copy(alpha = 0.15f) else Color(0xFF15803D).copy(alpha = 0.25f)
-            MetricStatus(bg = bg, border = BorderStroke(1.dp, borderColor), tint = tint)
-        }
+    val tone = RiskPalette.tone(level, isDark)
+    val borderWidth = when (level) {
+        RiskLevel.DANGER -> 1.5.dp
+        RiskLevel.CAUTION -> 1.2.dp
+        else -> 1.dp
     }
+    return MetricStatus(
+        bg = tone.container,
+        border = BorderStroke(borderWidth, tone.border),
+        tint = tone.tint
+    )
 }
 
 fun getHourlySafetyReport(
     item: CompiledHourlyItem, 
     hourly: com.example.data.remote.HourlyData, 
     altitude: Int, 
-    isDark: Boolean,
     mountain: com.example.data.local.MountainEntity,
     offsetHours: Double,
     minutely15: com.example.data.remote.Minutely15Data? = null,
     units: com.example.data.remote.WeatherUnits? = null,
-    daily: com.example.data.remote.DailyData? = null
+    daily: com.example.data.remote.DailyData? = null,
+    isCurrentHour: Boolean = false
 ): HourlySafetyReport {
-    val adjPressure = item.pressureVal
-    val dewPointVal = com.example.ui.util.MountaineeringHelper.calculateDewPoint(item.tempVal, item.relativeHumidityVal.toDouble())
-    val snowfallVal = hourly.snowfall?.getOrNull(item.index) ?: 0.0
+    val adjPressure = MountaineeringHelper.validPressureHpa(item.pressureVal)
+    val humidityDouble = MountaineeringHelper.sanitizeHumidityOrNull(
+        item.relativeHumidityVal?.toDouble()
+    )
+    val tempVal = item.tempVal.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+    val apparentVal = item.apparentTempVal.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+    val wind80Val = item.windSpeedVal.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+    val wind10Val = item.windSpeed10mVal.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+    val gustVal = item.windGustsVal.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+    val precipVal = item.precipitationMm.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+    val probVal = MountaineeringHelper.sanitizeProbabilityPercentOrNull(item.prob)
+    val cloudVal = item.cloudCoverVal.takeIf { it in 0..100 }?.toDouble()
+    val visibilityVal = item.visibilityMeters.takeIf { it.isFinite() && it >= 0.0 }
+    val freezingVal = MountaineeringHelper.validFreezingLevelMeters(item.freezingLevelMeters)
+    val weatherCodeVal = item.weatherCode.takeIf { it in 0..99 }
+    val windDirectionVal = item.windDirectionVal?.takeIf { it.isFinite() }
+    val dewPointVal = if (tempVal != null && humidityDouble != null) {
+        com.example.ui.util.MountaineeringHelper.calculateDewPoint(tempVal, humidityDouble)
+    } else null
+    val tempUnit = units?.temperature2m ?: "°C"
+    val windUnit = units?.windSpeed10m ?: "km/h"
+    val wind80Unit = units?.windSpeed80m ?: windUnit
+    val gustUnit = units?.windGusts10m ?: windUnit
+    val precipUnit = units?.precipitation ?: "mm"
+    val snowUnit = units?.snowfall ?: "cm"
+    val snowfallVal = com.example.ui.util.MountaineeringHelper.normalizeSnowfallCmOrNull(
+        hourly.snowfall?.getOrNull(item.index),
+        snowUnit
+    )
+    val capeVal = MountaineeringHelper.sanitizeCapeOrNull(hourly.cape?.getOrNull(item.index))
+    val hourlyRisks = evaluateHourlyRisks(
+        tempC = tempVal,
+        apparentC = apparentVal,
+        windSpeedKmh = wind80Val,
+        windGustKmh = gustVal,
+        altitudeM = altitude,
+        humidityPct = humidityDouble,
+        precipitationMm = precipVal,
+        precipProbabilityPct = probVal,
+        snowfallCm = snowfallVal,
+        visibilityMeters = visibilityVal,
+        cloudCoverPct = cloudVal,
+        freezingLevelM = freezingVal,
+        uvIndex = item.uvIndexVal,
+        isNight = item.isDay == 0,
+        capeJKg = capeVal,
+        weatherCode = weatherCodeVal,
+        pressureHpa = adjPressure
+    )
     
     val simulatedCurrent = com.example.data.remote.CurrentWeather(
         time = item.id,
-        temperature2m = item.tempVal,
-        relativeHumidity2m = item.relativeHumidityVal.toDouble(),
-        apparentTemperature = item.apparentTempVal,
-        precipitation = item.precipitationMm,
+        // Missing/corrupt primitive observations stay explicit NaN/UNKNOWN
+        // sentinels; nullable fields stay null instead of friendly defaults.
+        temperature2m = tempVal ?: Double.NaN,
+        relativeHumidity2m = humidityDouble,
+        apparentTemperature = apparentVal,
+        precipitation = precipVal,
         snowfall = snowfallVal,
-        weatherCode = item.weatherCode,
-        windSpeed10m = item.windSpeedVal,
-        windDirection10m = 0.0,
-        windSpeed80m = item.windSpeedVal,
-        windDirection80m = 0.0,
+        weatherCode = WeatherCodeHelper.normalizeWeatherCode(weatherCodeVal),
+        windSpeed10m = wind10Val ?: Double.NaN,
+        windDirection10m = windDirectionVal,
+        windSpeed80m = wind80Val,
+        windDirection80m = windDirectionVal,
         surfacePressure = adjPressure,
-        pressureMsl = hourly.pressureMsl?.getOrNull(item.index) ?: 1013.25,
-        freezingLevelHeight = item.freezingLevelMeters,
-        windGusts10m = item.windGustsVal,
-        visibility = item.visibilityMeters,
-        cloudCover = item.cloudCoverVal.toDouble(),
-        cloudCoverLow = hourly.cloudCoverLow?.getOrNull(item.index),
-        cloudCoverMid = hourly.cloudCoverMid?.getOrNull(item.index),
-        cloudCoverHigh = hourly.cloudCoverHigh?.getOrNull(item.index),
-        soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(item.index),
+        pressureMsl = MountaineeringHelper.validPressureHpa(hourly.pressureMsl?.getOrNull(item.index)),
+        freezingLevelHeight = freezingVal,
+        windGusts10m = gustVal,
+        visibility = visibilityVal,
+        cloudCover = cloudVal,
+        cloudCoverLow = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCoverLow?.getOrNull(item.index)),
+        cloudCoverMid = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCoverMid?.getOrNull(item.index)),
+        cloudCoverHigh = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCoverHigh?.getOrNull(item.index)),
+        soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(item.index)
+            ?.takeIf { it.isFinite() },
         isDay = item.isDay,
         dewPoint2m = dewPointVal,
-        cape = hourly.cape?.getOrNull(item.index)
+        cape = capeVal,
+        snowDepth = hourly.snowDepth?.getOrNull(item.index)
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+    )
+
+    // CompiledHourlyItem fields are normalized metric values; evaluateSafety
+    // expects current fields in the response's source units (while hourly and
+    // daily arrays also remain source units). Convert once to source units so
+    // imperial responses are never double-converted.
+    val sourceSimulatedCurrent = simulatedCurrent.copy(
+        temperature2m = tempVal?.let { MountaineeringHelper.temperatureFromC(it, tempUnit) } ?: Double.NaN,
+        apparentTemperature = apparentVal?.let { MountaineeringHelper.temperatureFromC(it, tempUnit) },
+        dewPoint2m = dewPointVal?.let { MountaineeringHelper.temperatureFromC(it, tempUnit) },
+        precipitation = precipVal?.let { MountaineeringHelper.precipitationFromMm(it, precipUnit) },
+        snowfall = snowfallVal?.let { MountaineeringHelper.snowfallFromCm(it, snowUnit) },
+        windSpeed10m = wind10Val?.let { MountaineeringHelper.windSpeedFromKmh(it, windUnit) } ?: Double.NaN,
+        windSpeed80m = wind80Val?.let { MountaineeringHelper.windSpeedFromKmh(it, wind80Unit) },
+        windGusts10m = gustVal?.let { MountaineeringHelper.windSpeedFromKmh(it, gustUnit) }
     )
 
     val report = com.example.ui.util.MountaineeringHelper.evaluateSafety(
-        current = simulatedCurrent,
+        current = sourceSimulatedCurrent,
         hourly = hourly,
         daily = daily,
         altitudeOverride = altitude,
@@ -10281,7 +13139,8 @@ fun getHourlySafetyReport(
         slopeAngle = mountain.slopeAngle,
         aspect = mountain.aspect,
         offsetHours = offsetHours,
-        minutely15 = minutely15,
+        minutely15 = minutely15.takeIf { isCurrentHour },
+        useMinutely15 = isCurrentHour,
         summitElevation = mountain.altitude.toDouble(),
         baseElevation = (mountain.altitude - 1500.0).coerceAtLeast(1000.0),
         units = units,
@@ -10289,32 +13148,51 @@ fun getHourlySafetyReport(
         longitude = mountain.longitude
     )
 
-    val reportColor = when (report.status) {
-        com.example.ui.util.SafetyStatus.RED -> if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-        com.example.ui.util.SafetyStatus.YELLOW -> if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-        com.example.ui.util.SafetyStatus.GREEN -> if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
+    val engineLevel = RiskAggregation.of(report.status)
+    val centralOverall = hourlyRisks.overall
+    // If the engine found no proven hazard but critical hourly observations
+    // are missing/corrupt, never certify the slot as SAFE. HourlySafetyReport
+    // keeps a non-null RiskLevel for API compatibility, so an explicit unknown
+    // CAUTION state is reported instead of green.
+    val incompleteUnknown = centralOverall == null && engineLevel == RiskLevel.SAFE
+    val finalLevel = if (incompleteUnknown) {
+        RiskLevel.CAUTION
+    } else {
+        RiskAggregation.combine(report.status, listOf(centralOverall))
     }
 
-    val statusStr = when (report.status) {
-        com.example.ui.util.SafetyStatus.RED -> "بحرانی و پرخطر"
-        com.example.ui.util.SafetyStatus.YELLOW -> "نیازمند احتیاط شدید"
-        else -> "ایمن و مساعد"
+    val statusStr = if (incompleteUnknown) {
+        "داده ناقص / وضعیت نامشخص"
+    } else when (finalLevel) {
+        RiskLevel.DANGER -> "بحرانی و پرخطر"
+        RiskLevel.CAUTION -> "نیازمند احتیاط شدید"
+        RiskLevel.SAFE -> "ایمن و مساعد"
     }
 
-    val adviceStr = when (report.status) {
-        com.example.ui.util.SafetyStatus.RED -> "کنسلی صعود و فرود فوری"
-        com.example.ui.util.SafetyStatus.YELLOW -> "صعود فنی با تجهیزات کامل"
-        else -> "پنجره طلایی صعود باز است"
+    val adviceStr = if (incompleteUnknown) {
+        "احتیاط؛ داده‌های حیاتی کامل نیست"
+    } else when (finalLevel) {
+        RiskLevel.DANGER -> "کنسلی صعود و فرود فوری"
+        RiskLevel.CAUTION -> "صعود فنی با تجهیزات کامل"
+        RiskLevel.SAFE -> "پنجره طلایی صعود باز است"
     }
 
-    val messageStr = report.description
+    val centralWorse = !incompleteUnknown && finalLevel.severity > engineLevel.severity
+    val centralReason = if (centralWorse) hourlyRiskLabelsAt(hourlyRisks, finalLevel) else ""
+    val messageStr = when {
+        incompleteUnknown ->
+            "داده‌های حیاتی این ساعت ناقص یا نامعتبر است؛ ارزیابی ریسک نامشخص است.\n${report.description}"
+        centralWorse && centralReason.isNotEmpty() ->
+            "تحلیل مرکزی: $centralReason در سطح ${hourlyRiskLabel(finalLevel)} قرار دارد.\n${report.description}"
+        else -> report.description
+    }
 
     return HourlySafetyReport(
         status = statusStr,
         advice = adviceStr,
-        color = reportColor,
         message = messageStr,
-        statusEnum = report.status
+        riskLevel = finalLevel,
+        risks = hourlyRisks
     )
 }
 
@@ -10327,11 +13205,15 @@ fun GoldenWindowSection(
     mountain: com.example.data.local.MountainEntity,
     selectedDaysCount: Int,
     onDaysCountChanged: (Int) -> Unit,
+    units: com.example.data.remote.WeatherUnits? = null,
     apiUtcOffsetSeconds: Int? = null,
     minuteTick: Long = 0L
 ) {
     val isDark = MaterialTheme.colorScheme.background.isDark
     val isPremium by viewModel.isPremium.collectAsStateWithLifecycle()
+    val effectiveDaysCount = remember(selectedDaysCount, isPremium) {
+        resolveEffectiveGoldenWindowDays(selectedDaysCount, isPremium)
+    }
 
     val peakOffsetHours = remember(mountain, apiUtcOffsetSeconds) {
         // زنجیرهی آفست استاندارد — متادیتای DST-aware پاسخ Open-Meteo اولویت دارد
@@ -10405,10 +13287,11 @@ fun GoldenWindowSection(
         val dayLabel: String,
         val dateSubtext: String,
         val windows: List<GoldenWindow>,
-        val dateStr: String
+        val dateStr: String,
+        val hasUsableData: Boolean
     )
 
-    val dailyGoldenItems = remember(hourly, daily, altitude, mountain, currentHourIdx, selectedDaysCount, todayDateStr, peakOffsetHours, statsTick) {
+    val dailyGoldenItems = remember(hourly, daily, altitude, mountain, currentHourIdx, effectiveDaysCount, todayDateStr, peakOffsetHours, statsTick, units) {
         if (daily == null || hourly == null) emptyList() else {
             val offsetMillis = (peakOffsetHours * 3600 * 1000).toLong()
             val localTimeMillis = System.currentTimeMillis() + offsetMillis
@@ -10427,7 +13310,7 @@ fun GoldenWindowSection(
                     validIndices.add(i)
                 }
             }
-            val count = validIndices.size.coerceAtMost(selectedDaysCount)
+            val count = validIndices.size.coerceAtMost(effectiveDaysCount)
             val filteredIndices = validIndices.subList(0, count)
             filteredIndices.mapIndexed { idxInList, i ->
                 val dateStr = daily.time.getOrNull(i) ?: ""
@@ -10460,21 +13343,19 @@ fun GoldenWindowSection(
                     Pair(startIdx, endIdx)
                 } else {
                     // Fallback to index-based logic if index not found
-                    val offset = if (idxInList == 0) 0 else {
-                        if (currentHourIdx >= 0) 24 * idxInList - (currentHourIdx % 24) else 24 * idxInList
-                    }
-                    val duration = if (idxInList == 0 && currentHourIdx >= 0) 24 - (currentHourIdx % 24) else 24
-                    Pair(maxOf(0, currentHourIdx + offset), currentHourIdx + offset + duration)
+                    resolveFallbackGoldenDayRange(currentHourIdx, idxInList)
                 }
 
-                val windows = findGoldenWindows(hourly, altitude, mountain, startIdxParam = startI, endIdxParam = endI)
+                val windows = findGoldenWindows(hourly, altitude, mountain, startIdxParam = startI, endIdxParam = endI, units = units)
+                val hasUsableData = hasUsableGoldenWindowData(hourly, startI, endI, units)
 
                 DailyGoldenWindowItem(
                     index = idxInList,
                     dayLabel = label,
                     dateSubtext = shamsi,
                     windows = windows,
-                    dateStr = dateStr
+                    dateStr = dateStr,
+                    hasUsableData = hasUsableData
                 )
             }
         }
@@ -10552,15 +13433,15 @@ fun GoldenWindowSection(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.WbSunny,
-                                contentDescription = "Golden Window",
+                                imageVector = WeatherMetricIcons.Sun,
+                                contentDescription = "پنجره طلایی صعود ایمن",
                                 tint = getAccentColor(),
                                 modifier = Modifier.size(20.dp)
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
-                            val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(selectedDaysCount)
+                            val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(effectiveDaysCount)
                             Text(
                                 text = "پنجره طلایی صعود ایمن ($daysCountPersian روز آینده)",
                                 fontSize = 13.5.sp,
@@ -10589,7 +13470,7 @@ fun GoldenWindowSection(
                     ) {
                         listOf(3, 7, 16).forEach { days ->
                             val isLocked = !isPremium && days > 3
-                            val isSelected = selectedDaysCount == days && !isLocked
+                            val isSelected = effectiveDaysCount == days && !isLocked
                             val label = when (days) {
                                 3 -> "۳ روزه"
                                 7 -> if (isLocked) "۷ روزه 🔒" else "۷ روزه"
@@ -10655,7 +13536,8 @@ fun GoldenWindowSection(
                             isBestDay = bestDayItem != null && bestDayItem.windows.isNotEmpty() && bestDayItem.index == item.index,
                             currentHour = if (isItemToday) currentHourOfDay else -1f,
                             dateSubtext = if (!isItemToday) item.dateSubtext else null,
-                            dateStr = item.dateStr
+                            dateStr = item.dateStr,
+                            hasUsableData = item.hasUsableData
                         )
 
                         if (idx < dailyGoldenItems.lastIndex) {
@@ -10668,15 +13550,33 @@ fun GoldenWindowSection(
                 }
             }
         } else {
-            val noWindowCardBg = if (isDark) Color(0xFF1E0A0C) else Color(0xFFFFEBEE)
-            val noWindowBorderColor = if (isDark) Color(0xFFFF5252).copy(alpha = 0.25f) else Color(0xFFB91C1C).copy(alpha = 0.4f)
+            val hasForecastData = dailyGoldenItems.any { it.hasUsableData }
+            val noWindowLevel: RiskLevel? = if (hasForecastData) RiskLevel.DANGER else null
+            val noWindowTone = RiskPalette.tone(noWindowLevel, isDark)
+            val noWindowTitle = if (hasForecastData) {
+                "عدم وجود پنجره صعود ایمن"
+            } else {
+                "دادهٔ پنجره طلایی در دسترس نیست"
+            }
+            val noWindowSubtitle = if (hasForecastData) {
+                val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(effectiveDaysCount)
+                "هیچ پنجرهٔ ایمنی در $daysCountPersian روز آینده پیش‌بینی نمی‌شود."
+            } else {
+                "دادهٔ پیش‌بینی ساعتی و روزانه برای تحلیل پنجره صعود ایمن کافی نیست."
+            }
+            val noWindowFooter = if (hasForecastData) {
+                "با توجه به تحلیل لایه‌های جوی، سرعت باد، احتمال بارش و ریسک صاعقه، صعود در این بازه با خطرات جدی همراه است. لطفاً صعود خود را به تاخیر بیندازید."
+            } else {
+                "برای محاسبهٔ پنجره طلایی صعود ایمن، دادهٔ پیش‌بینی ساعتی و روزانه لازم است."
+            }
+            val noWindowIcon = if (hasForecastData) Icons.Default.Warning else Icons.Default.Info
 
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
-                border = BorderStroke(1.dp, noWindowBorderColor),
+                border = BorderStroke(1.dp, noWindowTone.border),
                 colors = CardDefaults.cardColors(
-                    containerColor = noWindowCardBg
+                    containerColor = noWindowTone.container
                 )
             ) {
                 Column(
@@ -10689,30 +13589,29 @@ fun GoldenWindowSection(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFFFF5252).copy(alpha = if (isDark) 0.12f else 0.18f)),
+                                .background(noWindowTone.tint.copy(alpha = if (isDark) 0.12f else 0.18f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Warning,
-                                contentDescription = "No Window",
-                                tint = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C),
+                                imageVector = noWindowIcon,
+                                contentDescription = if (hasForecastData) "No Window" else "Forecast Unavailable",
+                                tint = noWindowTone.tint,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "عدم وجود پنجره صعود ایمن",
+                                text = noWindowTitle,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Black,
-                                color = if (isDark) Color(0xFFFFE2E2) else Color(0xFFB91C1C)
+                                color = noWindowTone.tint
                             )
                             Spacer(modifier = Modifier.height(2.dp))
-                            val daysCountPersian = "\u200E" + PersianDateHelper.formatToPersianDigits(selectedDaysCount)
                             Text(
-                                text = "هیچ پنجرهٔ ایمنی در $daysCountPersian روز آینده پیش‌بینی نمی‌شود.",
+                                text = noWindowSubtitle,
                                 fontSize = 9.sp,
-                                color = if (isDark) Color(0xFFFF5252).copy(alpha = 0.7f) else Color(0xFFB91C1C).copy(alpha = 0.8f),
+                                color = noWindowTone.tint.copy(alpha = if (isDark) 0.7f else 0.8f),
                                 fontWeight = FontWeight.Medium
                             )
                         }
@@ -10730,7 +13629,7 @@ fun GoldenWindowSection(
                     ) {
                         listOf(3, 7, 16).forEach { days ->
                             val isLocked = !isPremium && days > 3
-                            val isSelected = selectedDaysCount == days && !isLocked
+                            val isSelected = effectiveDaysCount == days && !isLocked
                             val label = when (days) {
                                 3 -> "۳ روزه"
                                 7 -> if (isLocked) "۷ روزه 🔒" else "۷ روزه"
@@ -10787,9 +13686,9 @@ fun GoldenWindowSection(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Text(
-                        text = "با توجه به تحلیل لایه‌های جوی، سرعت باد، احتمال بارش و ریسک صاعقه، صعود در این بازه با خطرات جدی همراه است. لطفاً صعود خود را به تاخیر بیندازید.",
+                        text = noWindowFooter,
                         fontSize = 10.5.sp,
-                        color = if (isDark) Color.White.copy(alpha = 0.7f) else Color(0xFF4A1515),
+                        color = getTextColor(0.7f),
                         lineHeight = 16.sp
                     )
                 }
@@ -10805,7 +13704,9 @@ fun HourlyForecastSection(
     hourly: com.example.data.remote.HourlyData,
     altitude: Int,
     mountain: com.example.data.local.MountainEntity,
+    minutely15: com.example.data.remote.Minutely15Data? = null,
     daily: com.example.data.remote.DailyData? = null,
+    units: com.example.data.remote.WeatherUnits? = null,
     apiUtcOffsetSeconds: Int? = null,
     minuteTick: Long = 0L
 ) {
@@ -10840,7 +13741,7 @@ fun HourlyForecastSection(
     }
 
     val currentHourIdx = remember(hourly, mountain, peakOffsetHours, statsTick) {
-        if (hourly == null || hourly.time.isEmpty()) -1 else {
+        if (hourly.time.isEmpty()) -1 else {
             val offsetMillis = (peakOffsetHours * 3600 * 1000).toLong()
             val localTimeMillis = System.currentTimeMillis() + offsetMillis
             val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:00", java.util.Locale.US).apply {
@@ -10873,126 +13774,217 @@ fun HourlyForecastSection(
 
     // بازه‌ی نمایش: کل روز جاری (۰۰:۰۰ تا ۲۳:۵۹). کاربر رایگان فقط ۶ ساعت از
     // زمان جاری تا پایان روز را باز می‌بیند؛ کاربر پرو کل ۲۴ ساعت روز جاری را.
-    val itemsFlow = remember(hourly, altitude, mountain, currentHourIdx, peakOffsetHours, statsTick, daily) {
-        if (hourly == null || hourly.time.isEmpty()) emptyList() else {
+    val itemsFlow = remember(hourly, altitude, mountain, currentHourIdx, peakOffsetHours, statsTick, daily, units) {
+        if (hourly.time.isEmpty()) emptyList() else {
             val dayStartIdx = hourly.time.indexOfFirst { it.startsWith(todayDateStr) }
             val startIdx = if (dayStartIdx != -1) dayStartIdx else {
                 if (currentHourIdx >= 0) (currentHourIdx / 24) * 24 else 0
             }
             val count = 24.coerceAtMost(hourly.time.size - startIdx)
-            val diff = mountain.altitude - altitude
+            val sourceElev = mountain.altitude.toDouble()
+            val targetElev = altitude.toDouble()
+            val lapseOffset = (sourceElev - targetElev) * 0.0065
+            val tempUnit = units?.temperature2m ?: "°C"
+            val windUnit = units?.windSpeed10m ?: "km/h"
+            val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+            val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+            val precipUnit = units?.precipitation ?: "mm"
+            val snowUnit = units?.snowfall ?: "cm"
 
             val rawItems = List(count) { i ->
                 val absoluteIdx = startIdx + i
                 val fullTime = hourly.time.getOrNull(absoluteIdx) ?: ""
-                val hourFormatted = try {
-                    if (fullTime.contains("T")) {
-                        val timePart = fullTime.split("T")[1]
-                        if (timePart.length >= 5 && timePart[2] == ':') {
-                            timePart.substring(0, 5)
-                        } else {
-                            val hInt = timePart.substringBefore(":").toIntOrNull()
-                            if (hInt != null) String.format(java.util.Locale.US, "%02d:00", hInt) else "$timePart:00"
-                        }
-                    } else {
-                        val hInt = fullTime.toIntOrNull()
-                        if (hInt != null) String.format(java.util.Locale.US, "%02d:00", hInt) else "$fullTime:00"
+                val hourLabel = parseGoldenHourMinute(fullTime)
+                    ?: fullTime.toIntOrNull()?.takeIf { it in 0..23 }?.let {
+                        String.format(java.util.Locale.US, "%02d:00", it)
                     }
-                } catch (e: Exception) {
-                    fullTime
-                }
-                val hourP = PersianDateHelper.formatToPersianDigits(hourFormatted)
-                val probVal = hourly.precipitationProbability?.getOrNull(absoluteIdx) ?: 0
-                
-                // Raw values from hourly data
-                val rawWindSp = hourly.windSpeed80m?.getOrNull(absoluteIdx) ?: hourly.windSpeed10m?.getOrNull(absoluteIdx) ?: 0.0
-                val rawWind10m = hourly.windSpeed10m?.getOrNull(absoluteIdx) ?: rawWindSp
-                val rawTempVal = hourly.temperature2m.getOrNull(absoluteIdx) ?: 0.0
-                
-                // Apply scale adjustments based on selected altitude using standard lapse rate (+0.65°C per 100 meters down / -0.65°C per 100 meters up)
-                val adjTemp = rawTempVal + (diff * 0.0065)
-                val absTemp = kotlin.math.abs(adjTemp)
-                val tempSign = if (adjTemp < 0.0) "-" else ""
-                val tempP = "\u200E$tempSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absTemp))}"
-                
-                // Wind speed scales dynamically from elevation ratios (Power Law)
-                val adjWindSp = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = rawWindSp,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
+                val hourP = hourLabel?.let { PersianDateHelper.formatToPersianDigits(it) }
+                    ?: "نامشخص"
+                val probVal = MountaineeringHelper.sanitizeProbabilityPercentOrNull(
+                    hourly.precipitationProbability?.getOrNull(absoluteIdx)
                 )
-                val windSpeedPersian = PersianDateHelper.formatToPersianDigits(adjWindSp.toInt())
 
-                // Apparent temp feels based on adjusted wind and adjusted temperature
+                // Raw values are normalized strictly to metric; missing/corrupt
+                // observations stay null/NaN/-1 sentinels (unknown) instead of
+                // being coerced into a calm, dry, 0°C hour.
+                val rawWind80Norm = MountaineeringHelper.normalizeWindSpeedOrNull(
+                    hourly.windSpeed80m?.getOrNull(absoluteIdx),
+                    wind80Unit
+                )
+                val rawWind10Norm = MountaineeringHelper.normalizeWindSpeedOrNull(
+                    hourly.windSpeed10m?.getOrNull(absoluteIdx),
+                    windUnit
+                )
+                val rawTempVal = MountaineeringHelper.normalizeTemperatureOrNull(
+                    hourly.temperature2m?.getOrNull(absoluteIdx),
+                    tempUnit
+                )
+                val rawHumidity = hourly.relativeHumidity2m?.getOrNull(absoluteIdx)
+                val humidityValD = MountaineeringHelper.sanitizeHumidityOrNull(rawHumidity)
+
+                // Standard lapse rate (+0.65°C per 100 m down / -0.65°C per 100 m up)
+                val adjTemp = rawTempVal?.plus(lapseOffset)?.takeIf { it.isFinite() }
+                val tempP = if (adjTemp == null) {
+                    "نامشخص"
+                } else {
+                    val absTemp = kotlin.math.abs(adjTemp)
+                    val tempSign = if (adjTemp < -0.05) "-" else ""
+                    "\u200E$tempSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absTemp))}"
+                }
+
+                // Relative-layer Hellmann wind profile (same contract as safety core)
+                val rawWind80Present = hourly.windSpeed80m?.getOrNull(absoluteIdx) != null
+                val adjWind10 = rawWind10Norm?.let {
+                    MountaineeringHelper.adjustWindForAltitudeLayer(
+                        referenceWind = it,
+                        fromAltitudeM = sourceElev,
+                        toAltitudeM = targetElev,
+                        referenceHeightM = 10.0
+                    )
+                }
+                val adjWindSp = when {
+                    rawWind80Present -> rawWind80Norm?.let {
+                        MountaineeringHelper.adjustWindForAltitudeLayer(
+                            referenceWind = it,
+                            fromAltitudeM = sourceElev,
+                            toAltitudeM = targetElev,
+                            referenceHeightM = 80.0
+                        )
+                    }
+                    adjWind10 != null -> MountaineeringHelper.adjustWindWithAltitude(adjWind10, 10.0, 80.0)
+                    else -> null
+                }
+                val windSpeedPersian = adjWindSp?.toInt()?.let {
+                    PersianDateHelper.formatToPersianDigits(it)
+                } ?: "نامشخص"
+
+                // Apparent temperature uses the same composite model (wind chill / heat index)
                 val isNightHour1 = hourly.isDay?.getOrNull(absoluteIdx) == 0
-                val adjApparent = MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour1)
-                var finalWeatherCode = hourly.weatherCode.getOrNull(absoluteIdx) ?: 0
-                if (adjTemp <= 0.0) {
-                    finalWeatherCode = when (finalWeatherCode) {
-                        61, 80 -> 71
-                        63, 81 -> 73
-                        65, 82 -> 75
-                        else -> finalWeatherCode
-                    }
-                } else if (adjTemp > 2.0) {
-                    finalWeatherCode = when (finalWeatherCode) {
-                        71, 85 -> 61
-                        73, 86 -> 63
-                        75 -> 65
-                        else -> finalWeatherCode
-                    }
+                val adjApparent = if (adjTemp == null) null else {
+                    MountaineeringHelper.calculateApparentTemperatureOrNull(
+                        temp = adjTemp,
+                        windSpeed = adjWind10,
+                        humidityPct = humidityValD,
+                        isNight = isNightHour1
+                    )
                 }
-                val absApparent = kotlin.math.abs(adjApparent)
-                val apparentSign = if (adjApparent < 0.0) "-" else ""
-                val apparentP = "\u200E$apparentSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absApparent))}"
-                
-                val humidityVal = hourly.relativeHumidity2m?.getOrNull(absoluteIdx)?.toInt() ?: 0
-                val humidityP = PersianDateHelper.formatToPersianDigits(humidityVal)
+                val apparentP = if (adjApparent == null) {
+                    "نامشخص"
+                } else {
+                    val absApparent = kotlin.math.abs(adjApparent)
+                    val apparentSign = if (adjApparent < -0.05) "-" else ""
+                    "\u200E$apparentSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absApparent))}"
+                }
 
-                val rawWindGusts = hourly.windGusts10m?.getOrNull(absoluteIdx) ?: (rawWindSp * MountaineeringHelper.calculateDynamicGustFactor(hourly.cape?.getOrNull(absoluteIdx)))
-                val adjWindGusts = MountaineeringHelper.adjustWindWithAltitude(
-                    referenceWind = rawWindGusts,
-                    referenceElevation = mountain.altitude.toDouble(),
-                    targetAltitude = altitude.toDouble(),
-                    alpha = null
+                val rawWeatherCode = hourly.weatherCode?.getOrNull(absoluteIdx)?.takeIf { it in 0..99 }
+                val finalWeatherCode = when {
+                    rawWeatherCode == null -> WeatherCodeHelper.UNKNOWN_CODE
+                    adjTemp != null -> MountaineeringHelper.adjustWeatherCodeForPhase(
+                        weatherCode = rawWeatherCode,
+                        tempC = adjTemp,
+                        humidityPct = humidityValD
+                    )
+                    else -> rawWeatherCode
+                }
+
+                val humidityVal = humidityValD?.toInt()
+                val humidityP = humidityVal?.let { PersianDateHelper.formatToPersianDigits(it) } ?: "نامشخص"
+
+                val capeVal = MountaineeringHelper.sanitizeCapeOrNull(hourly.cape?.getOrNull(absoluteIdx))
+                val rawGustVal = hourly.windGusts10m?.getOrNull(absoluteIdx)
+                val explicitGust = rawGustVal?.let {
+                    MountaineeringHelper.normalizeWindSpeedOrNull(it, gustUnit)
+                }
+                val adjWindGusts: Double? = if (rawGustVal != null) {
+                    // A present-but-corrupt gust stays unknown; never replace it
+                    // with a fabricated wind-derived gust.
+                    explicitGust?.let {
+                        MountaineeringHelper.adjustWindForAltitudeLayer(
+                            referenceWind = it,
+                            fromAltitudeM = sourceElev,
+                            toAltitudeM = targetElev,
+                            referenceHeightM = 10.0
+                        )
+                    }
+                } else {
+                    val gustBaseWind = adjWind10?.takeIf { it > 0.0 } ?: adjWindSp
+                    gustBaseWind?.times(MountaineeringHelper.calculateDynamicGustFactor(capeVal))
+                }
+                val windGustsP = adjWindGusts?.toInt()?.let {
+                    PersianDateHelper.formatToPersianDigits(it)
+                } ?: "نامشخص"
+
+                val precMm = MountaineeringHelper.normalizePrecipitationOrNull(
+                    hourly.precipitation?.getOrNull(absoluteIdx),
+                    precipUnit
                 )
-                val windGustsP = PersianDateHelper.formatToPersianDigits(adjWindGusts.toInt())
-                
-                val precMm = hourly.precipitation?.getOrNull(absoluteIdx) ?: 0.0
-                val precP = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", precMm))
+                val precP = precMm?.let {
+                    PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))
+                } ?: "نامشخص"
 
-                val clouds = hourly.cloudCover?.getOrNull(absoluteIdx)?.toInt() ?: -1
-                val cloudsP = if (clouds == -1) "نامشخص" else PersianDateHelper.formatToPersianDigits(clouds)
-
-                val vis = hourly.visibility?.getOrNull(absoluteIdx) ?: -1.0
-                val visKm = if (vis < 0.0) -1.0 else vis / 1000.0
-                val visP = if (visKm < 0.0) "نامشخص" else PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", visKm))
-
-                val freezing = hourly.freezingLevelHeight?.getOrNull(absoluteIdx) ?: 0.0
-                val freezingP = PersianDateHelper.formatToPersianDigits(freezing.toInt())
-
-                val rawWindDir = hourly.windDirection80m?.getOrNull(absoluteIdx) ?: hourly.windDirection10m?.getOrNull(absoluteIdx) ?: 0.0
-                val windDirP = com.example.ui.util.MountaineeringHelper.getWindDirectionPersian(rawWindDir)
-
-                val qnhP = hourly.pressureMsl?.getOrNull(absoluteIdx) ?: 1013.25
-                val rawPress = com.example.ui.util.MountaineeringHelper.calculateBarometricPressure(
-                    hourly.surfacePressure?.getOrNull(absoluteIdx),
-                    rawTempVal,
-                    mountain.altitude,
-                    altitude,
-                    targetTemp = adjTemp,
-                    qnh = qnhP
+                val cloudsVal = MountaineeringHelper.sanitizeCloudCover(
+                    hourly.cloudCover?.getOrNull(absoluteIdx)
                 )
-                val pressP = PersianDateHelper.formatToPersianDigits(rawPress.toInt())
+                val clouds = cloudsVal?.toInt() ?: -1
+                val cloudsP = cloudsVal?.toInt()?.let { PersianDateHelper.formatToPersianDigits(it) } ?: "نامشخص"
+
+                val visVal = MountaineeringHelper.resolveVisibilityMeters(
+                    hourly.visibility?.getOrNull(absoluteIdx)
+                )
+                val vis = visVal ?: -1.0
+                val visKm = visVal?.div(1000.0)
+                val visP = visKm?.let {
+                    PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))
+                } ?: "نامشخص"
+
+                val freezingVal = MountaineeringHelper.validFreezingLevelMeters(
+                    hourly.freezingLevelHeight?.getOrNull(absoluteIdx)
+                )
+                val freezing = freezingVal ?: -1.0
+                val freezingP = freezingVal?.let {
+                    PersianDateHelper.formatToPersianDigits(it.toInt())
+                } ?: "نامشخص"
+
+                val rawWindDir = hourly.windDirection80m?.getOrNull(absoluteIdx)
+                    ?.takeIf { it.isFinite() && it in 0.0..360.0 }
+                    ?: hourly.windDirection10m?.getOrNull(absoluteIdx)
+                        ?.takeIf { it.isFinite() && it in 0.0..360.0 }
+                val windDirP = rawWindDir?.let { com.example.ui.util.MountaineeringHelper.getWindDirectionPersian(it) }
+                    ?: "نامشخص"
+
+                val qnhP = MountaineeringHelper.validPressureHpa(hourly.pressureMsl?.getOrNull(absoluteIdx))
+                val rawSurfacePress = MountaineeringHelper.validPressureHpa(hourly.surfacePressure?.getOrNull(absoluteIdx))
+                val rawPress = resolveDailyPressureHpa(
+                    basePressure = rawSurfacePress,
+                    qnh = qnhP,
+                    baseTempC = rawTempVal,
+                    baseAltitudeM = mountain.altitude,
+                    targetAltitudeM = altitude,
+                    targetTempC = adjTemp
+                )
+                val pressP = rawPress?.let {
+                    PersianDateHelper.formatToPersianDigits(it.toInt())
+                } ?: "نامشخص"
 
                 val isNightHour = hourly.isDay?.getOrNull(absoluteIdx) == 0
-                val snowfallRate = hourly.snowfall?.getOrNull(absoluteIdx) ?: 0.0
-                val hasSnowCover = snowfallRate > 0.0 || (precMm > 0.0 && adjTemp <= 0.5)
-                val rawHourlyUv = MountaineeringHelper.calculateResolvedUvIndex(
+                val snowfallRate = MountaineeringHelper.normalizeSnowfallCmOrNull(
+                    hourly.snowfall?.getOrNull(absoluteIdx),
+                    snowUnit
+                )
+                val phaseTemp = if (adjTemp == null) null else if (humidityValD != null) {
+                    MountaineeringHelper.wetBulbTemp(adjTemp, humidityValD)
+                } else adjTemp
+                val snowDepthCm = MountaineeringHelper.normalizeSnowDepthCmOrNull(
+                    hourly.snowDepth?.getOrNull(absoluteIdx),
+                    units?.snowDepth ?: "m"
+                )
+                val hasSnowCover = (snowDepthCm != null && snowDepthCm > 0.0) ||
+                    (snowfallRate != null && snowfallRate > 0.0) ||
+                    (precMm != null && precMm > 0.0 && phaseTemp != null && phaseTemp <= 0.5)
+                val rawHourlyUv = MountaineeringHelper.calculateResolvedUvIndexOrNull(
                     current = com.example.data.remote.CurrentWeather(
                         time = fullTime,
-                        isDay = if (isNightHour) 0 else 1
+                        isDay = hourly.isDay?.getOrNull(absoluteIdx)
                     ),
                     hourly = hourly,
                     altitude = altitude,
@@ -11003,26 +13995,34 @@ fun HourlyForecastSection(
                     daily = daily,
                     offsetHours = peakOffsetHours
                 )
-                val uvIndexP = if (isNightHour || rawHourlyUv <= 0.0) "۰.۰" else PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", rawHourlyUv))
+                val validHourlyUv = rawHourlyUv?.takeIf { it.isFinite() && it in 0.0..25.0 }
+                val uvIndexP = when {
+                    validHourlyUv == null -> "نامشخص"
+                    isNightHour || validHourlyUv <= 0.0 -> "۰.۰"
+                    else -> PersianDateHelper.formatToPersianDigits(
+                        String.format(java.util.Locale.US, "%.1f", validHourlyUv)
+                    )
+                }
 
                 CompiledHourlyItem(
-                    id = fullTime,
+                    id = fullTime.ifBlank { "hour-$absoluteIdx" },
                     index = absoluteIdx,
                     hourPersian = hourP,
                     weatherCode = finalWeatherCode,
-                    tempVal = adjTemp,
+                    tempVal = adjTemp ?: Double.NaN,
                     tempPersian = tempP,
-                    apparentTempVal = adjApparent,
+                    apparentTempVal = adjApparent ?: Double.NaN,
                     apparentTempPersian = apparentP,
                     relativeHumidityVal = humidityVal,
                     relativeHumidityPersian = humidityP,
-                    windSpeedVal = adjWindSp,
+                    windSpeedVal = adjWindSp ?: Double.NaN,
                     windSpeedPersian = windSpeedPersian,
-                    windGustsVal = adjWindGusts,
+                    windSpeed10mVal = adjWind10 ?: Double.NaN,
+                    windGustsVal = adjWindGusts ?: Double.NaN,
                     windGustsPersian = windGustsP,
                     prob = probVal,
-                    probPersian = PersianDateHelper.formatToPersianDigits(probVal),
-                    precipitationMm = precMm,
+                    probPersian = probVal?.let { PersianDateHelper.formatToPersianDigits(it) } ?: "نامشخص",
+                    precipitationMm = precMm ?: Double.NaN,
                     precipitationPersian = precP,
                     cloudCoverVal = clouds,
                     cloudCoverPersian = cloudsP,
@@ -11030,36 +14030,57 @@ fun HourlyForecastSection(
                     visibilityPersian = visP,
                     freezingLevelMeters = freezing,
                     freezingLevelPersian = freezingP,
-                    uvIndexVal = rawHourlyUv,
+                    uvIndexVal = validHourlyUv,
                     uvIndexPersian = uvIndexP,
                     windDirectionVal = rawWindDir,
                     windDirectionPersian = windDirP,
                     pressureVal = rawPress,
                     pressurePersian = pressP,
-                    isDay = hourly.isDay?.getOrNull(absoluteIdx) ?: 1
+                    isDay = hourly.isDay?.getOrNull(absoluteIdx)
                 )
             }
 
             rawItems.mapIndexed { i, item ->
-                val frostbiteWarn = MountaineeringHelper.getFrostbiteWindowText(item.apparentTempVal)
+                val frostbiteWarn = item.apparentTempVal
+                    .takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+                    ?.let { MountaineeringHelper.getFrostbiteWindowText(it) }
 
                 val nextItem = rawItems.getOrNull(i + 1)
                 val suddenChangeWarn = if (nextItem != null) {
-                    val windDiff = nextItem.windSpeedVal - item.windSpeedVal
-                    val windPercent = if (item.windSpeedVal > 0) (windDiff / item.windSpeedVal) * 100.0 else 0.0
-                    val tempDrop = item.tempVal - nextItem.tempVal
-                    val pressureDrop = item.pressureVal - nextItem.pressureVal
+                    val itemWind = item.windSpeedVal.takeIf { it.isFinite() && it in 0.0..350.0 }
+                    val nextWind = nextItem.windSpeedVal.takeIf { it.isFinite() && it in 0.0..350.0 }
+                    val windDiff = if (itemWind != null && nextWind != null) nextWind - itemWind else null
+                    val windPercent = when {
+                        itemWind == null || windDiff == null -> null
+                        itemWind > 0.0 -> (windDiff / itemWind) * 100.0
+                        // شروع باد از صفر هم جهش محسوب می‌شود اگر به آستانه‌ی +۱۰ برسد
+                        nextWind != null && nextWind >= 10.0 -> 100.0
+                        else -> 0.0
+                    }
+                    val tempDrop = if (
+                        item.tempVal.isFinite() && item.tempVal in -90.0..60.0 &&
+                        nextItem.tempVal.isFinite() && nextItem.tempVal in -90.0..60.0
+                    ) item.tempVal - nextItem.tempVal else null
+                    val itemPressure = item.pressureVal
+                    val nextPressure = nextItem.pressureVal
+                    val pressureDrop = if (itemPressure != null && nextPressure != null) {
+                        itemPressure - nextPressure
+                    } else null
 
                     when {
-                        windPercent >= 50.0 && windDiff >= 10.0 -> {
+                        windPercent != null && windDiff != null && windPercent >= 50.0 && windDiff >= 10.0 -> {
                             val pDiff = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.0f", windDiff))
-                            "هشدار: افزایش ۵۰٪+ سرعت باد در ساعت بعد (+$pDiff ک‌م/س)"
+                            if ((itemWind ?: 0.0) <= 0.0) {
+                                "هشدار: شروع ناگهانی باد با سرعت $pDiff ک‌م/س در ساعت بعد"
+                            } else {
+                                "هشدار: افزایش ۵۰٪+ سرعت باد در ساعت بعد (+$pDiff ک‌م/س)"
+                            }
                         }
-                        tempDrop >= 5.0 -> {
+                        tempDrop != null && tempDrop >= 5.0 -> {
                             val pDrop = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", tempDrop))
                             "هشدار: افت ناگهانی دمای $pDrop درجه سانتی‌گراد در ساعت بعد"
                         }
-                        pressureDrop >= 2.5 -> {
+                        pressureDrop != null && pressureDrop >= 2.5 -> {
                             val pDrop = PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", pressureDrop))
                             "هشدار: افت شدید فشار هوای $pDrop هکتوپاسکال (احتمال طوفان) در ساعت بعد"
                         }
@@ -11076,18 +14097,31 @@ fun HourlyForecastSection(
     }
 
     var selectedHourIndex by rememberSaveable(mountain.id, altitude) { mutableStateOf(-1) }
-    LaunchedEffect(currentHourIdx, itemsFlow) {
-        if (selectedHourIndex == -1 || itemsFlow.none { it.index == selectedHourIndex }) {
-            selectedHourIndex = if (currentHourIdx >= 0 && itemsFlow.any { it.index == currentHourIdx }) {
-                currentHourIdx
-            } else {
-                itemsFlow.firstOrNull()?.index ?: 0
-            }
+    LaunchedEffect(currentHourIdx, itemsFlow, isPremium) {
+        val selectedStillValid = selectedHourIndex != -1 &&
+            itemsFlow.any { it.index == selectedHourIndex } &&
+            !isHourLocked(selectedHourIndex, currentHourIdx, isPremium)
+        if (!selectedStillValid) {
+            val unlocked = itemsFlow.filterNot { isHourLocked(it.index, currentHourIdx, isPremium) }
+            selectedHourIndex = unlocked.firstOrNull { it.index == currentHourIdx }?.index
+                ?: unlocked.firstOrNull()?.index
+                ?: -1
         }
     }
 
     val isDark = MaterialTheme.colorScheme.background.isDark
     val currentSelectedHour = itemsFlow.find { it.index == selectedHourIndex }
+    val hourlyListState = rememberLazyListState()
+    var didScrollToCurrentHour by rememberSaveable(mountain.id, altitude) { mutableStateOf(false) }
+    LaunchedEffect(currentHourIdx, itemsFlow, hourlyListState) {
+        if (!didScrollToCurrentHour && currentHourIdx >= 0) {
+            val currentPos = itemsFlow.indexOfFirst { it.index == currentHourIdx }
+            if (currentPos >= 0) {
+                hourlyListState.scrollToItem(currentPos)
+                didScrollToCurrentHour = true
+            }
+        }
+    }
     
     androidx.compose.runtime.CompositionLocalProvider(
         androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Rtl
@@ -11123,6 +14157,7 @@ fun HourlyForecastSection(
         }
 
         LazyRow(
+            state = hourlyListState,
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 8.dp)
@@ -11131,41 +14166,33 @@ fun HourlyForecastSection(
                 val isSelected = selectedHourIndex == item.index
                 // رایگان: فقط ۶ ساعت از زمان جاری تا پایان روز باز؛ ساعات گذشتهی
                 // امروز و ساعات +۶ به بعد قفل. پرو: کل روز جاری باز.
-                val isLocked = !isPremium && currentHourIdx >= 0 &&
-                    (item.index < currentHourIdx || (item.index - currentHourIdx) >= 6)
-                val safetyReport = remember(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily) { getHourlySafetyReport(item, hourly, altitude, isDark, mountain, peakOffsetHours, daily = daily) }
+                val isLocked = isHourLocked(item.index, currentHourIdx, isPremium)
+                val safetyReport = remember(item, hourly, altitude, mountain, peakOffsetHours, currentHourIdx, daily, units, minutely15) {
+                    getHourlySafetyReport(item, hourly, altitude, mountain, peakOffsetHours, minutely15 = minutely15, daily = daily, units = units, isCurrentHour = item.index == currentHourIdx)
+                }
                 val isCurrent = item.index == currentHourIdx
                 // ساعت‌های گذشته‌ی امروز: خُفه (dim) تا از ساعات «الان» و «باقی‌مانده»
-                // متمایز شوند. قفل (فید ۰/۴ ساعت رایگان) حالت خودش را می‌سازد و
+                // متمایز شوند. قفل (۶ ساعت رایگان) حالت خودش را می‌سازد و
                 // پیشوند when زیر، قفل را قبل از past بررسی می‌کند.
                 val isPastHour = currentHourIdx >= 0 && item.index < currentHourIdx
                 val cardDimAlpha = if (isLocked) 0.55f else if (isPastHour) 0.5f else 1.0f
 
                 // خانه‌های قفل‌شده: رنگ خنثی بدون رنگ‌بندی ایمنی (مطابق «رادار زمانی»)
-                val cardThemeBgColor = remember(isSelected, isLocked, safetyReport.color, isDark) {
-                    if (isLocked) {
-                        if (isDark) Color(0xFF475569).copy(alpha = 0.10f) else Color(0xFF94A3B8).copy(alpha = 0.10f)
-                    } else if (isSelected) {
-                        safetyReport.color.copy(alpha = if (isDark) 0.16f else 0.24f)
-                    } else {
-                        safetyReport.color.copy(alpha = if (isDark) 0.04f else 0.06f)
-                    }
+                val reportTone = RiskPalette.tone(
+                    if (isLocked) null else safetyReport.riskLevel,
+                    isDark
+                )
+                val cardThemeBgColor = if (isLocked) {
+                    reportTone.track
+                } else if (isSelected) {
+                    reportTone.track
+                } else {
+                    reportTone.container
                 }
 
                 // Safe, high-contrast text and border selectors
-                val themeAccentColor = if (isLocked) {
-                    if (isDark) Color(0xFF475569) else Color(0xFF94A3B8)
-                } else safetyReport.color
-
-                val cardThemeBorderColor = remember(isSelected, isLocked, themeAccentColor, isDark) {
-                    if (isLocked) {
-                        if (isDark) Color(0xFF475569).copy(alpha = 0.35f) else Color(0xFF94A3B8).copy(alpha = 0.45f)
-                    } else if (isSelected) {
-                        themeAccentColor
-                    } else {
-                        themeAccentColor.copy(alpha = if (isDark) 0.25f else 0.38f)
-                    }
-                }
+                val themeAccentColor = reportTone.tint
+                val cardThemeBorderColor = if (isSelected) reportTone.tint else reportTone.border
 
                 val borderStroke = BorderStroke(if (isSelected) 2.dp else 1.dp, cardThemeBorderColor)
 
@@ -11189,19 +14216,19 @@ fun HourlyForecastSection(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 12.dp, horizontal = 4.dp),
+                            .padding(vertical = 10.dp, horizontal = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        // اسلات ثابت 16dp برای نشانگر — قفل/نقطه/الان ارتفاع یکسان
+                        // اسلات ثابت برای نشانگر — قفل/نقطه/الان هم‌ارتفاع
                         // دارند تا همهی خانههای ساعتی هماندازه بمانند
                         Box(
-                            modifier = Modifier.height(16.dp),
+                            modifier = Modifier.height(14.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             when {
                                 isCurrent -> Box(
                                     modifier = Modifier
-                                        .width(24.dp)
+                                        .width(22.dp)
                                         .height(3.dp)
                                         .clip(RoundedCornerShape(100))
                                         .background(if (isDark) Color(0xFF00E5FF) else Color(0xFF00B0FF))
@@ -11210,7 +14237,7 @@ fun HourlyForecastSection(
                                     val lockColor = if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)
                                     Box(
                                         modifier = Modifier
-                                            .size(14.dp)
+                                            .size(12.dp)
                                             .clip(RoundedCornerShape(100))
                                             .background(lockColor.copy(alpha = 0.20f))
                                             .border(1.dp, lockColor.copy(alpha = 0.5f), RoundedCornerShape(100)),
@@ -11218,15 +14245,15 @@ fun HourlyForecastSection(
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Lock,
-                                            contentDescription = "PRO Locked",
+                                            contentDescription = "قفل اشتراک پرو",
                                             tint = lockColor,
-                                            modifier = Modifier.size(9.dp)
+                                            modifier = Modifier.size(8.dp)
                                         )
                                     }
                                 }
                                 else -> Box(
                                     modifier = Modifier
-                                        .size(4.dp)
+                                        .size(3.dp)
                                         .clip(RoundedCornerShape(100))
                                         .background(getTextColor(0.15f))
                                 )
@@ -11236,9 +14263,10 @@ fun HourlyForecastSection(
                             text = item.hourPersian,
                             fontSize = 11.sp,
                             color = getTextColor(0.80f),
-                            fontWeight = if (isSelected) FontWeight.Black else FontWeight.Bold
+                            fontWeight = if (isSelected) FontWeight.Black else FontWeight.Bold,
+                            maxLines = 1
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(5.dp))
                         
                         Box(
                             modifier = Modifier
@@ -11249,58 +14277,60 @@ fun HourlyForecastSection(
                         ) {
                             Icon(
                                 imageVector = WeatherCodeHelper.getIcon(item.weatherCode, item.isDay),
-                                contentDescription = "Weather Icon",
+                                contentDescription = WeatherCodeHelper.getDescription(item.weatherCode, item.isDay),
                                 tint = themeAccentColor,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
 
-                        if (item.suddenChangeWarning != null || item.frostbiteWarning != null) {
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Surface(
-                                shape = RoundedCornerShape(100),
-                                color = if (item.suddenChangeWarning != null) Color(0xFFE65100) else Color(0xFFB91C1C)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = if (item.suddenChangeWarning != null) Icons.Default.Bolt else Icons.Default.AcUnit,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(8.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Text(
-                                        text = if (item.suddenChangeWarning != null) "جهش" else "سرما",
-                                        fontSize = 7.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = Color.White
-                                    )
-                                }
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        // Fixed alert slot: icon-only badges for sudden change / frostbite.
+                        Row(
+                            modifier = Modifier.height(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            item.suddenChangeWarning?.let { warning ->
+                                HourlyAlertBadge(
+                                    icon = WeatherMetricIcons.RapidChange,
+                                    tint = RiskPalette.tint(RiskLevel.CAUTION, isDark),
+                                    contentDescription = warning
+                                )
+                            }
+                            item.frostbiteWarning?.let { warning ->
+                                HourlyAlertBadge(
+                                    icon = WeatherMetricIcons.WindChill,
+                                    tint = RiskPalette.tint(RiskLevel.DANGER, isDark),
+                                    contentDescription = warning
+                                )
                             }
                         }
-                        
-                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "${item.tempPersian}°",
+                            text = if (item.tempVal.isFinite() && item.tempVal in -90.0..60.0) {
+                                "${item.tempPersian}°"
+                            } else {
+                                "نامشخص"
+                            },
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Black,
-                            color = getTextColor()
+                            color = getTextColor(),
+                            maxLines = 1
                         )
                         
-                        Spacer(modifier = Modifier.height(6.dp))
-                        
+                        Spacer(modifier = Modifier.height(5.dp))
+
                         // Micro Line Divider
                         Box(
                             modifier = Modifier
-                                .width(30.dp)
+                                .width(28.dp)
                                 .height(1.dp)
                                 .background(getTextColor(0.08f))
                         )
-                        
-                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Spacer(modifier = Modifier.height(5.dp))
 
                         // Hourly Wind speed representation
                         Row(
@@ -11308,39 +14338,57 @@ fun HourlyForecastSection(
                             horizontalArrangement = Arrangement.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Air,
-                                contentDescription = "Wind Speed",
+                                imageVector = WeatherMetricIcons.Wind,
+                                contentDescription = "سرعت باد",
                                 tint = getTextColor(0.5f),
                                 modifier = Modifier.size(10.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
                             Text(
                                 text = item.windSpeedPersian,
                                 fontSize = 9.sp,
                                 color = getTextColor(0.6f),
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
                             )
                         }
 
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(3.dp))
 
                         // Precipitation Probability
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
+                            val isSnowPrecip = item.weatherCode in 0..99 &&
+                                WeatherCodeHelper.isSnowOrIcePrecipitation(item.weatherCode, item.tempVal)
+                            val probValue = item.prob
+                            val precipTint = if ((probValue ?: 0) <= 0) {
+                                getTextColor(0.3f)
+                            } else {
+                                getPrecipitationAccentColor(active = true, isSnow = isSnowPrecip)
+                            }
                             Icon(
-                                imageVector = Icons.Default.WaterDrop,
-                                contentDescription = "Rain/Snow Prob",
-                                tint = if (item.prob > 0) Color(0xFF0288D1) else getTextColor(0.3f),
+                                imageVector = if (item.weatherCode in 0..99) {
+                                    WeatherCodeHelper.getPrecipitationTypeIcon(item.weatherCode, item.tempVal)
+                                } else {
+                                    WeatherMetricIcons.Cloud
+                                },
+                                contentDescription = when {
+                                    item.weatherCode !in 0..99 -> "وضعیت بارش نامشخص"
+                                    isSnowPrecip -> "احتمال بارش برف"
+                                    else -> "احتمال بارش باران"
+                                },
+                                tint = precipTint,
                                 modifier = Modifier.size(10.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
                             Text(
-                                text = "%${item.probPersian}",
+                                text = if (probValue != null) "٪${item.probPersian}" else "٪—",
                                 fontSize = 9.sp,
-                                color = if (item.prob > 0) Color(0xFF0288D1) else getTextColor(0.4f),
-                                fontWeight = if (item.prob > 0) FontWeight.Black else FontWeight.Medium
+                                color = if ((probValue ?: 0) > 0) precipTint else getTextColor(0.4f),
+                                fontWeight = if ((probValue ?: 0) > 0) FontWeight.Black else FontWeight.Medium,
+                                maxLines = 1
                             )
                         }
                     }
@@ -11364,11 +14412,13 @@ fun HourlyForecastSection(
 
         // Advanced Tactical Analyst Cockpit Panel
         // برای ساعات قفل‌شده (کاربر رایگان) کابین تحلیل نمایش داده نمیشود
-        currentSelectedHour?.takeIf { isPremium || (it.index - currentHourIdx) < 6 }?.let { item ->
-            val report = remember(item, hourly, altitude, isDark, mountain, peakOffsetHours) { getHourlySafetyReport(item, hourly, altitude, isDark, mountain, peakOffsetHours) }
+        currentSelectedHour?.takeIf { !isHourLocked(it.index, currentHourIdx, isPremium) }?.let { item ->
+            val report = remember(item, hourly, altitude, mountain, peakOffsetHours, currentHourIdx, daily, units, minutely15) {
+                getHourlySafetyReport(item, hourly, altitude, mountain, peakOffsetHours, minutely15 = minutely15, daily = daily, units = units, isCurrentHour = item.index == currentHourIdx)
+            }
             
             // Soft high-contrast theme colours suited matching light/dark theme perfectly
-            val cockpitThemeColor = report.color
+            val cockpitThemeColor = RiskPalette.tint(report.riskLevel, isDark)
             
             val cockpitBg = remember(cockpitThemeColor, isDark) {
                 if (isDark) {
@@ -11484,10 +14534,11 @@ fun HourlyForecastSection(
 
                     if (item.frostbiteWarning != null) {
                         Spacer(modifier = Modifier.height(10.dp))
+                        val frostbiteTone = RiskPalette.tone(RiskLevel.DANGER, isDark)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFB91C1C).copy(alpha = 0.12f),
-                            border = BorderStroke(1.dp, Color(0xFFB91C1C).copy(alpha = 0.40f)),
+                            color = frostbiteTone.container,
+                            border = BorderStroke(1.dp, frostbiteTone.border),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -11495,9 +14546,9 @@ fun HourlyForecastSection(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.AcUnit,
+                                    imageVector = WeatherMetricIcons.WindChill,
                                     contentDescription = null,
-                                    tint = Color(0xFFFF5252),
+                                    tint = frostbiteTone.tint,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -11505,7 +14556,7 @@ fun HourlyForecastSection(
                                     text = item.frostbiteWarning,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDark) Color(0xFFFF8A80) else Color(0xFFB91C1C)
+                                    color = frostbiteTone.tint
                                 )
                             }
                         }
@@ -11513,10 +14564,11 @@ fun HourlyForecastSection(
 
                     if (item.suddenChangeWarning != null) {
                         Spacer(modifier = Modifier.height(8.dp))
+                        val suddenTone = RiskPalette.tone(RiskLevel.CAUTION, isDark)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFE65100).copy(alpha = 0.12f),
-                            border = BorderStroke(1.dp, Color(0xFFE65100).copy(alpha = 0.40f)),
+                            color = suddenTone.container,
+                            border = BorderStroke(1.dp, suddenTone.border),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -11524,9 +14576,9 @@ fun HourlyForecastSection(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Bolt,
+                                    imageVector = WeatherMetricIcons.RapidChange,
                                     contentDescription = null,
-                                    tint = Color(0xFFFF9800),
+                                    tint = suddenTone.tint,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -11534,7 +14586,7 @@ fun HourlyForecastSection(
                                     text = item.suddenChangeWarning,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDark) Color(0xFFFFB74D) else Color(0xFFE65100)
+                                    color = suddenTone.tint
                                 )
                             }
                         }
@@ -11545,14 +14597,17 @@ fun HourlyForecastSection(
 
                     // Row 1
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Temp Card (Apparent Temperature / Wind Chill)
-                        val apparentLimit = if (item.apparentTempVal < -20.0) "CRITICAL" else if (item.apparentTempVal < -10.0) "WARNING" else "SAFE"
-                        val apparentStatus = getMetricStatus(apparentLimit, isDark)
+                        val apparentStatus = getMetricStatus(report.risks.apparent, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = apparentStatus.border,
                             colors = CardDefaults.cardColors(containerColor = apparentStatus.bg)
@@ -11572,7 +14627,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Thermostat,
+                                        imageVector = WeatherMetricIcons.WindChill,
                                         contentDescription = null,
                                         tint = apparentStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -11587,7 +14642,11 @@ fun HourlyForecastSection(
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = "${item.apparentTempPersian}°C",
+                                        text = if (item.apparentTempVal.isFinite() && item.apparentTempVal in -90.0..60.0) {
+                                            "${item.apparentTempPersian}°C"
+                                        } else {
+                                            "نامشخص"
+                                        },
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
                                         color = apparentStatus.tint
@@ -11597,10 +14656,11 @@ fun HourlyForecastSection(
                         }
 
                         // Wind Wind Gusts card
-                        val windLimit = MountaineeringHelper.getWindLimit(item.windSpeedVal, item.windGustsVal, altitude)
-                        val windStatus = getMetricStatus(windLimit, isDark)
+                        val windStatus = getMetricStatus(report.risks.wind, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = windStatus.border,
                             colors = CardDefaults.cardColors(containerColor = windStatus.bg)
@@ -11620,7 +14680,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Air,
+                                        imageVector = WeatherMetricIcons.Wind,
                                         contentDescription = null,
                                         tint = windStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -11634,11 +14694,24 @@ fun HourlyForecastSection(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
+                                    val windPairText = run {
+                                        val speedValid = item.windSpeedVal.isFinite() && item.windSpeedVal in 0.0..350.0
+                                        val gustValid = item.windGustsVal.isFinite() && item.windGustsVal in 0.0..350.0
+                                        when {
+                                            speedValid && gustValid ->
+                                                "${item.windSpeedPersian} / ${item.windGustsPersian} ک‌م/س"
+                                            speedValid -> "باد: ${item.windSpeedPersian} ک‌م/س | تندباد: نامشخص"
+                                            gustValid -> "باد: نامشخص | تندباد: ${item.windGustsPersian} ک‌م/س"
+                                            else -> "نامشخص"
+                                        }
+                                    }
                                     Text(
-                                        text = "${item.windSpeedPersian} / ${item.windGustsPersian} ک‌م/س",
+                                        text = windPairText,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
-                                        color = windStatus.tint
+                                        color = windStatus.tint,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -11649,21 +14722,22 @@ fun HourlyForecastSection(
 
                     // Row 2
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         // Clouds & Visibility
                         // اسکیل §31: دادهی غایب (visibility=-1) ≠ دادهی خطرناک؛
                         // بدون دادهی دید، فقط پوشش ابر ملاک رنگ‌بندی است.
                         val hasVisData = item.visibilityMeters >= 0.0
-                        val cloudsLimit = when {
-                            item.cloudCoverVal > 85 || (hasVisData && item.visibilityMeters < 1500.0) -> "CRITICAL"
-                            item.cloudCoverVal > 50 || (hasVisData && item.visibilityMeters < 4000.0) -> "WARNING"
-                            else -> "SAFE"
-                        }
-                        val cloudsStatus = getMetricStatus(cloudsLimit, isDark)
+                        val cloudsStatus = getMetricStatus(report.risks.visibility, isDark)
+                        val cloudsText = if (item.cloudCoverVal < 0) "نامشخص" else "${item.cloudCoverPersian}٪"
+                        val visibilityText = if (hasVisData) "${item.visibilityPersian} ک‌م" else "نامشخص"
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = cloudsStatus.border,
                             colors = CardDefaults.cardColors(containerColor = cloudsStatus.bg)
@@ -11683,7 +14757,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Cloud,
+                                        imageVector = WeatherMetricIcons.Cloud,
                                         contentDescription = null,
                                         tint = cloudsStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -11698,24 +14772,23 @@ fun HourlyForecastSection(
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = "${item.cloudCoverPersian}٪ / ${item.visibilityPersian} ک‌م",
+                                        text = "$cloudsText / $visibilityText",
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
-                                        color = cloudsStatus.tint
+                                        color = cloudsStatus.tint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                         }
 
                         // Freezing Level
-                        val freezingLimit = if (altitude > item.freezingLevelMeters) {
-                            if ((altitude - item.freezingLevelMeters) > 2000) "CRITICAL" else "WARNING"
-                        } else {
-                            "SAFE"
-                        }
-                        val freezingStatus = getMetricStatus(freezingLimit, isDark)
+                        val freezingStatus = getMetricStatus(report.risks.freezing, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = freezingStatus.border,
                             colors = CardDefaults.cardColors(containerColor = freezingStatus.bg)
@@ -11735,7 +14808,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.AcUnit,
+                                        imageVector = WeatherMetricIcons.Frost,
                                         contentDescription = null,
                                         tint = freezingStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -11750,7 +14823,7 @@ fun HourlyForecastSection(
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = "${item.freezingLevelPersian} متر",
+                                        text = if (item.freezingLevelMeters < 0.0) "نامشخص" else "${item.freezingLevelPersian} متر",
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
                                         color = freezingStatus.tint
@@ -11764,14 +14837,25 @@ fun HourlyForecastSection(
 
                     // Row 3
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Precipitation Card
-                        val precipitationLimit = if (item.precipitationMm > 5.0 || item.prob > 80 || (item.precipitationMm > 2.0 && item.relativeHumidityVal > 95)) "CRITICAL" else if (item.precipitationMm > 1.0 || item.prob > 40 || item.relativeHumidityVal > 85) "WARNING" else "SAFE"
-                        val precipitationStatus = getMetricStatus(precipitationLimit, isDark)
+                        // Precipitation Card (rain/snow + humidity/fog)
+                        val precipitationStatus = getMetricStatus(
+                            RiskAggregation.worstOf(
+                                report.risks.precipitation,
+                                report.risks.humidity
+                            ),
+                            isDark
+                        )
+                        val isSnowPrecip = item.weatherCode in 0..99 &&
+                            WeatherCodeHelper.isSnowOrIcePrecipitation(item.weatherCode, item.tempVal)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = precipitationStatus.border,
                             colors = CardDefaults.cardColors(containerColor = precipitationStatus.bg)
@@ -11791,8 +14875,16 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.WaterDrop,
-                                        contentDescription = null,
+                                        imageVector = if (item.weatherCode in 0..99) {
+                                            WeatherCodeHelper.getPrecipitationTypeIcon(item.weatherCode, item.tempVal)
+                                        } else {
+                                            WeatherMetricIcons.Cloud
+                                        },
+                                        contentDescription = when {
+                                            item.weatherCode !in 0..99 -> "وضعیت بارش نامشخص"
+                                            isSnowPrecip -> "بارش برف"
+                                            else -> "بارش باران"
+                                        },
                                         tint = precipitationStatus.tint,
                                         modifier = Modifier.size(15.dp)
                                     )
@@ -11802,24 +14894,42 @@ fun HourlyForecastSection(
                                         text = "بارش و رطوبت نسبی",
                                         fontSize = 8.sp,
                                         color = getTextColor(0.55f),
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(1.dp))
+                                    val precipText = if (item.precipitationMm.isFinite() && item.precipitationMm >= 0.0) {
+                                        "${item.precipitationPersian} م‌م"
+                                    } else "نامشخص"
+                                    val humidityText = item.relativeHumidityVal?.let { "${item.relativeHumidityPersian}٪" } ?: "نامشخص"
+                                    Text(
+                                        text = "$precipText / $humidityText",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = precipitationStatus.tint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = "${item.precipitationPersian} م‌م / ${item.relativeHumidityPersian}٪",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = precipitationStatus.tint
+                                        text = item.prob?.let { "احتمال: ٪${item.probPersian}" } ?: "احتمال: نامشخص",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if ((item.prob ?: 0) > 0) precipitationStatus.tint else getTextColor(0.55f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                         }
 
                         // UV index
-                        val uvLimit = if (item.uvIndexVal >= 8.0) "CRITICAL" else if (item.uvIndexVal >= 3.0) "WARNING" else "SAFE"
-                        val uvStatus = getMetricStatus(uvLimit, isDark)
+                        val uvStatus = getMetricStatus(report.risks.uv, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = uvStatus.border,
                             colors = CardDefaults.cardColors(containerColor = uvStatus.bg)
@@ -11839,7 +14949,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.WbSunny,
+                                        imageVector = WeatherMetricIcons.Sun,
                                         contentDescription = null,
                                         tint = uvStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -11854,7 +14964,10 @@ fun HourlyForecastSection(
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = if (item.uvIndexPersian == "-") "-" else "${item.uvIndexPersian} UVI",
+                                        text = when {
+                                            item.uvIndexPersian == "-" || item.uvIndexPersian == "نامشخص" -> "نامشخص"
+                                            else -> "${item.uvIndexPersian} UVI"
+                                        },
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
                                         color = uvStatus.tint
@@ -11868,14 +14981,17 @@ fun HourlyForecastSection(
 
                     // Row 4
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        // Wind Direction Card
-                        val windDirLimit = if (item.windSpeedVal > 60.0 || item.windGustsVal > 80.0) "CRITICAL" else if (item.windSpeedVal > 35.0 || item.windGustsVal > 50.0) "WARNING" else "SAFE"
-                        val windDirStatus = getMetricStatus(windDirLimit, isDark)
+                        // Wind Direction Card (risk from altitude-aware wind/gust)
+                        val windDirStatus = getMetricStatus(report.risks.wind, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = windDirStatus.border,
                             colors = CardDefaults.cardColors(containerColor = windDirStatus.bg)
@@ -11895,7 +15011,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Navigation,
+                                        imageVector = WeatherMetricIcons.WindDirection,
                                         contentDescription = null,
                                         tint = windDirStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -11920,11 +15036,11 @@ fun HourlyForecastSection(
                         }
 
                         // Air Pressure Card
-                        val stdPress = 1013.25 * Math.pow(1.0 - 0.0000225577 * altitude, 5.25588)
-                        val pressLimit = if (item.pressureVal < stdPress - 20.0) "CRITICAL" else if (item.pressureVal < stdPress - 10.0) "WARNING" else "SAFE"
-                        val pressStatus = getMetricStatus(pressLimit, isDark)
+                        val pressStatus = getMetricStatus(report.risks.pressure, isDark)
                         Card(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
                             shape = RoundedCornerShape(14.dp),
                             border = pressStatus.border,
                             colors = CardDefaults.cardColors(containerColor = pressStatus.bg)
@@ -11944,7 +15060,7 @@ fun HourlyForecastSection(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Speed,
+                                        imageVector = WeatherMetricIcons.Pressure,
                                         contentDescription = null,
                                         tint = pressStatus.tint,
                                         modifier = Modifier.size(15.dp)
@@ -11959,7 +15075,7 @@ fun HourlyForecastSection(
                                     )
                                     Spacer(modifier = Modifier.height(1.dp))
                                     Text(
-                                        text = "${item.pressurePersian} hPa",
+                                        text = if (item.pressureVal != null && item.pressurePersian != "نامشخص") "${item.pressurePersian} hPa" else "نامشخص",
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Black,
                                         color = pressStatus.tint
@@ -11975,24 +15091,127 @@ fun HourlyForecastSection(
 }
 }
 
+/**
+ * Daily forecast chips share the same free/premium day-count contract as the
+ * golden-window section: free users are limited to 3 days, premium may select
+ * 7/16, and invalid/stale selections fall back to 3.
+ */
+internal fun resolveEffectiveDailyForecastDays(
+    selectedDaysCount: Int,
+    isPremium: Boolean
+): Int = resolveEffectiveGoldenWindowDays(selectedDaysCount, isPremium)
+
+/**
+ * Resolves the altitude-adjusted daily pressure from validated source
+ * observations. Corrupt/out-of-range base pressure, base temperature or QNH
+ * is treated as missing; a valid QNH is the only allowed sea-level fallback,
+ * and when no valid pressure observation remains the result is `null`
+ * (unknown) rather than an ISA default.
+ */
+internal fun resolveDailyPressureHpa(
+    basePressure: Double?,
+    qnh: Double?,
+    baseTempC: Double?,
+    baseAltitudeM: Int,
+    targetAltitudeM: Int,
+    targetTempC: Double?
+): Double? {
+    val validBase = MountaineeringHelper.validPressureHpa(basePressure)
+    val validQnh = MountaineeringHelper.validPressureHpa(qnh)
+    val validBaseTemp = MountaineeringHelper.normalizeTemperatureOrNull(baseTempC)
+    return when {
+        validBase != null && validBaseTemp != null ->
+            MountaineeringHelper.calculateBarometricPressure(
+                basePressure = validBase,
+                baseTemp = validBaseTemp,
+                baseAltitude = baseAltitudeM,
+                targetAltitude = targetAltitudeM,
+                targetTemp = targetTempC,
+                qnh = validQnh ?: 1013.25 // ignored when validBase is present
+            )
+        validQnh != null ->
+            MountaineeringHelper.calculateBarometricPressure(
+                basePressure = null,
+                baseTemp = 15.0, // ISA QNH fallback does not use base temperature
+                baseAltitude = baseAltitudeM,
+                targetAltitude = targetAltitudeM,
+                targetTemp = targetTempC,
+                qnh = validQnh
+            )
+        else -> null
+    }
+}
+
+/** Parses an ISO `yyyy-MM-dd` day at the given UTC clock time; invalid dates return null. */
+internal fun parseIsoDateUtc(
+    dateStr: String,
+    hour: Int = 12,
+    minute: Int = 0,
+    second: Int = 0
+): java.util.Date? {
+    val parts = dateStr.split("-")
+    if (parts.size != 3) return null
+    val year = parts[0].toIntOrNull() ?: return null
+    val month = parts[1].toIntOrNull() ?: return null
+    val day = parts[2].toIntOrNull() ?: return null
+    if (year !in 1900..2100 || month !in 1..12 || day !in 1..31) return null
+    if (hour !in 0..23 || minute !in 0..59 || second !in 0..59) return null
+    val calendar = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+        isLenient = false
+        clear()
+        set(year, month - 1, day, hour, minute, second)
+    }
+    return try {
+        calendar.time
+    } catch (e: Exception) {
+        null
+    }
+}
+
+/**
+ * Adjusts phase only when both a valid WMO code and a finite temperature
+ * exist; missing/corrupt codes return `-1` (unknown) rather than clear sky (0).
+ */
+internal fun resolveDailyWeatherCode(
+    rawCode: Int?,
+    tempC: Double?,
+    humidityPct: Double?
+): Int {
+    val code = rawCode?.takeIf { it in 0..99 } ?: return -1
+    val validTemp = tempC?.takeIf { it.isFinite() } ?: return code
+    return MountaineeringHelper.adjustWeatherCodeForPhase(code, validTemp, humidityPct)
+}
+
 data class CompiledDailyItem(
     val index: Int,
     val dayName: String,
     val shamsiDate: String,
     val tempMaxPersian: String,
     val tempMinPersian: String,
-    val rawTempMax: Double,
-    val rawTempMin: Double,
+    val rawTempMax: Double?,
+    val rawTempMin: Double?,
+    val adjustedTempMaxC: Double? = null,
+    val adjustedTempMinC: Double? = null,
+    val apparentMinC: Double? = null,
+    val apparentMaxC: Double? = null,
+    val adjustedWindMaxKmh: Double? = null,
+    val adjustedWindGustMaxKmh: Double? = null,
+    val resolvedUvMax: Double? = null,
+    val precipSumMm: Double? = null,
+    val snowfallSumCm: Double? = null,
     val weatherCode: Int,
     val weatherDesc: String,
-    val worstHourIsDay: Int = 1,
+    val worstHourIsDay: Int? = null,
     val safetyLabel: String,
-    val safetyColor: Color,
     val safetyDescription: String,
-    val safeHoursCount: Int = 24,
-    val totalHoursCount: Int = 24,
+    val riskLevel: RiskLevel?,
+    val risks: DailyRiskLevels,
+    val safeHoursCount: Int = 0,
+    val totalHoursCount: Int = 0,
     val diurnalSwing: Double = 0.0,
-    val diurnalSwingWarning: String? = null
+    val diurnalSwingWarning: String? = null,
+    val precipProbMax: Int? = null,
+    val precipIsSnow: Boolean = false
 )
 
 @Composable
@@ -12011,6 +15230,9 @@ fun DailyForecastSection(
     val isDark = MaterialTheme.colorScheme.background.isDark
     var expandedIndex by rememberSaveable { mutableStateOf<Int?>(null) }
     val isPremium by viewModel.isPremium.collectAsStateWithLifecycle()
+    val effectiveDaysCount = remember(selectedDaysCount, isPremium) {
+        resolveEffectiveDailyForecastDays(selectedDaysCount, isPremium)
+    }
 
     val peakOffsetHours = remember(mountain, apiUtcOffsetSeconds) {
         // زنجیرهی آفست استاندارد — متادیتای DST-aware پاسخ Open-Meteo اولویت دارد
@@ -12044,6 +15266,15 @@ fun DailyForecastSection(
     val compiledItems = remember(daily, hourly, altitude, mountain, isDark, todayDateStr, peakOffsetHours, units, statsTick) {
         val daysCount = daily.time.size
         val diff = mountain.altitude - altitude
+        val tempUnit = units?.temperature2m ?: "°C"
+        val windUnit = units?.windSpeed10m ?: "km/h"
+        val wind80Unit = units?.windSpeed80m ?: units?.windSpeed10m ?: "km/h"
+        val gustUnit = units?.windGusts10m ?: units?.windSpeed10m ?: "km/h"
+        val precipUnit = units?.precipitation ?: "mm"
+        val snowUnit = units?.snowfall ?: "cm"
+        val sourceElevationM = mountain.altitude.toDouble()
+        val targetElevationM = altitude.toDouble()
+        val lapseOffsetFromSource = (sourceElevationM - targetElevationM) * 0.0065
 
         val offsetMillis = (peakOffsetHours * 3600 * 1000).toLong()
         val localTimeMillis = System.currentTimeMillis() + offsetMillis
@@ -12058,7 +15289,9 @@ fun DailyForecastSection(
         val validIndices = java.util.ArrayList<Int>()
         for (idx in daily.time.indices) {
             val dateStr = daily.time.getOrNull(idx) ?: ""
-            if (dateStr.isNotEmpty() && dateStr >= todayDateStr) {
+            if (dateStr.isNotEmpty() && dateStr >= todayDateStr &&
+                parseIsoDateUtc(dateStr, 12, 0, 0) != null
+            ) {
                 validIndices.add(idx)
             }
         }
@@ -12074,117 +15307,245 @@ fun DailyForecastSection(
                 else -> dName
             }
             
-            val rawTempMax = MountaineeringHelper.normalizeTemperature(daily.temperature2mMax.getOrNull(i))
-            val rawTempMin = MountaineeringHelper.normalizeTemperature(daily.temperature2mMin.getOrNull(i))
-            var adjTempMax = rawTempMax + (diff * 0.0065)
-            var adjTempMin = rawTempMin + (diff * 0.0065)
-
-            var wCode = daily.weatherCode.getOrNull(i) ?: 0
-
-            val rawWindMax = MountaineeringHelper.normalizeWindSpeed(daily.windSpeed10mMax?.getOrNull(i))
-            val adjWindSpeedMax = MountaineeringHelper.adjustWindWithAltitude(
-                referenceWind = rawWindMax,
-                referenceElevation = mountain.altitude.toDouble(),
-                targetAltitude = altitude.toDouble(),
-                alpha = null
+            val foundIdx = hourly?.time?.indexOfFirst { it.startsWith(dateStr) }?.takeIf { it != -1 }
+            val rawTempMaxValue = daily.temperature2mMax.getOrNull(i)
+            val rawTempMinValue = daily.temperature2mMin.getOrNull(i)
+            val rawTempMax = MountaineeringHelper.normalizeTemperatureOrNull(
+                rawTempMaxValue,
+                tempUnit
             )
-
-            val rawGustsMax = MountaineeringHelper.normalizeWindSpeed(daily.windGusts10mMax?.getOrNull(i) ?: (rawWindMax * MountaineeringHelper.calculateDynamicGustFactor(null)))
-            val adjWindGustsMax = MountaineeringHelper.adjustWindWithAltitude(
-                referenceWind = rawGustsMax,
-                referenceElevation = mountain.altitude.toDouble(),
-                targetAltitude = altitude.toDouble(),
-                alpha = null
+            val rawTempMin = MountaineeringHelper.normalizeTemperatureOrNull(
+                rawTempMinValue,
+                tempUnit
             )
+            val hourlyDayTemps = if (hourly != null && foundIdx != null) {
+                val end = minOf(foundIdx + 24, hourly.time.size)
+                (foundIdx until end).mapNotNull { idx ->
+                    hourly.temperature2m?.getOrNull(idx)
+                        ?.let { MountaineeringHelper.normalizeTemperatureOrNull(it, tempUnit) }
+                        ?.plus(lapseOffsetFromSource)
+                }
+            } else emptyList()
+            // Only absent daily extremes fall back to hourly values; a
+            // present-but-corrupt daily observation stays unknown.
+            var adjTempMax = when {
+                rawTempMax != null -> rawTempMax + lapseOffsetFromSource
+                rawTempMaxValue != null -> null
+                else -> hourlyDayTemps.maxOrNull()
+            }
+            var adjTempMin = when {
+                rawTempMin != null -> rawTempMin + lapseOffsetFromSource
+                rawTempMinValue != null -> null
+                else -> hourlyDayTemps.minOrNull()
+            }
+
+            val rawDailyWeatherCode = daily.weatherCode.getOrNull(i)
+            val rawDailyHumidity = averageHourlyHumidityForDate(hourly, dateStr)
+            val dailyPrecipSum = MountaineeringHelper.normalizePrecipitationOrNull(
+                daily.precipitationSum?.getOrNull(i),
+                precipUnit
+            )
+            val dailySnowfallSum = MountaineeringHelper.normalizeSnowfallCmOrNull(
+                daily.snowfallSum?.getOrNull(i),
+                snowUnit
+            )
+            var wCode = resolveDailyWeatherCode(rawDailyWeatherCode, adjTempMin, rawDailyHumidity)
+
+            val rawWindMax = MountaineeringHelper.normalizeWindSpeedOrNull(
+                daily.windSpeed10mMax?.getOrNull(i),
+                windUnit
+            )
+            val adjWindSpeedMax = rawWindMax?.let {
+                MountaineeringHelper.adjustWindForAltitudeLayer(
+                    referenceWind = it,
+                    fromAltitudeM = sourceElevationM,
+                    toAltitudeM = targetElevationM,
+                    referenceHeightM = 10.0
+                )
+            }
+            val dayCapeVal = MountaineeringHelper.sanitizeCapeOrNull(
+                foundIdx?.let { hourly?.cape?.getOrNull(it) }
+            )
+            val rawGustsMaxValue = daily.windGusts10mMax?.getOrNull(i)
+            val rawGustsMax = if (rawGustsMaxValue != null) {
+                // A present-but-corrupt daily gust stays unknown; only an
+                // absent daily gust may be derived from the daily wind.
+                MountaineeringHelper.normalizeWindSpeedOrNull(rawGustsMaxValue, gustUnit)
+            } else {
+                rawWindMax?.times(MountaineeringHelper.calculateDynamicGustFactor(dayCapeVal))
+            }
+            val adjWindGustsMax = rawGustsMax?.let {
+                MountaineeringHelper.adjustWindForAltitudeLayer(
+                    referenceWind = it,
+                    fromAltitudeM = sourceElevationM,
+                    toAltitudeM = targetElevationM,
+                    referenceHeightM = 10.0
+                )
+            }
 
             val worstTemp = adjTempMin
             val worstWind = adjWindSpeedMax
+            val adjWindSpeed80Max = adjWindSpeedMax?.let {
+                MountaineeringHelper.adjustWindWithAltitude(it, 10.0, 80.0)
+            }
 
-            val foundIdx = hourly?.time?.indexOfFirst { it.startsWith(dateStr) }?.takeIf { it != -1 } ?: (i * 24)
-            val appMinVal = MountaineeringHelper.calculateWindChill(worstTemp, worstWind)
-            val rawBaseTempDaily = hourly?.temperature2m?.getOrNull(foundIdx) ?: (daily.temperature2mMin?.getOrNull(i) ?: worstTemp)
-            val dailyQnh = hourly?.pressureMsl?.getOrNull(foundIdx) ?: 1013.25
-            val adjPressure = MountaineeringHelper.calculateBarometricPressure(
-                basePressure = hourly?.surfacePressure?.getOrNull(foundIdx),
-                baseTemp = MountaineeringHelper.normalizeTemperature(rawBaseTempDaily),
-                baseAltitude = mountain.altitude,
-                targetAltitude = altitude,
-                targetTemp = worstTemp,
-                qnh = dailyQnh
+            val appMinVal = MountaineeringHelper.calculateApparentTemperatureOrNull(
+                temp = worstTemp,
+                windSpeed = worstWind,
+                humidityPct = rawDailyHumidity
             )
-            val dewPointVal = MountaineeringHelper.calculateDewPoint(worstTemp, 65.0)
-
-            val dailySimulatedCurrent = com.example.data.remote.CurrentWeather(
-                time = dateStr,
-                temperature2m = worstTemp,
-                relativeHumidity2m = 65.0,
-                apparentTemperature = appMinVal,
-                precipitation = daily.precipitationSum?.getOrNull(i) ?: 0.0,
-                snowfall = daily.snowfallSum?.getOrNull(i) ?: 0.0,
-                weatherCode = wCode,
-                windSpeed10m = worstWind,
-                windDirection10m = 0.0,
-                windSpeed80m = worstWind,
-                windDirection80m = 0.0,
-                surfacePressure = adjPressure,
-                pressureMsl = dailyQnh,
-                freezingLevelHeight = MountaineeringHelper.estimateFreezingLevel(worstTemp, altitude).toDouble(),
-                windGusts10m = adjWindGustsMax,
-                visibility = -1.0,
-                cloudCover = -1.0,
-                cloudCoverLow = hourly?.cloudCoverLow?.getOrNull(foundIdx),
-                cloudCoverMid = hourly?.cloudCoverMid?.getOrNull(foundIdx),
-                cloudCoverHigh = hourly?.cloudCoverHigh?.getOrNull(foundIdx),
-                soilTemperature0cm = hourly?.soilTemperature0cm?.getOrNull(foundIdx),
-                isDay = 1,
-                dewPoint2m = dewPointVal,
-                cape = hourly?.cape?.getOrNull(foundIdx)
+            val appMaxVal = MountaineeringHelper.calculateApparentTemperatureOrNull(
+                temp = adjTempMax,
+                windSpeed = worstWind,
+                humidityPct = rawDailyHumidity
             )
+            val hourlyBaseTempC = MountaineeringHelper.normalizeTemperatureOrNull(
+                foundIdx?.let { hourly?.temperature2m?.getOrNull(it) },
+                tempUnit
+            )
+            val dailyMinTempC = MountaineeringHelper.normalizeTemperatureOrNull(
+                daily.temperature2mMin?.getOrNull(i),
+                tempUnit
+            )
+            val baseTempCForPressure = hourlyBaseTempC ?: dailyMinTempC
+            val dayBaseSurfacePressure = MountaineeringHelper.validPressureHpa(
+                foundIdx?.let { hourly?.surfacePressure?.getOrNull(it) }
+            )
+            val dailyQnh = MountaineeringHelper.validPressureHpa(
+                foundIdx?.let { hourly?.pressureMsl?.getOrNull(it) }
+            )
+            val adjPressure = resolveDailyPressureHpa(
+                basePressure = dayBaseSurfacePressure,
+                qnh = dailyQnh,
+                baseTempC = baseTempCForPressure,
+                baseAltitudeM = mountain.altitude,
+                targetAltitudeM = altitude,
+                targetTempC = worstTemp
+            )
+            val dewPointVal = if (worstTemp != null && rawDailyHumidity != null) {
+                MountaineeringHelper.calculateDewPoint(worstTemp, rawDailyHumidity)
+            } else null
+            val dayWindDir10m = foundIdx?.let { hourly?.windDirection10m?.getOrNull(it) }
+                ?.takeIf { it.isFinite() }
+            val dayWindDir80m = foundIdx?.let { hourly?.windDirection80m?.getOrNull(it) }
+                ?.takeIf { it.isFinite() }
+            val dayFreezingLevel = foundIdx?.let { hourly?.freezingLevelHeight?.getOrNull(it) }
+                ?.takeIf { it.isFinite() && it >= 0.0 }
 
-            var finalDailyReport = com.example.ui.util.MountaineeringHelper.evaluateSafety(
-                current = dailySimulatedCurrent,
-                hourly = hourly,
+            val dailyPrecipProbMax = MountaineeringHelper.sanitizeProbabilityPercentOrNull(
+                daily.precipitationProbabilityMax?.getOrNull(i)
+            )
+            val dailySimulationInputsComplete =
+                rawTempMax != null && rawTempMin != null &&
+                    adjTempMax != null && adjTempMin != null &&
+                    appMinVal != null && appMaxVal != null &&
+                    rawWindMax != null &&
+                    adjWindGustsMax != null &&
+                    rawDailyWeatherCode != null && rawDailyWeatherCode in 0..99 &&
+                    dailyPrecipSum != null && dailySnowfallSum != null &&
+                    dailyPrecipProbMax != null
+            val initialDailyReport: com.example.ui.util.SafetyReport? =
+                if (dailySimulationInputsComplete && worstWind != null) {
+                    val dailySimulatedCurrent = com.example.data.remote.CurrentWeather(
+                        time = dateStr,
+                        temperature2m = worstTemp,
+                        relativeHumidity2m = rawDailyHumidity,
+                        apparentTemperature = appMinVal,
+                        precipitation = dailyPrecipSum,
+                        snowfall = dailySnowfallSum,
+                        weatherCode = wCode,
+                        windSpeed10m = worstWind,
+                        windDirection10m = dayWindDir10m,
+                        windSpeed80m = adjWindSpeed80Max,
+                        windDirection80m = dayWindDir80m,
+                        surfacePressure = adjPressure,
+                        pressureMsl = dailyQnh,
+                        freezingLevelHeight = dayFreezingLevel,
+                        windGusts10m = adjWindGustsMax,
+                        visibility = -1.0,
+                        cloudCover = -1.0,
+                        cloudCoverLow = foundIdx?.let { MountaineeringHelper.sanitizeCloudCover(hourly?.cloudCoverLow?.getOrNull(it)) },
+                        cloudCoverMid = foundIdx?.let { MountaineeringHelper.sanitizeCloudCover(hourly?.cloudCoverMid?.getOrNull(it)) },
+                        cloudCoverHigh = foundIdx?.let { MountaineeringHelper.sanitizeCloudCover(hourly?.cloudCoverHigh?.getOrNull(it)) },
+                        soilTemperature0cm = foundIdx?.let { hourly?.soilTemperature0cm?.getOrNull(it) },
+                        isDay = null,
+                        dewPoint2m = dewPointVal,
+                        cape = dayCapeVal
+                    )
+                    com.example.ui.util.MountaineeringHelper.evaluateSafety(
+                        current = dailySimulatedCurrent,
+                        hourly = hourly?.takeIf { foundIdx != null },
+                        daily = daily,
+                        offsetHours = peakOffsetHours,
+                        altitudeOverride = altitude,
+                        hourIndexOverride = foundIdx,
+                        slopeAngle = mountain.slopeAngle,
+                        aspect = mountain.aspect,
+                        summitElevation = mountain.altitude.toDouble(),
+                        baseElevation = (mountain.altitude - 1500.0).coerceAtLeast(1000.0),
+                        units = units,
+                        latitude = mountain.latitude,
+                        longitude = mountain.longitude,
+                        useMinutely15 = false
+                    )
+                } else null
+            var finalDailyReport = initialDailyReport
+
+            // Same phase-temp helper as evaluateDailyRisks so snow-phase and UV
+            // snow-cover detection stay consistent without inventing humidity.
+            val dailyWetBulbMin = resolveDailySnowPhaseTemp(adjTempMin, rawDailyHumidity)
+            val daySnowDepthCm = foundIdx?.let { hourly?.snowDepth?.getOrNull(it) }?.let {
+                MountaineeringHelper.normalizeSnowDepthCmOrNull(it, units?.snowDepth ?: "m")
+            }
+            val dailyUvSnowCover = (daySnowDepthCm != null && daySnowDepthCm > 0.0) ||
+                (dailySnowfallSum != null && dailySnowfallSum > 0.0) ||
+                (dailyPrecipSum != null && dailyPrecipSum > 0.0 &&
+                    dailyWetBulbMin != null && dailyWetBulbMin <= 0.5)
+            val resolvedDailyUv = com.example.ui.util.MountaineeringHelper.calculateResolvedUvIndexOrNull(
+                current = com.example.data.remote.CurrentWeather(
+                    time = "${dateStr}T12:00",
+                    isDay = 1
+                ),
+                hourly = null,
+                altitude = altitude,
+                mountainAltitude = mountain.altitude,
+                snowCover = dailyUvSnowCover,
+                snowfallRate = dailySnowfallSum,
                 daily = daily,
-                offsetHours = peakOffsetHours,
-                altitudeOverride = altitude,
-                hourIndexOverride = foundIdx,
-                slopeAngle = mountain.slopeAngle,
-                aspect = mountain.aspect,
-                summitElevation = mountain.altitude.toDouble(),
-                baseElevation = (mountain.altitude - 1500.0).coerceAtLeast(1000.0),
-                units = units,
-                latitude = mountain.latitude,
-                longitude = mountain.longitude
+                hourlyIndex = i * 24 + 12,
+                offsetHours = peakOffsetHours
             )
 
-            var safeHoursCount = 24
-            var totalHoursCount = 24
+            var safeHoursCount = 0
+            var totalHoursCount = 0
+            var hourlyWorstRisks: DailyRiskLevels? = null
+            var hourlyObservationsIncomplete = false
             // کد WMO و وضعیت روز/شبِ «بدترین ساعت» که گزارش ایمنی روز از آن انتخاب می‌شود —
             // تا آیکون/توضیح با رنگ ایمنی هم‌منبع باشند. (کد تجمیعی daily تمایز
             // روز/شب ندارد؛ طبق §21 اسکیل 0=صاف شب با 0=صاف روز یکسان است)
-            var worstHourIsDay = 1
+            var worstHourIsDay: Int? = null
             var worstHourCode: Int? = null
 
-            if (hourly != null) {
-                val foundIdx = hourly.time.indexOfFirst { it.startsWith(dateStr) }
+            val dayHourIdx = if (hourly != null) {
+                foundIdx?.takeIf { it in hourly.time.indices }
+            } else null
+            if (hourly != null && dayHourIdx != null) {
                 val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH", java.util.Locale.US).apply {
                     timeZone = java.util.TimeZone.getTimeZone("UTC")
                 }
                 val nowPrefix = sdf.format(java.util.Date(localTimeMillis))
                 val currentHourIdx = hourly.time.indexOfFirst { it.startsWith(nowPrefix) }
 
-                val startHourIdx = if (dateStr == todayDateStr && currentHourIdx != -1 && currentHourIdx >= foundIdx) {
+                val startHourIdx = if (dateStr == todayDateStr && currentHourIdx != -1 && currentHourIdx >= dayHourIdx) {
                     currentHourIdx
-                } else if (foundIdx != -1) {
-                    foundIdx
                 } else {
-                    i * 24
+                    dayHourIdx
                 }
-                val endHourIdx = if (foundIdx != -1) foundIdx + 23 else i * 24 + 23
+                val endHourIdx = dayHourIdx + 23
 
                 if (startHourIdx < hourly.time.size) {
-                    var worstStatus = com.example.ui.util.SafetyStatus.GREEN
-                    var worstReport = finalDailyReport
+                    var worstStatus: com.example.ui.util.SafetyStatus? = finalDailyReport?.status
+                    var worstReport: com.example.ui.util.SafetyReport? = finalDailyReport
                     var localSafeCount = 0
                     var localTotalCount = 0
                     
@@ -12193,65 +15554,172 @@ fun DailyForecastSection(
                         localTotalCount++
                         val fullTime = hourly.time.getOrNull(absoluteHourIdx) ?: ""
                         
-                        val rawWindSp = hourly.windSpeed80m?.getOrNull(absoluteHourIdx) ?: hourly.windSpeed10m?.getOrNull(absoluteHourIdx) ?: 0.0
-                        val normWindSp = MountaineeringHelper.normalizeWindSpeed(rawWindSp)
-                        val rawTempVal = hourly.temperature2m.getOrNull(absoluteHourIdx) ?: 0.0
-                        val normTempVal = MountaineeringHelper.normalizeTemperature(rawTempVal)
-                        val adjTemp = normTempVal + (diff * 0.0065)
-                        
-                        if (adjTemp > adjTempMax) adjTempMax = adjTemp
-                        if (adjTemp < adjTempMin) adjTempMin = adjTemp
+                        val hourTempRaw = hourly.temperature2m?.getOrNull(absoluteHourIdx)
+                        val normTempVal = MountaineeringHelper.normalizeTemperatureOrNull(hourTempRaw, tempUnit)
+                        val adjTemp = normTempVal?.plus(lapseOffsetFromSource)
 
-                        val adjWindSp = MountaineeringHelper.adjustWindWithAltitude(
-                            referenceWind = normWindSp,
-                            referenceElevation = mountain.altitude.toDouble(),
-                            targetAltitude = altitude.toDouble(),
-                            alpha = null
+                        val rawWind10 = MountaineeringHelper.normalizeWindSpeedOrNull(
+                            hourly.windSpeed10m?.getOrNull(absoluteHourIdx),
+                            windUnit
                         )
+                        val rawWind80 = MountaineeringHelper.normalizeWindSpeedOrNull(
+                            hourly.windSpeed80m?.getOrNull(absoluteHourIdx),
+                            wind80Unit
+                        )
+                        val rawHourCode = hourly.weatherCode?.getOrNull(absoluteHourIdx)
+                        val precMm = MountaineeringHelper.normalizePrecipitationOrNull(
+                            hourly.precipitation?.getOrNull(absoluteHourIdx),
+                            precipUnit
+                        )
+                        val snowfallVal = MountaineeringHelper.normalizeSnowfallCmOrNull(
+                            hourly.snowfall?.getOrNull(absoluteHourIdx),
+                            snowUnit
+                        )
+                        val baseHumidity = MountaineeringHelper.sanitizeHumidityOrNull(
+                            hourly.relativeHumidity2m?.getOrNull(absoluteHourIdx)
+                        )
+                        // A day or hour without complete critical observations
+                        // (temperature, wind, weather code, precipitation/snow,
+                        // humidity) cannot be certified as safe; count it in the
+                        // denominator but never as a safe hour and never feed
+                        // fabricated defaults into the risk engine.
+                        if (adjTemp == null ||
+                            (rawWind10 == null && rawWind80 == null) ||
+                            rawHourCode == null || rawHourCode !in 0..99 ||
+                            precMm == null || snowfallVal == null || baseHumidity == null
+                        ) {
+                            hourlyObservationsIncomplete = true
+                            continue
+                        }
+                        val adjWind10: Double? = rawWind10?.let {
+                            MountaineeringHelper.adjustWindForAltitudeLayer(
+                                referenceWind = it,
+                                fromAltitudeM = sourceElevationM,
+                                toAltitudeM = targetElevationM,
+                                referenceHeightM = 10.0
+                            )
+                        }
+                        val adjWind80: Double? = when {
+                            rawWind80 != null -> MountaineeringHelper.adjustWindForAltitudeLayer(
+                                referenceWind = rawWind80,
+                                fromAltitudeM = sourceElevationM,
+                                toAltitudeM = targetElevationM,
+                                referenceHeightM = 80.0
+                            )
+                            adjWind10 != null -> MountaineeringHelper.adjustWindWithAltitude(adjWind10, 10.0, 80.0)
+                            else -> null
+                        }
+                        val adjWindSp = adjWind80?.takeIf { it > 0.0 } ?: adjWind10 ?: adjWind80 ?: continue
+                        val adjWindForChill = adjWind10?.takeIf { it > 0.0 } ?: adjWindSp
+
                         val isNightHour2 = hourly.isDay?.getOrNull(absoluteHourIdx) == 0
-                        val adjApparent = com.example.ui.util.MountaineeringHelper.calculateWindChill(adjTemp, adjWindSp, isNight = isNightHour2)
-                        val humidityVal = hourly.relativeHumidity2m?.getOrNull(absoluteHourIdx)?.toInt() ?: 60
-                        val rawWindGusts = hourly.windGusts10m?.getOrNull(absoluteHourIdx) ?: (rawWindSp * MountaineeringHelper.calculateDynamicGustFactor(hourly.cape?.getOrNull(absoluteHourIdx)))
-                        val normWindGusts = MountaineeringHelper.normalizeWindSpeed(rawWindGusts)
-                        val adjWindGusts = MountaineeringHelper.adjustWindWithAltitude(
-                            referenceWind = normWindGusts,
-                            referenceElevation = mountain.altitude.toDouble(),
-                            targetAltitude = altitude.toDouble(),
-                            alpha = null
+                        val basePressureHour = MountaineeringHelper.validPressureHpa(
+                            hourly.surfacePressure?.getOrNull(absoluteHourIdx)
                         )
-                        val precMm = hourly.precipitation?.getOrNull(absoluteHourIdx) ?: 0.0
-                        val snowfallVal = hourly.snowfall?.getOrNull(absoluteHourIdx) ?: 0.0
-                        val clouds = hourly.cloudCover?.getOrNull(absoluteHourIdx)?.toInt() ?: -1
-                        val freezing = hourly.freezingLevelHeight?.getOrNull(absoluteHourIdx) ?: 0.0
-                        val dewPointValHour = com.example.ui.util.MountaineeringHelper.calculateDewPoint(adjTemp, humidityVal.toDouble())
-                        val hourQnh = hourly.pressureMsl?.getOrNull(absoluteHourIdx) ?: 1013.25
-                        val adjPressureHour = com.example.ui.util.MountaineeringHelper.calculateBarometricPressure(hourly.surfacePressure?.getOrNull(absoluteHourIdx), normTempVal, mountain.altitude, altitude, qnh = hourQnh)
+                        val hourQnh = MountaineeringHelper.validPressureHpa(
+                            hourly.pressureMsl?.getOrNull(absoluteHourIdx)
+                        )
+                        val adjPressureHour = resolveDailyPressureHpa(
+                            basePressure = basePressureHour,
+                            qnh = hourQnh,
+                            baseTempC = normTempVal,
+                            baseAltitudeM = mountain.altitude,
+                            targetAltitudeM = altitude,
+                            targetTempC = adjTemp
+                        )
+                        val adjustedHumidity = if (
+                            basePressureHour != null && adjPressureHour != null
+                        ) {
+                            MountaineeringHelper.adjustHumidityWithAltitude(
+                                baseHumidity = baseHumidity,
+                                baseTemp = normTempVal,
+                                basePressure = basePressureHour,
+                                targetTemp = adjTemp,
+                                targetPressure = adjPressureHour
+                            )
+                        } else baseHumidity
+                        val safeAdjustedHumidity = adjustedHumidity ?: baseHumidity
+                        val adjApparent = MountaineeringHelper.calculateApparentTemperatureOrNull(
+                            temp = adjTemp,
+                            windSpeed = adjWindForChill,
+                            humidityPct = safeAdjustedHumidity
+                        )
+                        if (adjApparent == null) {
+                            hourlyObservationsIncomplete = true
+                            continue
+                        }
+                        if (adjTempMax == null || adjTemp > adjTempMax) adjTempMax = adjTemp
+                        if (adjTempMin == null || adjTemp < adjTempMin) adjTempMin = adjTemp
+
+                        val capeHour = MountaineeringHelper.sanitizeCapeOrNull(
+                            hourly.cape?.getOrNull(absoluteHourIdx)
+                        )
+                        val rawGustPresent = hourly.windGusts10m?.getOrNull(absoluteHourIdx) != null
+                        val rawWindGusts = MountaineeringHelper.normalizeWindSpeedOrNull(
+                            hourly.windGusts10m?.getOrNull(absoluteHourIdx),
+                            gustUnit
+                        )
+                        val adjWindGusts: Double? = if (rawGustPresent) {
+                            // An explicit gust observation that is corrupt
+                            // stays unknown; never replace it with a derived gust.
+                            rawWindGusts?.let {
+                                MountaineeringHelper.adjustWindForAltitudeLayer(
+                                    referenceWind = it,
+                                    fromAltitudeM = sourceElevationM,
+                                    toAltitudeM = targetElevationM,
+                                    referenceHeightM = 10.0
+                                )
+                            }
+                        } else {
+                            val gustBaseWind = adjWind10?.takeIf { it > 0.0 } ?: adjWindSp
+                            gustBaseWind * MountaineeringHelper.calculateDynamicGustFactor(capeHour)
+                        }
+                        val cloudsRaw = hourly.cloudCover?.getOrNull(absoluteHourIdx)
+                        val clouds = if (cloudsRaw != null && cloudsRaw.isFinite() && cloudsRaw >= 0.0) {
+                            cloudsRaw.coerceIn(0.0, 100.0).toInt()
+                        } else -1
+                        val freezing = hourly.freezingLevelHeight?.getOrNull(absoluteHourIdx)?.takeIf { it.isFinite() && it >= 0.0 }
+                        val dewPointValHour = MountaineeringHelper.calculateDewPoint(adjTemp, safeAdjustedHumidity)
+                        val resolvedHourVisibility = MountaineeringHelper.resolveVisibilityMeters(
+                            hourly.visibility?.getOrNull(absoluteHourIdx)
+                        )
+                        val adjustedHourCode = MountaineeringHelper.adjustWeatherCodeForPhase(
+                            weatherCode = rawHourCode,
+                            tempC = adjTemp,
+                            humidityPct = safeAdjustedHumidity
+                        )
+                        val hourWindDir10m = hourly.windDirection10m?.getOrNull(absoluteHourIdx)
+                            ?.takeIf { it.isFinite() }
+                        val hourWindDir80m = hourly.windDirection80m?.getOrNull(absoluteHourIdx)
+                            ?.takeIf { it.isFinite() }
 
                         val hourSimulatedCurrent = com.example.data.remote.CurrentWeather(
                             time = fullTime,
                             temperature2m = adjTemp,
-                            relativeHumidity2m = humidityVal.toDouble(),
+                            relativeHumidity2m = safeAdjustedHumidity,
                             apparentTemperature = adjApparent,
                             precipitation = precMm,
                             snowfall = snowfallVal,
-                            weatherCode = hourly.weatherCode.getOrNull(absoluteHourIdx) ?: 0,
-                            windSpeed10m = adjWindSp,
-                            windDirection10m = 0.0,
+                            weatherCode = adjustedHourCode,
+                            windSpeed10m = adjWindForChill,
+                            windDirection10m = hourWindDir10m,
                             windSpeed80m = adjWindSp,
-                            windDirection80m = 0.0,
+                            windDirection80m = hourWindDir80m,
                             surfacePressure = adjPressureHour,
                             pressureMsl = hourQnh,
                             freezingLevelHeight = freezing,
                             windGusts10m = adjWindGusts,
-                            visibility = hourly.visibility?.getOrNull(absoluteHourIdx) ?: -1.0,
-                            cloudCover = if (clouds == -1) -1.0 else clouds.toDouble(),
-                            cloudCoverLow = hourly.cloudCoverLow?.getOrNull(absoluteHourIdx),
-                            cloudCoverMid = hourly.cloudCoverMid?.getOrNull(absoluteHourIdx),
-                            cloudCoverHigh = hourly.cloudCoverHigh?.getOrNull(absoluteHourIdx),
+                            visibility = resolvedHourVisibility,
+                            cloudCover = if (clouds == -1) null else clouds.toDouble(),
+
+                            cloudCoverLow = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCoverLow?.getOrNull(absoluteHourIdx)),
+                            cloudCoverMid = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCoverMid?.getOrNull(absoluteHourIdx)),
+                            cloudCoverHigh = MountaineeringHelper.sanitizeCloudCover(hourly.cloudCoverHigh?.getOrNull(absoluteHourIdx)),
                             soilTemperature0cm = hourly.soilTemperature0cm?.getOrNull(absoluteHourIdx),
-                            isDay = hourly.isDay?.getOrNull(absoluteHourIdx) ?: 1,
+                            isDay = hourly.isDay?.getOrNull(absoluteHourIdx),
                             dewPoint2m = dewPointValHour,
-                            cape = hourly.cape?.getOrNull(absoluteHourIdx)
+                            cape = capeHour,
+                            snowDepth = hourly.snowDepth?.getOrNull(absoluteHourIdx)
                         )
 
                         val hourReport = com.example.ui.util.MountaineeringHelper.evaluateSafety(
@@ -12267,35 +15735,74 @@ fun DailyForecastSection(
                             baseElevation = (mountain.altitude - 1500.0).coerceAtLeast(1000.0),
                             units = units,
                             latitude = mountain.latitude,
-                            longitude = mountain.longitude
+                            longitude = mountain.longitude,
+                            useMinutely15 = false
                         )
 
-                        if (hourReport.status == com.example.ui.util.SafetyStatus.GREEN) {
-                            localSafeCount++
-                        }
+                        val hourRisks = evaluateHourlyRisks(
+                            tempC = adjTemp,
+                            apparentC = adjApparent,
+                            windSpeedKmh = adjWindSp,
+                            windGustKmh = adjWindGusts,
+                            altitudeM = altitude,
+                            humidityPct = safeAdjustedHumidity,
+                            precipitationMm = precMm,
+                            precipProbabilityPct = MountaineeringHelper.sanitizeProbabilityPercentOrNull(
+                                hourly.precipitationProbability?.getOrNull(absoluteHourIdx)
+                            ),
+                            snowfallCm = snowfallVal,
+                            visibilityMeters = resolvedHourVisibility,
+                            cloudCoverPct = if (clouds == -1) null else clouds.toDouble(),
+                            freezingLevelM = freezing,
+                            uvIndex = resolvedDailyUv,
+                            isNight = isNightHour2,
+                            capeJKg = capeHour,
+                            weatherCode = adjustedHourCode,
+                            pressureHpa = adjPressureHour
+                        )
+                        hourlyWorstRisks = hourlyWorstRisks?.let { mergeDailyRisk(it, hourRisks) }
+                            ?: hourRisks.asDailyRiskLevels()
 
-                        val scoreWeight = when (hourReport.status) {
-                            com.example.ui.util.SafetyStatus.RED -> 3
-                            com.example.ui.util.SafetyStatus.YELLOW -> 2
-                            com.example.ui.util.SafetyStatus.GREEN -> 1
-                        }
-                        
-                        val worstWeight = when (worstStatus) {
-                            com.example.ui.util.SafetyStatus.RED -> 3
-                            com.example.ui.util.SafetyStatus.YELLOW -> 2
-                            com.example.ui.util.SafetyStatus.GREEN -> 1
-                        }
+                        val hourCentralRisk = hourRisks.overall
+                        if (hourCentralRisk == null) {
+                            // Missing/corrupt critical observations: never count
+                            // this hour as safe or promote its engine report as
+                            // the day's representative GREEN state.
+                            hourlyObservationsIncomplete = true
+                        } else {
+                            if (hourReport.status == com.example.ui.util.SafetyStatus.GREEN &&
+                                hourCentralRisk == RiskLevel.SAFE
+                            ) {
+                                localSafeCount++
+                            }
 
-                        if (scoreWeight > worstWeight) {
-                            worstStatus = hourReport.status
-                            worstReport = hourReport
-                            worstHourIsDay = hourSimulatedCurrent.isDay ?: 1
-                            worstHourCode = hourly.weatherCode.getOrNull(absoluteHourIdx)
-                        } else if (scoreWeight == worstWeight) {
-                            if (hourReport.riskScore > worstReport.riskScore) {
+                            val scoreWeight = when (hourReport.status) {
+                                com.example.ui.util.SafetyStatus.RED -> 3
+                                com.example.ui.util.SafetyStatus.YELLOW -> 2
+                                com.example.ui.util.SafetyStatus.GREEN -> 1
+                            }
+
+                            val worstWeight = when (worstStatus) {
+                                com.example.ui.util.SafetyStatus.RED -> 3
+                                com.example.ui.util.SafetyStatus.YELLOW -> 2
+                                com.example.ui.util.SafetyStatus.GREEN -> 1
+                                null -> 0
+                            }
+
+                            val hourIsDay = hourSimulatedCurrent.isDay?.takeIf { it == 0 || it == 1 }
+                            if (scoreWeight > worstWeight) {
+                                worstStatus = hourReport.status
                                 worstReport = hourReport
-                                worstHourIsDay = hourSimulatedCurrent.isDay ?: 1
-                                worstHourCode = hourly.weatherCode.getOrNull(absoluteHourIdx)
+                                worstHourIsDay = hourIsDay
+                                worstHourCode = adjustedHourCode
+                            } else if (scoreWeight == worstWeight) {
+                                val currentWorstScore = worstReport?.riskScore ?: -1
+                                if (hourReport.riskScore > currentWorstScore) {
+                                    worstStatus = hourReport.status
+                                    worstReport = hourReport
+                                    worstHourIsDay = hourIsDay
+                                    worstHourCode = adjustedHourCode
+                                }
                             }
                         }
                     }
@@ -12308,32 +15815,122 @@ fun DailyForecastSection(
 
             val wDesc = WeatherCodeHelper.getDescription(wCode, worstHourIsDay)
 
-            val absMax = kotlin.math.abs(adjTempMax)
-            val absMin = kotlin.math.abs(adjTempMin)
-            val signMax = if (adjTempMax < 0.0) "-" else ""
-            val signMin = if (adjTempMin < 0.0) "-" else ""
-            val tMaxP = "\u200E$signMax${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absMax))}"
-            val tMinP = "\u200E$signMin${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absMin))}"
+            val dailyIsSnowEvent = (dailySnowfallSum != null && dailySnowfallSum > 0.0) ||
+                (dailyPrecipSum != null && dailyPrecipSum > 0.0 &&
+                    dailyWetBulbMin != null && dailyWetBulbMin.isFinite() && dailyWetBulbMin <= 0.5) ||
+                (rawDailyWeatherCode != null && rawDailyWeatherCode in 0..99 &&
+                    WeatherCodeHelper.isSnowOrIcePrecipitation(rawDailyWeatherCode)) ||
+                (wCode in 0..99 && WeatherCodeHelper.isSnowOrIcePrecipitation(wCode))
 
-            val diurnalSwing = (adjTempMax - adjTempMin).coerceAtLeast(0.0)
-            val diurnalSwingWarning = if (diurnalSwing >= 15.0) {
+            val finalApparentMin = MountaineeringHelper.calculateApparentTemperatureOrNull(
+                temp = adjTempMin,
+                windSpeed = adjWindSpeedMax,
+                humidityPct = rawDailyHumidity
+            )
+            val finalApparentMax = MountaineeringHelper.calculateApparentTemperatureOrNull(
+                temp = adjTempMax,
+                windSpeed = adjWindSpeedMax,
+                humidityPct = rawDailyHumidity
+            )
+            val dailySummaryRisks = evaluateDailyRisks(
+                tempMaxC = adjTempMax,
+                tempMinC = adjTempMin,
+                apparentMinC = finalApparentMin,
+                apparentMaxC = finalApparentMax,
+                windSpeedMaxKmh = adjWindSpeedMax,
+                windGustMaxKmh = adjWindGustsMax,
+                altitudeM = altitude,
+                precipitationProbabilityMaxPct = dailyPrecipProbMax,
+                precipitationSumMm = dailyPrecipSum,
+                snowfallSumCm = dailySnowfallSum,
+                weatherCode = wCode,
+                uvIndex = resolvedDailyUv,
+                humidityPct = rawDailyHumidity
+            )
+            val mergedDailyRisks = hourlyWorstRisks?.let { mergeDailyRisks(it, dailySummaryRisks) } ?: dailySummaryRisks
+            // Hourly night slots report UV SAFE even without an observation.
+            // That must not turn an unknown daily UV maximum into a green
+            // daytime risk; only all-unknown `null` is neutral here.
+            val dailyRisks = if (resolvedDailyUv == null) {
+                mergedDailyRisks.copy(uv = null)
+            } else mergedDailyRisks
+
+            val analysisReport = finalDailyReport
+            val engineDailyRisk = analysisReport?.status?.let { RiskAggregation.of(it) }
+            val finalDailyRisk = RiskAggregation.worstOf(engineDailyRisk, dailyRisks.overall)
+            val centralDailyWorse = finalDailyRisk != null &&
+                (engineDailyRisk == null || finalDailyRisk.severity > engineDailyRisk.severity)
+            val centralDailyReason = if (centralDailyWorse) {
+                finalDailyRisk?.let { dailyRiskLabelsAt(dailyRisks, it) } ?: ""
+            } else ""
+            val criticalDailyObservationsComplete =
+                analysisReport != null &&
+                    !hourlyObservationsIncomplete &&
+                    rawTempMax != null && rawTempMin != null &&
+                    adjTempMax != null && adjTempMin != null &&
+                    finalApparentMin != null && finalApparentMax != null &&
+                    rawWindMax != null &&
+                    rawGustsMax != null &&
+                    adjWindGustsMax != null &&
+                    rawDailyWeatherCode != null && rawDailyWeatherCode in 0..99 &&
+                    dailyPrecipProbMax != null &&
+                    dailyPrecipSum != null &&
+                    dailySnowfallSum != null &&
+                    dailyRisks.wind != null &&
+                    dailyRisks.gust != null &&
+                    dailyRisks.temperature != null &&
+                    dailyRisks.apparent != null &&
+                    dailyRisks.precipitation != null &&
+                    dailyRisks.snowfall != null &&
+                    dailyRisks.thunder != null
+            val effectiveDailyRisk: RiskLevel? = when {
+                finalDailyRisk == null -> null
+                finalDailyRisk != RiskLevel.SAFE -> finalDailyRisk
+                criticalDailyObservationsComplete -> RiskLevel.SAFE
+                else -> null
+            }
+
+            fun formatDailyTempC(value: Double?): String {
+                if (value == null) return "نامشخص"
+                val absValue = kotlin.math.abs(value)
+                val sign = if (value < 0.0) "-" else ""
+                return "\u200E$sign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absValue))}"
+            }
+            val tMaxP = formatDailyTempC(adjTempMax)
+            val tMinP = formatDailyTempC(adjTempMin)
+
+            val diurnalSwing = if (adjTempMax != null && adjTempMin != null) {
+                (adjTempMax - adjTempMin).coerceAtLeast(0.0)
+            } else 0.0
+            val diurnalSwingWarning = if (adjTempMax != null && adjTempMin != null && diurnalSwing >= 15.0) {
                 "هشدار: نوسان شدید دمای شبانه‌روزی (${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", diurnalSwing))} درجه تفاوت بین روز و شب) - خطر هیپوترمی ناگهانی و لزوم لایه‌بندی زودهنگام لباس و تجهیزات خواب مناسب"
             } else null
 
-            val (safetyLabelVal, safetyColorVal, safetyDescVal) = when (finalDailyReport.status) {
-                com.example.ui.util.SafetyStatus.RED -> {
-                    val c = if (isDark) Color(0xFFFF5252) else Color(0xFFB91C1C)
-                    Triple("صعود پرخطر", c, "تحلیل ایمنی قله: " + finalDailyReport.description)
-                }
-                com.example.ui.util.SafetyStatus.YELLOW -> {
-                    val c = if (isDark) Color(0xFFFFA726) else Color(0xFFB45309)
-                    Triple("نیازمند احتیاط", c, "تحلیل ایمنی قله: " + finalDailyReport.description)
-                }
-                else -> {
-                    val c = if (isDark) Color(0xFF00FF87) else Color(0xFF15803D)
-                    Triple("صعود مناسب", c, "تحلیل ایمنی قله: " + finalDailyReport.description)
-                }
+            val safetyLabelVal = when (effectiveDailyRisk) {
+                RiskLevel.DANGER -> "صعود پرخطر"
+                RiskLevel.CAUTION -> "نیازمند احتیاط"
+                RiskLevel.SAFE -> "صعود مناسب"
+                null -> "داده ناقص"
             }
+            val reportDescription = analysisReport?.description
+            val centralPrefix = finalDailyRisk
+                ?.takeIf { centralDailyWorse && centralDailyReason.isNotEmpty() }
+                ?.let { level ->
+                    "تحلیل مرکزی: $centralDailyReason در سطح ${dailyRiskLabel(level)} قرار دارد."
+                }
+            val baseSafetyDescVal = when {
+                reportDescription != null && centralPrefix != null ->
+                    "تحلیل ایمنی قله: $centralPrefix\n$reportDescription"
+                reportDescription != null ->
+                    "تحلیل ایمنی قله: $reportDescription"
+                centralPrefix != null ->
+                    "تحلیل ایمنی قله: $centralPrefix"
+                else ->
+                    "تحلیل ایمنی قله: ارزیابی کامل موتور ایمنی برای این روز در دسترس نیست."
+            }
+            val safetyDescVal = if (!criticalDailyObservationsComplete) {
+                "داده‌های حیاتی دما، باد، بارش یا وضعیت هوا برای این روز کامل نیست؛ ارزیابی ایمنی قطعی ممکن نیست.\n$baseSafetyDescVal"
+            } else baseSafetyDescVal
 
             CompiledDailyItem(
                 index = i,
@@ -12343,22 +15940,34 @@ fun DailyForecastSection(
                 tempMinPersian = tMinP,
                 rawTempMax = rawTempMax,
                 rawTempMin = rawTempMin,
+                adjustedTempMaxC = adjTempMax,
+                adjustedTempMinC = adjTempMin,
+                apparentMinC = finalApparentMin,
+                apparentMaxC = finalApparentMax,
+                adjustedWindMaxKmh = adjWindSpeedMax,
+                adjustedWindGustMaxKmh = adjWindGustsMax,
+                resolvedUvMax = resolvedDailyUv,
+                precipSumMm = dailyPrecipSum,
+                snowfallSumCm = dailySnowfallSum,
                 weatherCode = wCode,
                 weatherDesc = wDesc,
                 worstHourIsDay = worstHourIsDay,
                 safetyLabel = safetyLabelVal,
-                safetyColor = safetyColorVal,
                 safetyDescription = safetyDescVal,
+                riskLevel = effectiveDailyRisk,
+                risks = dailyRisks,
                 safeHoursCount = safeHoursCount,
                 totalHoursCount = totalHoursCount,
                 diurnalSwing = diurnalSwing,
-                diurnalSwingWarning = diurnalSwingWarning
+                diurnalSwingWarning = diurnalSwingWarning,
+                precipProbMax = dailyPrecipProbMax,
+                precipIsSnow = dailyIsSnowEvent
             )
         }
     }
 
-    val filteredItems = remember(compiledItems, selectedDaysCount) {
-        compiledItems.take(selectedDaysCount)
+    val filteredItems = remember(compiledItems, effectiveDaysCount) {
+        compiledItems.take(effectiveDaysCount)
     }
 
     androidx.compose.runtime.CompositionLocalProvider(
@@ -12417,7 +16026,7 @@ fun DailyForecastSection(
                 ) {
                     listOf(3, 7, 16).forEach { days ->
                         val isLocked = !isPremium && days > 3
-                        val isSelected = selectedDaysCount == days && !isLocked
+                        val isSelected = effectiveDaysCount == days && !isLocked
                         val label = when (days) {
                             3 -> "۳ روزه"
                             7 -> if (isLocked) "۷ روزه 🔒" else "۷ روزه"
@@ -12477,6 +16086,7 @@ fun DailyForecastSection(
                 filteredItems.forEach { item ->
                     val i = item.index
                     val isExpanded = expandedIndex == i
+                    val itemTone = RiskPalette.tone(item.riskLevel, isDark)
 
                     val animatedBgColor by androidx.compose.animation.animateColorAsState(
                         targetValue = if (isExpanded) {
@@ -12525,81 +16135,153 @@ fun DailyForecastSection(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(0.75f)) {
+                            // ستون روز و تاریخ — عرض ثابت تا ستون‌های بعدی در همه ردیف‌ها هم‌تراز بمانند
+                            Column(modifier = Modifier.width(62.dp)) {
                                 Text(
                                     text = item.dayName,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp,
-                                    color = getTextColor()
+                                    color = getTextColor(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = item.shamsiDate,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.5.sp,
                                     color = getTextColor(0.5f),
-                                    fontWeight = FontWeight.Medium
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
 
-                            Spacer(modifier = Modifier.width(10.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
 
+                            // وضعیت هوا در دو خط کامل + احتمال بارش همیشه‌نمایان (حتی ۰٪)
                             Row(
-                                modifier = Modifier.weight(1.95f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Start
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(28.dp)
+                                        .size(30.dp)
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(item.safetyColor.copy(alpha = 0.12f))
-                                        .border(BorderStroke(1.2.dp, item.safetyColor.copy(alpha = 0.35f)), RoundedCornerShape(8.dp)),
+                                        .background(itemTone.container)
+                                        .border(BorderStroke(1.2.dp, itemTone.border), RoundedCornerShape(8.dp)),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = WeatherCodeHelper.getIcon(item.weatherCode, item.worstHourIsDay),
-                                        contentDescription = "Daily Weather Icon",
-                                        tint = item.safetyColor,
+                                        contentDescription = WeatherCodeHelper.getDescription(item.weatherCode, item.worstHourIsDay),
+                                        tint = itemTone.tint,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = item.weatherDesc,
-                                    fontSize = 12.sp,
-                                    color = getTextColor(0.85f),
-                                    maxLines = 1,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Spacer(modifier = Modifier.width(7.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.weatherDesc,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 15.sp,
+                                        color = getTextColor(0.9f),
+                                        minLines = 2,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    val probValue = item.precipProbMax
+                                    val probActive = (probValue ?: 0) > 0
+                                    val probColor = if (probValue != null) {
+                                        getPrecipitationAccentColor(probActive, item.precipIsSnow)
+                                    } else {
+                                        getTextColor(0.45f)
+                                    }
+                                    val probType = when {
+                                        item.precipIsSnow -> "برف"
+                                        item.weatherCode !in 0..99 -> null
+                                        else -> "باران"
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(100),
+                                        color = if (probActive) {
+                                            probColor.copy(alpha = if (isDark) 0.11f else 0.07f)
+                                        } else {
+                                            if (isDark) Color.White.copy(alpha = 0.03f) else Color.Black.copy(alpha = 0.025f)
+                                        },
+                                        border = BorderStroke(
+                                            0.8.dp,
+                                            if (probActive) probColor.copy(alpha = 0.32f) else getTextColor(0.08f)
+                                        )
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (item.weatherCode in 0..99) {
+                                                    WeatherCodeHelper.getPrecipitationTypeIcon(
+                                                        weatherCode = item.weatherCode,
+                                                        temperatureC = null,
+                                                        snowOverride = item.precipIsSnow
+                                                    )
+                                                } else {
+                                                    WeatherMetricIcons.Cloud
+                                                },
+                                                contentDescription = when {
+                                                    item.weatherCode !in 0..99 -> "وضعیت بارش نامشخص"
+                                                    item.precipIsSnow -> "احتمال بارش برف"
+                                                    else -> "احتمال بارش باران"
+                                                },
+                                                tint = probColor,
+                                                modifier = Modifier.size(9.dp)
+                                            )
+                                            Text(
+                                                text = when {
+                                                    probValue != null && probType != null ->
+                                                        "احتمال بارش $probType ٪${PersianDateHelper.formatToPersianDigits(probValue)}"
+                                                    probValue != null ->
+                                                        "احتمال بارش ٪${PersianDateHelper.formatToPersianDigits(probValue)}"
+                                                    probType != null ->
+                                                        "احتمال بارش $probType نامشخص"
+                                                    else -> "احتمال بارش نامشخص"
+                                                },
+                                                fontSize = 8.sp,
+                                                fontWeight = if (probValue != null) FontWeight.Black else FontWeight.Medium,
+                                                color = if (probValue != null) probColor else getTextColor(0.55f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
                             }
 
-                            Row(
-                                modifier = Modifier.weight(1.3f),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
+                            Spacer(modifier = Modifier.width(6.dp))
+
+                            // کمینه/بیشینه به‌صورت عمودی؛ فضای آزادشده به توضیح کامل وضعیت هوا می‌رسد
+                            Column(
+                                modifier = Modifier.width(46.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    text = "${item.tempMaxPersian}°",
-                                    fontWeight = FontWeight.Bold,
+                                    text = item.adjustedTempMaxC?.let { "${item.tempMaxPersian}°" } ?: "—",
+                                    fontWeight = FontWeight.Black,
                                     fontSize = 12.5.sp,
-                                    color = if (isDark) Color(0xFFFF8A65) else Color(0xFFD84315)
+                                    color = if (isDark) Color(0xFFFF8A65) else Color(0xFFD84315),
+                                    maxLines = 1
                                 )
                                 Text(
-                                    text = " / ",
-                                    color = getTextColor(0.35f),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "${item.tempMinPersian}°",
+                                    text = item.adjustedTempMinC?.let { "${item.tempMinPersian}°" } ?: "—",
                                     fontSize = 11.sp,
                                     color = if (isDark) Color(0xFF90CAF9) else Color(0xFF1565C0),
-                                    fontWeight = FontWeight.Medium
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.height(2.dp))
                                 Icon(
                                     imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                                     contentDescription = "Expand Status",
@@ -12621,7 +16303,7 @@ fun DailyForecastSection(
                         }
                     }
 
-                    if (i < filteredItems.size - 1) {
+                    if (item.index != filteredItems.lastOrNull()?.index) {
                         HorizontalDivider(
                             color = getTextColor(0.06f),
                             thickness = 1.dp,
@@ -12636,31 +16318,61 @@ fun DailyForecastSection(
 }
 
 data class DailyDetailStats(
-    val windSpeedMax: Double,
-    val windGustsMax: Double,
+    val windSpeedMax: Double?,
+    val windGustsMax: Double?,
     val windDirStr: String,
-    val precipProbMax: Int,
-    val uvMax: Double,
-    val appMin: Double,
-    val appMax: Double,
-    val precipSum: Double,
-    val snowfallSum: Double,
+    val precipProbMax: Int?,
+    val uvMax: Double?,
+    val appMin: Double?,
+    val appMax: Double?,
+    val precipSum: Double?,
+    val snowfallSum: Double?,
     val sunriseTime: String,
     val sunsetTime: String,
     val moonName: String,
     val moonEmoji: String,
     val moonIllum: Double,
+    val moonAvailable: Boolean = false,
     val moonriseTime: String,
     val moonsetTime: String,
     val alpineStart: String,
     val descentDeadline: String,
     val safetyStatus: String,
-    val safetyBadgeColor: Color,
     val safetyDescription: String,
     val climbMoonAltitude: Double,
     val climbEffectiveIllum: Double,
-    val weatherCode: Int = 0
+    val weatherCode: Int = 0,
+    val isSnowEvent: Boolean = false,
+    val daylightDuration: String = "—",
+    val alpineStartTime: String = "—",
+    val alpineStartEndTime: String = "—",
+    val alpineDeadlineTime: String = "—",
+    val alpineConservative: Boolean = false,
+    val descentUrgent: Boolean = false,
+    val alpineRiskLevel: RiskLevel? = null,
+    val descentRiskLevel: RiskLevel? = null
 )
+
+private fun averageHourlyHumidityForDate(
+    hourly: com.example.data.remote.HourlyData?,
+    dateStr: String
+): Double? {
+    if (hourly == null || dateStr.isEmpty()) return null
+    val start = hourly.time.indexOfFirst { it.startsWith(dateStr) }
+    if (start == -1) return null
+    val humidityList = hourly.relativeHumidity2m ?: return null
+    var sum = 0.0
+    var count = 0
+    val end = minOf(start + 24, hourly.time.size, humidityList.size)
+    for (idx in start until end) {
+        val rh = MountaineeringHelper.sanitizeHumidityOrNull(humidityList.getOrNull(idx))
+        if (rh != null) {
+            sum += rh
+            count++
+        }
+    }
+    return if (count > 0) sum / count else null
+}
 
 @Composable
 fun DailyDetailExpandablePanel(
@@ -12671,104 +16383,75 @@ fun DailyDetailExpandablePanel(
     apiUtcOffsetSeconds: Int? = null,
     item: CompiledDailyItem
 ) {
-    val stats = remember(daily, index, altitude, mountain, item) {
-        val rawWindMax = daily.windSpeed10mMax?.getOrNull(index) ?: 0.0
-        val windDirDegVal = daily.windDirection10mDominant?.getOrNull(index) ?: 0.0
-        val windDirStrVal = MountaineeringHelper.getWindDirectionPersian(windDirDegVal)
-        
-        val diff = mountain.altitude - altitude
-        
-        val adjWindSpeedMax = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = rawWindMax,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = altitude.toDouble(),
-            alpha = null
-        )
-        val rawGustsMax = daily.windGusts10mMax?.getOrNull(index) ?: (rawWindMax * MountaineeringHelper.calculateDynamicGustFactor(null))
-        val adjWindGustsMax = MountaineeringHelper.adjustWindWithAltitude(
-            referenceWind = rawGustsMax,
-            referenceElevation = mountain.altitude.toDouble(),
-            targetAltitude = altitude.toDouble(),
-            alpha = null
-        )
+    val stats = remember(daily, index, altitude, mountain, item, apiUtcOffsetSeconds) {
+        val windDirDegVal = daily.windDirection10mDominant?.getOrNull(index)
+            ?.takeIf { it.isFinite() }
+        val windDirStrVal = windDirDegVal?.let {
+            MountaineeringHelper.getWindDirectionPersian(it)
+        } ?: "نامشخص"
 
-        val rawTempMax = daily.temperature2mMax.getOrNull(index) ?: 0.0
-        val rawTempMin = daily.temperature2mMin.getOrNull(index) ?: 0.0
-        val adjTempMax = rawTempMax + (diff * 0.0065)
-        val adjTempMin = rawTempMin + (diff * 0.0065)
-
-        val appMinVal = MountaineeringHelper.calculateWindChill(adjTempMin, adjWindSpeedMax)
-        val appMaxVal = MountaineeringHelper.calculateWindChill(adjTempMax, adjWindSpeedMax)
-
-        val precipProbMaxVal = daily.precipitationProbabilityMax?.getOrNull(index) ?: 0
-        val rawUv = daily.uvIndexMax?.getOrNull(index) ?: 0.0
-        val precipSumVal = daily.precipitationSum?.getOrNull(index) ?: 0.0
-        val snowfallSumVal = daily.snowfallSum?.getOrNull(index) ?: 0.0
-        val hasDaySnow = snowfallSumVal > 0.0 || (precipSumVal > 0.0 && adjTempMin <= 0.0)
         val dateStr = daily.time.getOrNull(index) ?: ""
-
         // همراستا با کارت دیسپچ نجومی: اولویت با متادیتای DST-aware پاسخ Open-Meteo
-        // (resolvePeakOffset)؛ جدول اسم/مختصات فقط fallback است. بدون این، در روزهای
-        // DST اختلاف ۱ ساعته در طلوع/غروب ماه و پنجره آلپاین این پنل با بقیه اپ میافتاد.
+        // (resolvePeakOffset)؛ جدول اسم/مختصات فقط fallback است.
         val peakOffsetHours = com.example.ui.util.AstronomicalCalculator.resolvePeakOffset(
             apiUtcOffsetSeconds = apiUtcOffsetSeconds,
             name = mountain.name,
             latitude = mountain.latitude,
             longitude = mountain.longitude
         )
-        val adjUvVal = MountaineeringHelper.calculateResolvedUvIndex(
-            current = com.example.data.remote.CurrentWeather(
-                time = "${dateStr}T12:00",
-                isDay = 1
-            ),
-            hourly = null,
-            altitude = altitude,
-            mountainAltitude = mountain.altitude,
-            snowCover = hasDaySnow,
-            snowfallRate = snowfallSumVal,
-            daily = daily,
-            hourlyIndex = index * 24 + 12,
-            offsetHours = peakOffsetHours
-        )
-
-        val wCode = daily.weatherCode.getOrNull(index) ?: 0
-        val parsedDate = try {
-            val parts = dateStr.split("-")
-            val yr = parts.getOrNull(0)?.toIntOrNull() ?: 2026
-            val mn = parts.getOrNull(1)?.toIntOrNull() ?: 6
-            val dy = parts.getOrNull(2)?.toIntOrNull() ?: 14
-            val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
-            cal.set(yr, mn - 1, dy, 12, 0, 0)
-            cal.time
-        } catch (e: Exception) {
-            java.util.Date()
-        }
-
-        val sunTimesUTC = try {
-            com.example.ui.util.AstronomicalCalculator.calculateSunriseSunsetUTC(
-                latitude = mountain.latitude,
-                longitude = mountain.longitude,
-                elevation = altitude.toDouble(),
-                date = parsedDate
-            )
-        } catch (e: Exception) {
-            null
+        val parsedDate = parseIsoDateUtc(dateStr, 12, 0, 0)
+        val sunTimesUTC = parsedDate?.let { date ->
+            try {
+                com.example.ui.util.AstronomicalCalculator.calculateSunriseSunsetUTC(
+                    latitude = mountain.latitude,
+                    longitude = mountain.longitude,
+                    elevation = altitude.toDouble(),
+                    date = date
+                )
+            } catch (e: Exception) {
+                null
+            }
         }
 
         val sunriseTimeVal: String
         val sunsetTimeVal: String
         val alpineStartVal: String
         val descentDeadlineVal: String
+        val daylightDurationVal: String
+        val alpineStartTimeVal: String
+        val alpineStartEndTimeVal: String
+        val alpineDeadlineTimeVal: String
+        val alpineConservativeVal: Boolean
+        val descentUrgentVal: Boolean
+        val alpineRiskLevelVal: RiskLevel?
+        val descentRiskLevelVal: RiskLevel?
 
-        if (sunTimesUTC != null && !sunTimesUTC.isAlwaysBelow && !sunTimesUTC.isAlwaysAbove) {
-            val riseUTC = sunTimesUTC.sunriseUTC ?: 6.0
-            val setUTC = sunTimesUTC.sunsetUTC ?: 18.0
+        val riseUTC = sunTimesUTC?.sunriseUTC?.takeIf { it.isFinite() }
+        val setUTC = sunTimesUTC?.sunsetUTC?.takeIf { it.isFinite() }
+        if (
+            sunTimesUTC != null &&
+            !sunTimesUTC.isAlwaysBelow &&
+            !sunTimesUTC.isAlwaysAbove &&
+            riseUTC != null &&
+            setUTC != null
+        ) {
             val peakSunriseHour = ((riseUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
             val peakSunsetHour = ((setUTC + peakOffsetHours) % 24.0 + 24.0) % 24.0
             val formattedSunrise = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(peakSunriseHour)
             val formattedSunset = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(peakSunsetHour)
             sunriseTimeVal = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedSunrise)
             sunsetTimeVal = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedSunset)
+
+            // مدت روشنایی روز برای نمایش ساختاریافته در کارت نور روز
+            val daylightHours = ((setUTC - riseUTC) % 24.0 + 24.0) % 24.0
+            val daylightTotalMinutes = kotlin.math.round(daylightHours * 60.0).toInt()
+            daylightDurationVal = if (daylightTotalMinutes <= 0) {
+                "—"
+            } else {
+                val dh = daylightTotalMinutes / 60
+                val dm = daylightTotalMinutes % 60
+                "${com.example.ui.util.PersianDateHelper.formatToPersianDigits(dh)} ساعت و ${com.example.ui.util.PersianDateHelper.formatToPersianDigits(dm)} دقیقه"
+            }
 
             // هم‌راستا با alpineReport و کارت آماری: تعریف استاندارد پنجره آلپاین
             // = طلوع −۲ / غروب −۴. (پیش‌تر −۳/−۶ بود و ساعت شروع/پایان را ۱ ساعت
@@ -12779,162 +16462,257 @@ fun DailyDetailExpandablePanel(
             val formattedAlpineEnd = com.example.ui.util.AstronomicalCalculator.formatFractionalHour(alpineEndHour)
             val alpineStartP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineStart)
             val alpineEndP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(formattedAlpineEnd)
+            val alpineMoveEndP = "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(
+                com.example.ui.util.AstronomicalCalculator.formatFractionalHour((alpineStartHour + 1.5) % 24.0)
+            )
 
-            if (adjWindSpeedMax > 24.0 || precipProbMaxVal > 35 || adjTempMin < -10.0) {
-                alpineStartVal = "شروع محافظه‌کارانه: $alpineStartP الی \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(com.example.ui.util.AstronomicalCalculator.formatFractionalHour((alpineStartHour + 1.5) % 24.0))} (تأخیر به دلیل ناپایداری‌های جوی تراز صعود)"
+            alpineStartTimeVal = alpineStartP
+            alpineStartEndTimeVal = alpineMoveEndP
+            alpineDeadlineTimeVal = alpineEndP
+            val alpineHazards = listOfNotNull(
+                item.risks.wind,
+                item.risks.gust,
+                item.risks.temperature,
+                item.risks.apparent,
+                item.risks.precipitation,
+                item.risks.snowfall,
+                item.risks.thunder,
+                item.risks.freezing
+            )
+            val alpineUrgentHazards = listOfNotNull(
+                item.risks.wind,
+                item.risks.gust,
+                item.risks.precipitation,
+                item.risks.snowfall,
+                item.risks.thunder,
+                item.risks.freezing
+            )
+            alpineRiskLevelVal = if (item.riskLevel == null) {
+                null
             } else {
-                alpineStartVal = "زمان طلایی حرکت آلپاین: $alpineStartP الی \u200E${com.example.ui.util.PersianDateHelper.formatToPersianDigits(com.example.ui.util.AstronomicalCalculator.formatFractionalHour((alpineStartHour + 1.5) % 24.0))} بامداد (حرکت زودهنگام استاندارد)"
+                RiskAggregation.worstOf(alpineHazards)
+            }
+            descentRiskLevelVal = if (item.riskLevel == null) {
+                null
+            } else {
+                RiskAggregation.worstOf(alpineUrgentHazards)
+            }
+            alpineConservativeVal = alpineRiskLevelVal?.isAtLeast(RiskLevel.CAUTION) == true
+            descentUrgentVal = descentRiskLevelVal?.isAtLeast(RiskLevel.CAUTION) == true
+
+            if (alpineRiskLevelVal == null) {
+                alpineStartVal = "ریسک ناپایداری نامشخص: بازه $alpineStartP الی $alpineMoveEndP؛ ارزیابی ریسک کامل نیست"
+            } else if (alpineConservativeVal) {
+                alpineStartVal = "شروع محافظه‌کارانه: $alpineStartP الی $alpineMoveEndP (تأخیر به دلیل ناپایداری‌های جوی تراز صعود)"
+            } else {
+                alpineStartVal = "زمان طلایی حرکت آلپاین: $alpineStartP الی $alpineMoveEndP بامداد (حرکت زودهنگام استاندارد)"
             }
 
-            if (adjWindSpeedMax > 21.0 || precipProbMaxVal > 30 || wCode in listOf(51, 61, 71, 80)) {
+            if (descentRiskLevelVal == null) {
+                descentDeadlineVal = "ریسک ناپایداری نامشخص: بازه فرود تا $alpineEndP؛ ارزیابی ریسک کامل نیست"
+            } else if (descentUrgentVal) {
                 descentDeadlineVal = "ضرب‌الاجل بازگشت: ساعت $alpineEndP صبح (تضمین فرود قبل از ناپایداری‌های ظهرگاهی)"
             } else {
                 descentDeadlineVal = "بازه فرود ایمن نهایی: قبل از ساعت $alpineEndP ظهر (ضرب‌الاجل جبهه هوا و طوفان حرارتی)"
             }
         } else {
-            val errMsg = if (sunTimesUTC == null) "محاسبه زمان‌ها با مشکل مواجه شد. لطفاً دوباره تلاش کنید." else "اطلاعات نجومی در دسترس نیست"
-            sunriseTimeVal = com.example.ui.util.PersianDateHelper.formatToPersianDigits(if (sunTimesUTC?.isAlwaysAbove == true) "دائم" else errMsg)
-            sunsetTimeVal = com.example.ui.util.PersianDateHelper.formatToPersianDigits(if (sunTimesUTC?.isAlwaysAbove == true) "دائم" else errMsg)
-            alpineStartVal = if (sunTimesUTC?.isAlwaysAbove == true) "شروع حرکت بر اساس شرایط صخره‌ای" else errMsg
-            descentDeadlineVal = if (sunTimesUTC?.isAlwaysAbove == true) "بازه فرود آزاد" else errMsg
+            val polarDay = sunTimesUTC?.isAlwaysAbove == true
+            val sunUnavailableMsg = "اطلاعات نجومی در دسترس نیست"
+            sunriseTimeVal = if (polarDay) "دائم" else sunUnavailableMsg
+            sunsetTimeVal = if (polarDay) "دائم" else sunUnavailableMsg
+            alpineStartVal = if (polarDay) "شروع حرکت بر اساس شرایط صخره‌ای" else sunUnavailableMsg
+            descentDeadlineVal = if (polarDay) "بازه فرود آزاد" else sunUnavailableMsg
+            daylightDurationVal = "—"
+            alpineStartTimeVal = "—"
+            alpineStartEndTimeVal = "—"
+            alpineDeadlineTimeVal = "—"
+            alpineConservativeVal = false
+            descentUrgentVal = false
+            alpineRiskLevelVal = null
+            descentRiskLevelVal = null
         }
 
-        var moonNameVal = ""
-        var moonEmojiVal = ""
-        var moonIllumVal = 0.0
-        var moonriseVal = ""
-        var moonsetVal = ""
-        var climbMoonAltitudeVal = -90.0
-        var climbEffectiveIllumVal = 0.0
-        try {
-            val parsedDateEndOfDay = try {
-                val parts = dateStr.split("-")
-                val yr = parts.getOrNull(0)?.toIntOrNull() ?: 2026
-                val mn = parts.getOrNull(1)?.toIntOrNull() ?: 6
-                val dy = parts.getOrNull(2)?.toIntOrNull() ?: 14
-                val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
-                cal.set(yr, mn - 1, dy, 23, 59, 59)
-                val offsetMinutes = (peakOffsetHours * 60).toInt()
-                cal.add(java.util.Calendar.MINUTE, -offsetMinutes)
-                cal.time
-            } catch (e: Exception) {
-                parsedDate
-            }
+        var moonNameVal = "فاز ماه نامشخص"
+        var moonEmojiVal = "—"
+        var moonIllumVal = Double.NaN
+        var moonriseVal = "نامشخص"
+        var moonsetVal = "نامشخص"
+        var climbMoonAltitudeVal = Double.NaN
+        var climbEffectiveIllumVal = Double.NaN
+        var moonAvailableVal = false
+        val offsetMinutes = kotlin.math.round(peakOffsetHours * 60.0).toInt()
+        fun shiftUtcDate(dateStr: String, hour: Int, minute: Int, second: Int): java.util.Date? {
+            val base = parseIsoDateUtc(dateStr, hour, minute, second) ?: return null
+            return java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+                time = base
+                add(java.util.Calendar.MINUTE, -offsetMinutes)
+            }.time
+        }
+        fun markLunarUnavailable() {
+            moonAvailableVal = false
+            moonNameVal = "فاز ماه نامشخص"
+            moonEmojiVal = "—"
+            moonIllumVal = Double.NaN
+            moonriseVal = "نامشخص"
+            moonsetVal = "نامشخص"
+            climbMoonAltitudeVal = Double.NaN
+            climbEffectiveIllumVal = Double.NaN
+        }
+        val parsedDateEndOfDay = shiftUtcDate(dateStr, 23, 59, 59)
+        val localClimbingDate = shiftUtcDate(dateStr, 2, 0, 0)
+        if (parsedDateEndOfDay != null && localClimbingDate != null) {
+            try {
+                val details = com.example.ui.util.AstronomicalCalculator.getLunarDetails(
+                    latitude = mountain.latitude,
+                    longitude = mountain.longitude,
+                    elevation = altitude.toDouble(),
+                    date = parsedDateEndOfDay,
+                    tzOffset = peakOffsetHours
+                )
+                val moonriseUTC = details.moonTimes.moonriseUTC
+                val moonsetUTC = details.moonTimes.moonsetUTC
+                val localRise = moonriseUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+                val localSet = moonsetUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
+                val hasValidMoonTimes = when {
+                    details.moonTimes.isAlwaysAbove && details.moonTimes.isAlwaysBelow -> false
+                    details.moonTimes.isAlwaysAbove || details.moonTimes.isAlwaysBelow -> true
+                    else -> {
+                        val r = moonriseUTC
+                        val s = moonsetUTC
+                        r != null && s != null && r.isFinite() && s.isFinite() &&
+                            r in 0.0..24.0 && s in 0.0..24.0 &&
+                            localRise?.isFinite() == true && localSet?.isFinite() == true
+                    }
+                }
+                val riseStr = if (details.moonTimes.isAlwaysAbove) {
+                    "دائم"
+                } else if (details.moonTimes.isAlwaysBelow) {
+                    "--:--"
+                } else {
+                    com.example.ui.util.AstronomicalCalculator.formatFractionalHour(localRise)
+                }
+                val setStr = if (details.moonTimes.isAlwaysAbove) {
+                    "دائم"
+                } else if (details.moonTimes.isAlwaysBelow) {
+                    "--:--"
+                } else {
+                    com.example.ui.util.AstronomicalCalculator.formatFractionalHour(localSet)
+                }
 
-            val details = com.example.ui.util.AstronomicalCalculator.getLunarDetails(
-                latitude = mountain.latitude,
-                longitude = mountain.longitude,
-                elevation = altitude.toDouble(),
-                date = parsedDateEndOfDay,
-                tzOffset = peakOffsetHours
-            )
-            val riseUTC = details.moonTimes.moonriseUTC
-            val setUTC = details.moonTimes.moonsetUTC
-            val localRise = riseUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
-            val localSet = setUTC?.let { ((it + peakOffsetHours) % 24.0 + 24.0) % 24.0 }
-            val riseStr = if (details.moonTimes.isAlwaysAbove) {
-                "دائم"
-            } else if (details.moonTimes.isAlwaysBelow) {
-                "--:--"
-            } else {
-                com.example.ui.util.AstronomicalCalculator.formatFractionalHour(localRise)
-            }
-            val setStr = if (details.moonTimes.isAlwaysAbove) {
-                "دائم"
-            } else if (details.moonTimes.isAlwaysBelow) {
-                "--:--"
-            } else {
-                com.example.ui.util.AstronomicalCalculator.formatFractionalHour(localSet)
-            }
-            moonNameVal = details.phaseName
-            moonEmojiVal = details.phaseSymbol
-            moonIllumVal = details.illuminationPercent
-            moonriseVal = if (riseStr == "دائم" || riseStr.contains("-")) riseStr else "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(riseStr)
-            moonsetVal = if (setStr == "دائم" || setStr.contains("-")) setStr else "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(setStr)
-
-            // Calculate moon state at 2:00 AM local time of this day (peak night climbing hour)
-            val localClimbingDate = try {
-                val parts = dateStr.split("-")
-                val yr = parts.getOrNull(0)?.toIntOrNull() ?: 2026
-                val mn = parts.getOrNull(1)?.toIntOrNull() ?: 6
-                val dy = parts.getOrNull(2)?.toIntOrNull() ?: 14
-                val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
-                cal.set(yr, mn - 1, dy, 2, 0, 0)
-                val offsetMinutes = (peakOffsetHours * 60).toInt()
-                cal.add(java.util.Calendar.MINUTE, -offsetMinutes)
-                cal.time
-            } catch (e: Exception) {
-                parsedDate
-            }
-
-            climbMoonAltitudeVal = com.example.ui.util.AstronomicalCalculator.getMoonAltitude(
-                latitude = mountain.latitude,
-                longitude = mountain.longitude,
-                elevation = altitude.toDouble(),
-                date = localClimbingDate
-            )
-            
-            val climbDetails = com.example.ui.util.AstronomicalCalculator.getLunarDetails(
-                latitude = mountain.latitude,
-                longitude = mountain.longitude,
-                elevation = altitude.toDouble(),
-                date = localClimbingDate,
-                tzOffset = peakOffsetHours
-            )
-            
-            climbEffectiveIllumVal = if (
-                com.example.ui.util.AstronomicalCalculator.isMoonAboveHorizon(
+                // Calculate moon state at 2:00 AM local time of this day (peak night climbing hour)
+                val climbMoonAltitude = com.example.ui.util.AstronomicalCalculator.getMoonAltitude(
                     latitude = mountain.latitude,
                     longitude = mountain.longitude,
                     elevation = altitude.toDouble(),
                     date = localClimbingDate
                 )
-            ) {
-                val altRad = Math.toRadians(climbMoonAltitudeVal)
-                val factor = Math.sin(altRad).coerceIn(0.0, 1.0)
-                climbDetails.illuminationPercent * factor
-            } else {
-                0.0
+
+                val climbDetails = com.example.ui.util.AstronomicalCalculator.getLunarDetails(
+                    latitude = mountain.latitude,
+                    longitude = mountain.longitude,
+                    elevation = altitude.toDouble(),
+                    date = localClimbingDate,
+                    tzOffset = peakOffsetHours
+                )
+
+                val climbIsAbove = com.example.ui.util.AstronomicalCalculator.isMoonAboveHorizon(
+                    latitude = mountain.latitude,
+                    longitude = mountain.longitude,
+                    elevation = altitude.toDouble(),
+                    date = localClimbingDate
+                )
+                val climbEffectiveIllum = if (climbIsAbove && climbMoonAltitude.isFinite()) {
+                    val altRad = Math.toRadians(climbMoonAltitude)
+                    val factor = Math.sin(altRad).coerceIn(0.0, 1.0)
+                    if (climbDetails.illuminationPercent.isFinite()) {
+                        climbDetails.illuminationPercent * factor
+                    } else {
+                        Double.NaN
+                    }
+                } else {
+                    0.0
+                }
+                val lunarValid = details.phaseName.isNotBlank() &&
+                    details.phaseSymbol.isNotBlank() &&
+                    details.illuminationPercent.isFinite() && details.illuminationPercent in 0.0..100.0 &&
+                    details.ageDays.isFinite() && details.ageDays in 0.0..31.0 &&
+                    climbDetails.phaseName.isNotBlank() &&
+                    climbDetails.phaseSymbol.isNotBlank() &&
+                    climbDetails.illuminationPercent.isFinite() && climbDetails.illuminationPercent in 0.0..100.0 &&
+                    climbDetails.ageDays.isFinite() && climbDetails.ageDays in 0.0..31.0 &&
+                    climbMoonAltitude.isFinite() && climbMoonAltitude in -90.0..90.0 &&
+                    climbEffectiveIllum.isFinite() && climbEffectiveIllum in 0.0..100.0 &&
+                    hasValidMoonTimes
+                if (lunarValid) {
+                    moonAvailableVal = true
+                    moonNameVal = details.phaseName
+                    moonEmojiVal = details.phaseSymbol
+                    moonIllumVal = details.illuminationPercent
+                    moonriseVal = if (riseStr == "دائم" || riseStr.contains("-")) riseStr else "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(riseStr)
+                    moonsetVal = if (setStr == "دائم" || setStr.contains("-")) setStr else "\u200E" + com.example.ui.util.PersianDateHelper.formatToPersianDigits(setStr)
+                    climbMoonAltitudeVal = climbMoonAltitude
+                    climbEffectiveIllumVal = climbEffectiveIllum
+                } else {
+                    markLunarUnavailable()
+                }
+            } catch (e: Exception) {
+                markLunarUnavailable()
             }
-        } catch (e: Exception) {
-            moonNameVal = "اطلاعات نجومی در دسترس نیست"
-            moonEmojiVal = "⚠️"
-            moonIllumVal = 0.0
-            moonriseVal = "اطلاعات نجومی در دسترس نیست"
-            moonsetVal = "اطلاعات نجومی در دسترس نیست"
-            climbMoonAltitudeVal = -90.0
-            climbEffectiveIllumVal = 0.0
+        } else {
+            markLunarUnavailable()
         }
 
         DailyDetailStats(
-            windSpeedMax = adjWindSpeedMax,
-            windGustsMax = adjWindGustsMax,
+            windSpeedMax = item.adjustedWindMaxKmh,
+            windGustsMax = item.adjustedWindGustMaxKmh,
             windDirStr = windDirStrVal,
-            precipProbMax = precipProbMaxVal,
-            uvMax = adjUvVal,
-            appMin = appMinVal,
-            appMax = appMaxVal,
-            precipSum = precipSumVal,
-            snowfallSum = snowfallSumVal,
+            precipProbMax = item.precipProbMax,
+            uvMax = item.resolvedUvMax,
+            appMin = item.apparentMinC,
+            appMax = item.apparentMaxC,
+            precipSum = item.precipSumMm,
+            snowfallSum = item.snowfallSumCm,
             sunriseTime = sunriseTimeVal,
             sunsetTime = sunsetTimeVal,
             moonName = moonNameVal,
             moonEmoji = moonEmojiVal,
             moonIllum = moonIllumVal,
+            moonAvailable = moonAvailableVal,
             moonriseTime = moonriseVal,
             moonsetTime = moonsetVal,
             alpineStart = alpineStartVal,
             descentDeadline = descentDeadlineVal,
             safetyStatus = item.safetyLabel,
-            safetyBadgeColor = item.safetyColor,
             safetyDescription = item.safetyDescription,
             climbMoonAltitude = climbMoonAltitudeVal,
             climbEffectiveIllum = climbEffectiveIllumVal,
-            weatherCode = wCode
+            weatherCode = item.weatherCode,
+            isSnowEvent = item.precipIsSnow,
+            daylightDuration = daylightDurationVal,
+            alpineStartTime = alpineStartTimeVal,
+            alpineStartEndTime = alpineStartEndTimeVal,
+            alpineDeadlineTime = alpineDeadlineTimeVal,
+            alpineConservative = alpineConservativeVal,
+            descentUrgent = descentUrgentVal,
+            alpineRiskLevel = alpineRiskLevelVal,
+            descentRiskLevel = descentRiskLevelVal
         )
     }
 
     val isDark = MaterialTheme.colorScheme.background.isDark
+    val safetyTone = RiskPalette.tone(item.riskLevel, isDark)
+
+    fun metricStatusForValue(hasValue: Boolean, risk: RiskLevel?): MetricStatus {
+        // Unknown daily aggregate values must not show a green SAFE badge just
+        // because a partial hour contributed a SAFE risk. Real warnings from
+        // available hours are still surfaced.
+        val displayRisk = when {
+            hasValue -> risk
+            risk == RiskLevel.CAUTION || risk == RiskLevel.DANGER -> risk
+            else -> null
+        }
+        return getMetricStatus(displayRisk, isDark)
+    }
 
     Column(
         modifier = Modifier
@@ -12944,8 +16722,8 @@ fun DailyDetailExpandablePanel(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(stats.safetyBadgeColor.copy(alpha = 0.06f), RoundedCornerShape(12.dp))
-                .border(1.dp, stats.safetyBadgeColor.copy(alpha = 0.22f), RoundedCornerShape(12.dp))
+                .background(safetyTone.container, RoundedCornerShape(12.dp))
+                .border(1.dp, safetyTone.border, RoundedCornerShape(12.dp))
                 .padding(12.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -12953,14 +16731,14 @@ fun DailyDetailExpandablePanel(
                     modifier = Modifier
                         .size(6.dp)
                         .clip(RoundedCornerShape(100))
-                        .background(stats.safetyBadgeColor)
+                        .background(safetyTone.tint)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = stats.safetyStatus,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Black,
-                    color = stats.safetyBadgeColor
+                    color = safetyTone.tint
                 )
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -12975,105 +16753,226 @@ fun DailyDetailExpandablePanel(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Grid of 6 metrics (2 columns, 3 rows)
-        Row(
+        // Grid of 6 metrics (2 columns, 3 rows) — هر جفت کارت هم‌ارتفاع و با ساختار یکسان
+        val validWindSpeedMax = stats.windSpeedMax?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+        val validWindGustsMax = stats.windGustsMax?.takeIf { it.isFinite() && it >= 0.0 && it <= 350.0 }
+        val validPrecipProbMax = stats.precipProbMax?.takeIf { it in 0..100 }
+        val validPrecipSum = stats.precipSum?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+        val validSnowfallSum = stats.snowfallSum?.takeIf { it.isFinite() && it >= 0.0 && it <= 500.0 }
+        val validUvMax = stats.uvMax?.takeIf { it.isFinite() && it >= 0.0 && it <= 25.0 }
+        val validAppMin = stats.appMin?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+        val validAppMax = stats.appMax?.takeIf { it.isFinite() && it >= -90.0 && it <= 60.0 }
+
+        val windStatus = metricStatusForValue(validWindSpeedMax != null, item.risks.wind)
+
+        val isFreezingRain = stats.weatherCode in listOf(56, 57, 66, 67) || item.risks.isFreezingRain
+        val precipTypeLabel = when {
+            stats.isSnowEvent -> "برف"
+            stats.weatherCode in 0..99 -> "باران"
+            else -> null
+        }
+        val precipTypeSuffix = precipTypeLabel?.let { " $it" } ?: ""
+        val precipLevel: RiskLevel? = if (isFreezingRain) {
+            RiskLevel.DANGER
+        } else {
+            RiskPolicy.precipitationOrNull(
+                probabilityPct = stats.precipProbMax,
+                amountMm = stats.precipSum,
+                isFreezingRain = false,
+                period = RiskPolicy.Period.DAILY
+            )
+        }
+        val precipStatus = metricStatusForValue(
+            validPrecipProbMax != null && validPrecipSum != null,
+            precipLevel
+        )
+        val precipChanceSubtitle = when {
+            isFreezingRain -> "هشدار بحرانی: باران یخ‌زده"
+            precipLevel == RiskLevel.DANGER ->
+                if ((validPrecipProbMax ?: -1) >= 80) "احتمال بسیار بالای بارش$precipTypeSuffix"
+                else "حجم بالای بارش$precipTypeSuffix"
+            precipLevel == RiskLevel.CAUTION ->
+                if ((validPrecipProbMax ?: -1) >= 40) "احتمال متوسط بارش$precipTypeSuffix"
+                else "حجم قابل توجه بارش$precipTypeSuffix"
+            stats.precipProbMax == null || validPrecipProbMax == null -> "داده احتمال بارش نامشخص است"
+            validPrecipSum == null -> "داده حجم بارش نامشخص است؛ ارزیابی کامل ممکن نیست"
+            validPrecipProbMax > 0 -> "احتمال کم بارش$precipTypeSuffix"
+            else -> "بارش$precipTypeSuffix پیش‌بینی نشده"
+        }
+
+        val rainLevel: RiskLevel? = if (isFreezingRain) {
+            RiskLevel.DANGER
+        } else {
+            RiskPolicy.precipitationOrNull(
+                probabilityPct = stats.precipProbMax,
+                amountMm = stats.precipSum,
+                isFreezingRain = false,
+                period = RiskPolicy.Period.DAILY
+            )
+        }
+        val rainStatus = metricStatusForValue(
+            validPrecipProbMax != null && validPrecipSum != null,
+            rainLevel
+        )
+        val precipValue = validPrecipSum?.let {
+            "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))} میلی‌متر"
+        } ?: "نامشخص"
+
+        val appStatus = metricStatusForValue(
+            validAppMin != null && validAppMax != null,
+            item.risks.apparent
+        )
+        fun formatSignedApparent(value: Double?): String? {
+            if (value == null || !value.isFinite() || value < -90.0 || value > 60.0) return null
+            val absValue = kotlin.math.abs(value)
+            val sign = if (value < 0.0) "-" else if (value > 0.0) "+" else ""
+            return "\u200E$sign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absValue))}"
+        }
+        val appMinP = formatSignedApparent(validAppMin)
+        val appMaxP = formatSignedApparent(validAppMax)
+        val appValue = if (appMinP != null && appMaxP != null) "$appMinP° الی $appMaxP°" else "نامشخص"
+        val appSubtitle = if (appMinP == null || appMaxP == null) {
+            "داده کافی برای محاسبه سرمای حسی نیست"
+        } else {
+            "سرمای موثر ناشی از سرعت باد"
+        }
+
+        val uvStatus = metricStatusForValue(validUvMax != null, item.risks.uv)
+        val uvValue = validUvMax?.let {
+            "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))} UVI"
+        } ?: "نامشخص"
+        val uvSubtitle = validUvMax?.let { uv ->
+            when {
+                uv <= 0.0 -> "بدون تابش خورشیدی (شب)"
+                uv >= 11.0 -> "فرابحرانی (خطر پوست و چشم)"
+                uv >= 8.0 -> "بسیار زیاد (برف‌کوری شدید)"
+                uv >= 6.0 -> "زیاد (عینک Cat 3/4 و کلاه)"
+                uv >= 3.0 -> "متوسط (عینک آفتابی کوه)"
+                else -> "کم و ایمن (Low)"
+            }
+        } ?: "داده تابش فرابنفش نامشخص است"
+
+        val rawSnowLevel = item.risks.snowfall
+        val snowLevel: RiskLevel? =
+            if (validSnowfallSum != null) rawSnowLevel
+            else rawSnowLevel?.takeIf { it != RiskLevel.SAFE }
+        val snowStatus = metricStatusForValue(validSnowfallSum != null, snowLevel)
+        val snowValue = validSnowfallSum?.let {
+            "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))} سانتی‌متر"
+        } ?: "نامشخص"
+
+        val windValue = validWindSpeedMax?.let {
+            "${PersianDateHelper.formatToPersianDigits(it.toInt())} ک.م/س"
+        } ?: "نامشخص"
+        val gustValue = validWindGustsMax?.let {
+            PersianDateHelper.formatToPersianDigits(it.toInt())
+        } ?: "نامشخص"
+        val windDirLabel = stats.windDirStr.takeIf { it.isNotBlank() } ?: "نامشخص"
+        val windSubtitle = "تندباد: $gustValue | جهت: $windDirLabel"
+
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Column 1
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val windLimit = MountaineeringHelper.getWindLimit(stats.windSpeedMax, stats.windGustsMax, altitude)
-                val windStatus = getMetricStatus(windLimit, isDark)
                 DailyMetricBadge(
-                    icon = Icons.Default.Air,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherMetricIcons.Wind,
                     title = "سرعت و جهت باد قله",
-                    value = "${PersianDateHelper.formatToPersianDigits(stats.windSpeedMax.toInt())} ک.م/س",
-                    subtitle = "تندباد: ${PersianDateHelper.formatToPersianDigits(stats.windGustsMax.toInt())} | جهت: ${stats.windDirStr}",
+                    value = windValue,
+                    subtitle = windSubtitle,
                     tint = windStatus.tint,
                     statusBg = windStatus.bg,
                     statusBorder = windStatus.border
                 )
-
-                val isFreezingRain = stats.weatherCode in listOf(56, 57, 66, 67)
-                val precipLimit = if (isFreezingRain || stats.precipProbMax > 80) "CRITICAL" else if (stats.precipProbMax > 40) "WARNING" else "SAFE"
-                val precipStatus = getMetricStatus(precipLimit, isDark)
                 DailyMetricBadge(
-                    icon = Icons.Default.WaterDrop,
-                    title = "شانس بارش و بارندگی",
-                    value = "%${PersianDateHelper.formatToPersianDigits(stats.precipProbMax)}",
-                    subtitle = if (isFreezingRain) "هشدار بحرانی: احتمال باران یخ‌زده" else if (stats.precipProbMax > 40) "آمادگی حداکثر نفوذ باران/برف" else "ریسک بارندگی ناچیز منطقه",
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = if (stats.weatherCode in 0..99) {
+                        WeatherCodeHelper.getPrecipitationTypeIcon(
+                            weatherCode = stats.weatherCode,
+                            snowOverride = stats.isSnowEvent
+                        )
+                    } else {
+                        WeatherMetricIcons.Cloud
+                    },
+                    title = "احتمال بارش$precipTypeSuffix",
+                    value = validPrecipProbMax?.let { "٪${PersianDateHelper.formatToPersianDigits(it)}" } ?: "نامشخص",
+                    subtitle = precipChanceSubtitle,
                     tint = precipStatus.tint,
                     statusBg = precipStatus.bg,
                     statusBorder = precipStatus.border
                 )
+            }
 
-                val rainLimit = if (isFreezingRain || stats.precipSum > 15.0) "CRITICAL" else if (stats.precipSum > 5.0) "WARNING" else "SAFE"
-                val rainStatus = getMetricStatus(rainLimit, isDark)
-                val precipPersian = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.precipSum))}"
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 DailyMetricBadge(
-                    icon = Icons.Default.Umbrella,
-                    title = "ارتفاع بارندگی مایع (باران)",
-                    value = "$precipPersian میلی‌متر",
-                    subtitle = if (isFreezingRain) "هشدار بحرانی: باران یخ‌زده و خطرات لایه یخی" else if (stats.precipSum > 15.0) "ریسک بالای گل‌ولای و سیلاب کوهستان" else if (stats.precipSum > 5.0) "بارش قابل توجه و لغزندگی مسیر" else "عدم بارندگی موثر مایع",
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherMetricIcons.Rain,
+                    title = "ارتفاع بارش مایع (باران)",
+                    value = precipValue,
+                    subtitle = if (isFreezingRain) {
+                        "هشدار بحرانی: باران یخ‌زده و لایه یخی"
+                    } else {
+                        when (rainLevel) {
+                            RiskLevel.DANGER -> "ریسک بالای گل‌ولای و سیلاب"
+                            RiskLevel.CAUTION -> "بارش قابل توجه و لغزندگی مسیر"
+                            RiskLevel.SAFE -> "بارش مایع موثر ثبت نشده"
+                            null -> "داده بارش مایع نامشخص است"
+                        }
+                    },
                     tint = rainStatus.tint,
                     statusBg = rainStatus.bg,
                     statusBorder = rainStatus.border
                 )
-            }
-
-            // Column 2
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val appLimit = if (stats.appMin < -20.0) "CRITICAL" else if (stats.appMin < -10.0) "WARNING" else "SAFE"
-                val appStatus = getMetricStatus(appLimit, isDark)
-                val absAppMin = kotlin.math.abs(stats.appMin)
-                val absAppMax = kotlin.math.abs(stats.appMax)
-                val appMinSign = if (stats.appMin < 0.0) "-" else if (stats.appMin > 0.0) "+" else ""
-                val appMaxSign = if (stats.appMax < 0.0) "-" else if (stats.appMax > 0.0) "+" else ""
-                val appMinP = "\u200E$appMinSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppMin))}"
-                val appMaxP = "\u200E$appMaxSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absAppMax))}"
                 DailyMetricBadge(
-                    icon = Icons.Default.SevereCold,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherMetricIcons.WindChill,
                     title = "سرمای حسی قله (سوزباد)",
-                    value = "$appMinP° الی $appMaxP°C",
-                    subtitle = "سرمای موثر ناشی از سرعت باد",
+                    value = appValue,
+                    subtitle = appSubtitle,
                     tint = appStatus.tint,
                     statusBg = appStatus.bg,
                     statusBorder = appStatus.border
                 )
+            }
 
-                val uvLimit = if (stats.uvMax >= 8.0) "CRITICAL" else if (stats.uvMax >= 3.0) "WARNING" else "SAFE"
-                val uvStatus = getMetricStatus(uvLimit, isDark)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 DailyMetricBadge(
-                    icon = Icons.Default.WbSunny,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherMetricIcons.Sun,
                     title = "شدت فرابنفش تراز نهایی",
-                    value = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.uvMax))} UVI",
-                    subtitle = when {
-                        stats.uvMax <= 0.0 -> "بدون تابش خورشیدی (شب)"
-                        stats.uvMax >= 11.0 -> "فرابحرانی (خطر پوست و چشم)"
-                        stats.uvMax >= 8.0 -> "بسیار زیاد (برف‌کوری شدید)"
-                        stats.uvMax >= 6.0 -> "زیاد (عینک Cat 3/4 و کلاه)"
-                        stats.uvMax >= 3.0 -> "متوسط (عینک آفتابی کوه)"
-                        else -> "کم و ایمن (Low)"
-                    },
+                    value = uvValue,
+                    subtitle = uvSubtitle,
                     tint = uvStatus.tint,
                     statusBg = uvStatus.bg,
                     statusBorder = uvStatus.border
                 )
-
-                val snowLimit = if (stats.snowfallSum > 25.0) "CRITICAL" else if (stats.snowfallSum > 5.0) "WARNING" else "SAFE"
-                val snowStatus = getMetricStatus(snowLimit, isDark)
-                val snowPersian = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.snowfallSum))}"
                 DailyMetricBadge(
-                    icon = Icons.Default.AcUnit,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    icon = WeatherMetricIcons.Snowfall,
                     title = "انباشت برف تازه قله",
-                    value = "$snowPersian سانتی‌متر",
-                    subtitle = if (stats.snowfallSum > 25.0) "ریسک بالای سقوط بهمن و محو پوشش مسیر" else if (stats.snowfallSum > 5.0) "نشست برف و کندی حرکت" else "شرایط نرمال پوشش برف مسیر",
+                    value = snowValue,
+                    subtitle = when (snowLevel) {
+                        RiskLevel.DANGER -> "ریسک بالای سقوط بهمن"
+                        RiskLevel.CAUTION -> "نشست برف و لغزندگی حرکت"
+                        RiskLevel.SAFE -> "شرایط نرمال پوشش برف مسیر"
+                        null -> "داده برف تازه نامشخص است"
+                    },
                     tint = snowStatus.tint,
                     statusBg = snowStatus.bg,
                     statusBorder = snowStatus.border
@@ -13088,62 +16987,97 @@ fun DailyDetailExpandablePanel(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. Daylight & Sun Windows (Neutral slate style)
-            DailyLongMetricPanel(
-                icon = Icons.Default.WbSunny,
-                title = "زمان‌بندی روشنایی روز و بازه صعود آفتاب",
-                value = "طلوع خورشید: ${stats.sunriseTime}   |   غروب خورشید: ${stats.sunsetTime}",
-                subtitle = "ساعات ایمن نوری تراز قله. از صعود بدون ابزار پیشرفته روشنایی جلوگیری شود.",
+            // 1. Daylight & Sun Windows (Structured slate style)
+            SunlightWindowPanel(
+                sunrise = stats.sunriseTime,
+                sunset = stats.sunsetTime,
+                daylightDuration = stats.daylightDuration,
                 tint = if (isDark) Color(0xFFE2E8F0) else Color(0xFF1E293B),
                 bg = if (isDark) Color(0xFF1E293B).copy(alpha = 0.5f) else Color(0xFFF1F5F9),
                 border = BorderStroke(1.dp, if (isDark) Color(0xFF334155).copy(alpha = 0.3f) else Color(0xFFE2E8F0)),
-                iconTint = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+                iconTint = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569),
+                isDark = isDark
             )
 
             // 2. Night Atmosphere & Moon Tracking (Beautiful Lunar Slate Style with Dynamic Climbing Brightness)
-            val effectiveIllumFormatted = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.climbEffectiveIllum))}"
-            val rawIllumFormatted = "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", stats.moonIllum))}"
-            val absMoonAlt = kotlin.math.abs(stats.climbMoonAltitude)
-            val moonAltSign = if (stats.climbMoonAltitude < 0.0) "-" else ""
-            val moonAltitudeFormatted = "\u200E$moonAltSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absMoonAlt))}"
-            
-            val climbMoonStatusText = if (stats.climbMoonAltitude >= 0.0) {
-                "ماه بالای خط افق قله (زاویه ارتفاع: $moonAltitudeFormatted° / بازتاب اتمسفری مؤثر: $effectiveIllumFormatted٪)"
-            } else {
-                "ماه زیر خط افق کوهستان (تاریکی مطلق / بازتاب مؤثر: ۰٪)"
+            val moonIsAvailable = stats.moonAvailable
+            val validMoonIllum = stats.moonIllum.takeIf {
+                moonIsAvailable && it.isFinite() && it in 0.0..100.0
             }
-            
-            val moonAdvisoryText = if (stats.climbMoonAltitude >= 0.0) {
-                if (stats.climbEffectiveIllum >= 45.0) {
-                    "مهتاب بسیار درخشان و بازتاب مطلوب محیطی؛ دید مناسب چشمی روی یخچال‌ها و شیب‌ها جهت کاهش خستگی چشم و ذخیره انرژی باتری هدلامپ."
-                } else {
-                    "مهتاب ضعیف یا زاویه تابش کم؛ عدم تشخیص کامل جزئیات دوردست؛ پایش مستمر پاکوب با هدلامپ و مسیریاب فعال آفلاین الزامی است."
+            val validClimbIllum = stats.climbEffectiveIllum.takeIf {
+                moonIsAvailable && it.isFinite() && it in 0.0..100.0
+            }
+            val validMoonAltitude = stats.climbMoonAltitude.takeIf {
+                moonIsAvailable && it.isFinite() && it in -90.0..90.0
+            }
+            val effectiveIllumFormatted = validClimbIllum?.let {
+                "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))}"
+            } ?: "نامشخص"
+            val rawIllumFormatted = validMoonIllum?.let {
+                "\u200E${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", it))}"
+            } ?: "نامشخص"
+            val moonAltitudeFormatted = validMoonAltitude?.let { altitudeValue ->
+                val absMoonAlt = kotlin.math.abs(altitudeValue)
+                val moonAltSign = if (altitudeValue < 0.0) "-" else ""
+                "\u200E$moonAltSign${PersianDateHelper.formatToPersianDigits(String.format(java.util.Locale.US, "%.1f", absMoonAlt))}"
+            } ?: "نامشخص"
+
+            val moonAboveHorizon = validMoonAltitude?.let { it >= 0.0 } == true
+
+            val moonAdvisoryText = when {
+                !moonIsAvailable || validMoonAltitude == null || validClimbIllum == null ->
+                    "اطلاعات نجومی ماه در دسترس نیست؛ برای حرکت شبانه هدلامپ پرقدرت و مسیریاب آفلاین الزامی است."
+                moonAboveHorizon -> {
+                    if (validClimbIllum >= 45.0) {
+                        "مهتاب درخشان؛ دید محیطی مناسب روی یخچال‌ها. برای احتیاط باتری هدلامپ را همراه داشته باشید."
+                    } else {
+                        "مهتاب ضعیف؛ جزئیات دوردست تشخیص‌پذیر نیست. هدلامپ پرقدرت و مسیریاب آفلاین الزامی است."
+                    }
                 }
-            } else {
-                "ماه در ساعت صعود شبانه (۲ بامداد) زیر افق است؛ ظلمت و تاریکی مطلق کوهستان. همراه داشتن هدلامپ پرقدرت (بالای ۳۰۰ لومن) و باتری پشتیبان کاملاً الزامی است."
+                else -> "تاریکی مطلق کوهستان؛ هدلامپ بالای ۳۰۰ لومن و باتری پشتیبان الزامی است."
             }
 
-            DailyLongMetricPanel(
-                icon = Icons.Default.NightsStay,
-                title = "پایش اتمسفر شب و فاز ماه (جهت ناوبری تاریکی صعود)",
-                value = "وضعیت فاز ماه: ${stats.moonName} (${rawIllumFormatted}٪)\nپایش اتمسفر ۲ بامداد آلپاین: $climbMoonStatusText\nطلوع ماه: ${stats.moonriseTime}   |   غروب ماه: ${stats.moonsetTime}",
-                subtitle = "تحلیل فنی ناوبری: $moonAdvisoryText",
+            MoonAtmospherePanel(
+                moonName = stats.moonName,
+                moonEmoji = stats.moonEmoji,
+                moonIllumination = rawIllumFormatted,
+                moonAvailable = stats.moonAvailable,
+                moonrise = stats.moonriseTime,
+                moonset = stats.moonsetTime,
+                moonAltitudeText = moonAltitudeFormatted,
+                effectiveIllumination = effectiveIllumFormatted,
+                isMoonAboveHorizon = moonAboveHorizon,
+                advisory = moonAdvisoryText,
                 tint = if (isDark) Color(0xFFC7D2FE) else Color(0xFF3F51B5),
                 bg = if (isDark) Color(0xFF131A2D) else Color(0xFFECF0FA),
                 border = BorderStroke(1.dp, if (isDark) Color(0xFF818CF8).copy(alpha = 0.15f) else Color(0xFFC5CAE9)),
-                emojiBadge = stats.moonEmoji
+                isDark = isDark
             )
 
             // 3. Alpine Start & Turnaround Windows (Dynamic Warning/Safety Adaptive Style)
-            val alpineColor = stats.safetyBadgeColor
-            DailyLongMetricPanel(
-                icon = Icons.AutoMirrored.Filled.DirectionsRun,
-                title = "پنجره طلایی آلپاین و آخرین ضرب‌الاجل بازگشت قله",
-                value = stats.alpineStart,
-                subtitle = stats.descentDeadline,
-                tint = alpineColor,
-                bg = alpineColor.copy(alpha = 0.05f),
-                border = BorderStroke(1.2.dp, alpineColor.copy(alpha = 0.25f))
+            val hasAlpineWindow = stats.alpineStartTime != "—" &&
+                stats.alpineStartEndTime != "—" &&
+                stats.alpineDeadlineTime != "—"
+            val alpineWindowTone = RiskPalette.tone(
+                if (hasAlpineWindow) {
+                    RiskAggregation.worstOf(stats.alpineRiskLevel, stats.descentRiskLevel)
+                } else {
+                    null
+                },
+                isDark
+            )
+            AlpineWindowPanel(
+                startTime = stats.alpineStartTime,
+                endTime = stats.alpineStartEndTime,
+                deadlineTime = stats.alpineDeadlineTime,
+                isConservative = stats.alpineConservative,
+                isDescentUrgent = stats.descentUrgent,
+                conservativeLevel = stats.alpineRiskLevel,
+                urgentLevel = stats.descentRiskLevel,
+                tint = alpineWindowTone.tint,
+                bg = alpineWindowTone.container,
+                border = BorderStroke(1.2.dp, alpineWindowTone.border),
+                isDark = isDark
             )
         }
     }
@@ -13151,6 +17085,7 @@ fun DailyDetailExpandablePanel(
 
 @Composable
 fun DailyMetricBadge(
+    modifier: Modifier = Modifier,
     icon: ImageVector,
     title: String,
     value: String,
@@ -13160,7 +17095,7 @@ fun DailyMetricBadge(
     statusBorder: BorderStroke
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         border = statusBorder,
         colors = CardDefaults.cardColors(
@@ -13184,7 +17119,10 @@ fun DailyMetricBadge(
                     text = title,
                     fontSize = 8.sp,
                     fontWeight = FontWeight.Bold,
-                    color = getTextColor(0.55f)
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
             Spacer(modifier = Modifier.height(6.dp))
@@ -13192,13 +17130,18 @@ fun DailyMetricBadge(
                 text = value,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Black,
-                color = tint
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = subtitle,
                 fontSize = 8.sp,
                 lineHeight = 10.sp,
                 color = getTextColor(0.6f),
+                minLines = 2,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 1.dp)
             )
         }
@@ -13206,156 +17149,592 @@ fun DailyMetricBadge(
 }
 
 @Composable
-fun DailyLongMetricPanel(
-    icon: ImageVector,
-    title: String,
-    value: String,
-    subtitle: String,
+fun SunlightWindowPanel(
+    sunrise: String,
+    sunset: String,
+    daylightDuration: String,
     tint: Color,
     bg: Color,
     border: BorderStroke,
-    emojiBadge: String? = null,
-    iconTint: Color = tint
+    iconTint: Color,
+    isDark: Boolean
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         border = border,
-        colors = CardDefaults.cardColors(
-            containerColor = bg
-        )
+        colors = CardDefaults.cardColors(containerColor = bg)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(12.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = iconTint,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
+            // هدر: عنوان + برچسب بازه نور
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = WeatherMetricIcons.Sun,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "زمان‌بندی روشنایی روز",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(100),
+                    color = tint.copy(alpha = if (isDark) 0.10f else 0.07f),
+                    border = BorderStroke(0.8.dp, tint.copy(alpha = 0.22f))
+                ) {
                     Text(
-                        text = title,
-                        fontSize = 9.sp,
+                        text = "بازه صعود آفتاب",
+                        fontSize = 7.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = getTextColor(0.55f)
+                        color = tint,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1
                     )
                 }
-                Spacer(modifier = Modifier.height(5.dp))
-                Text(
-                    text = value,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    fontWeight = FontWeight.Black,
-                    color = tint
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // طلوع و غروب خورشید در دو کارت هم‌اندازه
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DailyTimeChip(
+                    icon = Icons.Default.KeyboardArrowUp,
+                    label = "طلوع خورشید",
+                    value = sunrise,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
                 )
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = subtitle,
-                    fontSize = 8.5.sp,
-                    lineHeight = 11.sp,
-                    color = getTextColor(0.65f)
+                DailyTimeChip(
+                    icon = Icons.Default.KeyboardArrowDown,
+                    label = "غروب خورشید",
+                    value = sunset,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
                 )
             }
-            if (emojiBadge != null) {
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = emojiBadge,
-                    fontSize = 24.sp,
-                    modifier = Modifier.padding(end = 4.dp)
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // مدت روشنایی روز
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(tint.copy(alpha = if (isDark) 0.06f else 0.04f))
+                    .border(0.8.dp, tint.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = WeatherMetricIcons.Sun,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(13.dp)
                 )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "مدت روشنایی روز",
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = getTextColor(0.5f),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = daylightDuration,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Black,
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = "صعود و فرود را داخل بازه نور کافی برنامه‌ریزی کنید؛ چراغ سر برای احتیاط همراه باشد.",
+                fontSize = 8.5.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = getTextColor(0.7f)
+            )
         }
     }
 }
 
 @Composable
-fun RiskIndicator(
-    label: String,
-    value: Int,
-    maxValue: Int,
-    color: Color,
-    displayValue: String? = null,
-    isLocked: Boolean = false,
-    onClick: (() -> Unit)? = null
+fun AlpineWindowPanel(
+    startTime: String,
+    endTime: String,
+    deadlineTime: String,
+    isConservative: Boolean,
+    isDescentUrgent: Boolean,
+    conservativeLevel: RiskLevel? = null,
+    urgentLevel: RiskLevel? = null,
+    tint: Color,
+    bg: Color,
+    border: BorderStroke,
+    isDark: Boolean
 ) {
-    val isDark = MaterialTheme.colorScheme.background.isDark
-    val isUnspecified = value < 0
-    val baseColor = if (isDark) {
-        color
-    } else {
-        when (color) {
-            Color(0xFF00FF87) -> Color(0xFF059669) // Dark Emerald Green for light background
-            Color(0xFFFFA726) -> Color(0xFFD97706) // Deep Amber Orange for light background
-            Color(0xFFFF5252) -> Color(0xFFDC2626) // Deep Red for light background
-            else -> color
-        }
+    val hasWindow = startTime != "—" && endTime != "—" && deadlineTime != "—"
+    val hasStartRisk = conservativeLevel != null
+    val badgeText = when {
+        !hasWindow -> "داده نامشخص"
+        !hasStartRisk -> "ریسک نامشخص"
+        isConservative -> "شروع محافظه‌کارانه"
+        else -> "شروع استاندارد"
     }
-    val displayColor = if (isLocked) (if (isDark) Color(0xFFFFD700) else Color(0xFFD97706)) else if (isUnspecified) (if (isDark) Color(0xFFFFA726) else Color(0xFFD97706)) else baseColor
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(30.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isDark) Color.White.copy(alpha = 0.04f) else Color.Black.copy(alpha = 0.03f))
-            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    val badgeColor = when {
+        !hasWindow || !hasStartRisk -> RiskPalette.tint(null, isDark)
+        isConservative -> RiskPalette.tint(conservativeLevel, isDark)
+        else -> tint
+    }
+    val deadlineColor = when {
+        !hasWindow || urgentLevel == null -> RiskPalette.tint(null, isDark)
+        isDescentUrgent -> RiskPalette.tint(urgentLevel, isDark)
+        else -> tint
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = border,
+        colors = CardDefaults.cardColors(containerColor = bg)
     ) {
-        Text(
-            text = label,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.Bold,
-            color = getTextColor(0.7f)
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        Box(
-            modifier = Modifier.height(20.dp),
-            contentAlignment = Alignment.CenterEnd
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
         ) {
-            if (isLocked) {
+            // هدر: عنوان + وضعیت شروع
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Default.Lock,
-                    contentDescription = "Locked",
-                    tint = displayColor,
-                    modifier = Modifier.size(15.dp)
+                    imageVector = Icons.AutoMirrored.Filled.DirectionsRun,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(14.dp)
                 )
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "پنجره طلایی آلپاین",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(100),
+                    color = badgeColor.copy(alpha = if (isDark) 0.12f else 0.08f),
+                    border = BorderStroke(0.8.dp, badgeColor.copy(alpha = 0.25f))
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .width(30.dp)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(100))
-                            .background(if (isDark) Color.White.copy(alpha = 0.1f) else Color.Black.copy(alpha = 0.08f))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(if (isUnspecified) 1.0f else (value / maxValue.toFloat()).coerceIn(0f, 1f))
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(100))
-                                .background(displayColor)
-                        )
-                    }
                     Text(
-                        text = if (isUnspecified) "نامشخص" else (displayValue ?: PersianDateHelper.formatToPersianDigits("$value٪")),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Black,
-                        color = displayColor
+                        text = badgeText,
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // شروع و پایان بازه حرکت طلایی
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DailyTimeChip(
+                    icon = Icons.Default.PlayArrow,
+                    label = "شروع حرکت",
+                    value = startTime,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+                DailyTimeChip(
+                    icon = Icons.Default.Flag,
+                    label = "پایان بازه شروع",
+                    value = endTime,
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // آخرین ضرب‌الاجل بازگشت
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(deadlineColor.copy(alpha = if (isDark) 0.08f else 0.05f))
+                    .border(0.8.dp, deadlineColor.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Timer,
+                    contentDescription = null,
+                    tint = deadlineColor,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "آخرین ضرب‌الاجل بازگشت قله",
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = getTextColor(0.5f),
+                        maxLines = 1
+                    )
+                    Text(
+                        text = deadlineTime,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Black,
+                        color = deadlineColor,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = when {
+                            !hasWindow -> "زمان‌بندی فرود نامشخص است"
+                            urgentLevel == null -> "ارزیابی ریسک فرود کامل نیست"
+                            isDescentUrgent -> "بازگشت الزامی قبل از ناپایداری ظهر"
+                            else -> "بازه فرود ایمن پیش از تغییر جبهه"
+                        },
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = getTextColor(0.62f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = when {
+                    !hasWindow -> "اطلاعات زمان‌بندی پنجره آلپاین در دسترس نیست؛ برنامه حرکت را با احتیاط و بر اساس شرایط میدانی تنظیم کنید."
+                    !hasStartRisk -> "داده ریسک ناپایداری جوی برای این روز کامل نیست؛ زمان‌بندی را با احتیاط و بر اساس شرایط میدانی تنظیم کنید."
+                    isConservative -> "به دلیل ناپایداری جوی، شروع حرکت با تأخیر محافظه‌کارانه و بازگشت زودهنگام برنامه‌ریزی شود."
+                    else -> "حرکت زودهنگام استاندارد؛ پیش از گرم شدن هوا و ناپایداری ظهرگاهی به کمپ بازگردید."
+                },
+                fontSize = 8.5.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = getTextColor(0.7f)
+            )
         }
+    }
+}
+
+@Composable
+fun MoonAtmospherePanel(
+    moonName: String,
+    moonEmoji: String,
+    moonIllumination: String,
+    moonAvailable: Boolean = false,
+    moonrise: String,
+    moonset: String,
+    moonAltitudeText: String,
+    effectiveIllumination: String,
+    isMoonAboveHorizon: Boolean,
+    advisory: String,
+    tint: Color,
+    bg: Color,
+    border: BorderStroke,
+    isDark: Boolean
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = border,
+        colors = CardDefaults.cardColors(containerColor = bg)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+        ) {
+            // هدر: عنوان + برچسب کاربرد
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = WeatherMetricIcons.Moon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "پایش اتمسفر شب و فاز ماه",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = getTextColor(0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(100),
+                    color = tint.copy(alpha = if (isDark) 0.12f else 0.08f),
+                    border = BorderStroke(0.8.dp, tint.copy(alpha = 0.25f))
+                ) {
+                    Text(
+                        text = "ناوبری تاریکی صعود",
+                        fontSize = 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = tint,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // فاز ماه و درصد روشنایی
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = moonEmoji,
+                    fontSize = 26.sp,
+                    lineHeight = 26.sp
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "فاز ماه: ${if (moonAvailable) moonName else "نامشخص"}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Black,
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (moonAvailable) {
+                            "روشنایی قرص ماه: $moonIllumination٪"
+                        } else {
+                            "روشنایی قرص ماه: نامشخص"
+                        },
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = getTextColor(0.62f),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // طلوع و غروب ماه در دو کارت هم‌اندازه
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DailyTimeChip(
+                    icon = Icons.Default.KeyboardArrowUp,
+                    label = "طلوع ماه",
+                    value = if (moonAvailable) moonrise else "نامشخص",
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+                DailyTimeChip(
+                    icon = Icons.Default.KeyboardArrowDown,
+                    label = "غروب ماه",
+                    value = if (moonAvailable) moonset else "نامشخص",
+                    tint = tint,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // وضعیت ماه در ساعت صعود شبانه (۲ بامداد)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(tint.copy(alpha = if (isDark) 0.08f else 0.05f))
+                    .border(0.8.dp, tint.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = WeatherMetricIcons.Moon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = when {
+                            !moonAvailable -> "وضعیت ماه در ۲ بامداد نامشخص است"
+                            isMoonAboveHorizon -> "ماه در ۲ بامداد بالای افق قله است"
+                            else -> "ماه در ۲ بامداد زیر افق قله است"
+                        },
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(1.dp))
+                    Text(
+                        text = when {
+                            !moonAvailable -> "داده ارتفاع و بازتاب ماه در دسترس نیست"
+                            isMoonAboveHorizon ->
+                                "زاویه ارتفاع: $moonAltitudeText° • بازتاب مؤثر: $effectiveIllumination٪"
+                            else -> "تاریکی مطلق • بازتاب مؤثر: ۰٪"
+                        },
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = getTextColor(0.62f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = advisory,
+                fontSize = 8.5.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = getTextColor(0.7f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun DailyTimeChip(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    tint: Color,
+    isDark: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isDark) Color.White.copy(alpha = 0.03f) else Color.Black.copy(alpha = 0.025f))
+            .border(0.8.dp, tint.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint.copy(alpha = 0.85f),
+            modifier = Modifier.size(13.dp)
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                fontSize = 7.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = getTextColor(0.5f),
+                maxLines = 1
+            )
+            Text(
+                text = value,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Black,
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun HourlyAlertBadge(
+    icon: ImageVector,
+    tint: Color,
+    contentDescription: String
+) {
+    Box(
+        modifier = Modifier
+            .size(15.dp)
+            .clip(RoundedCornerShape(100))
+            .background(tint.copy(alpha = 0.14f))
+            .border(0.6.dp, tint.copy(alpha = 0.30f), RoundedCornerShape(100)),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(9.dp)
+        )
+    }
+}
+
+@Composable
+private fun AltitudeMetricItem(
+    icon: ImageVector? = null,
+    prefix: String? = null,
+    value: String,
+    tint: Color
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(10.dp)
+            )
+        }
+        if (prefix != null) {
+            Text(
+                text = prefix,
+                fontSize = 7.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = getTextColor(0.52f),
+                maxLines = 1
+            )
+        }
+        Text(
+            text = value,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Black,
+            color = tint,
+            maxLines = 1
+        )
     }
 }

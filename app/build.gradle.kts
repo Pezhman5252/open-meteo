@@ -23,8 +23,8 @@ android {
         // versionName را مطابق semver به‌روز کن:
         //  بازنویسی/نسخه‌ی بزرگ → ۲.۰.۰ | قابلیت جدید → ۱.x.۰ | باگ‌فیکس → ۱.y.z
         // نسخه‌ی نمایشی در اپ (تنظیمات) از همین BuildConfig.VERSION_NAME خوانده می‌شود.
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -87,7 +87,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-        aidl = true
     }
     testOptions { unitTests { isIncludeAndroidResources = true } }
 }
@@ -154,6 +153,7 @@ dependencies {
     "ksp"(libs.androidx.room.compiler)
     "ksp"(libs.moshi.kotlin.codegen)
     implementation(libs.poolakey)
+    implementation(libs.bazaar.updater)
     coreLibraryDesugaring(libs.desugar.jdk.libs)
 }
 
